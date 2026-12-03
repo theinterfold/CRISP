@@ -1,8 +1,8 @@
 {
   "sepolia": {
     "CRISPAztecProgram": {
-      "address": "0x3eCFB1F15FB66C524E6c93Da427bD42066FBE9c8",
-      "blockNumber": 12222196,
+      "address": "0xe66F394c334607b76a7BA003358C7EA40B1a800D",
+      "blockNumber": 12264094,
       "constructorArgs": {
         "initialOwner": "0x8837e47c4Bb520ADE83AAB761C3B60679443af1B",
         "openVmVerifier": "0xA3E42546Bc343ef68dd9DB78798D87861BE8e1A5",
