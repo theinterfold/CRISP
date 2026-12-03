@@ -33,6 +33,32 @@ pub fn is_root_valid(
     }
 }
 
+/// The last timestamp `root`, valid now under `config`, stays valid at while the registry's state
+/// stays as it is: a closed root's `valid_to` in `MODE_VALID_AT_TIMESTAMP`, latest or not, and a
+/// superseded root's `valid_to` plus `config.window` in `MODE_VALID_WITHIN_WINDOW`. None when only a
+/// change to the registry's state ends its validity.
+pub fn root_valid_until(
+    config: RegistryConfig,
+    latest_root_pair: LatestRootPair,
+    status: RootStatus,
+    root: Field,
+) -> Option<u64> {
+    let closed = status.valid_to != 0;
+    if closed & (config.mode == MODE_VALID_AT_TIMESTAMP) {
+        Option::some(status.valid_to)
+    } else if closed & (latest_root_pair.latest != root) & (config.mode == MODE_VALID_WITHIN_WINDOW)
+         {
+            let end = (status.valid_to as u128) + (config.window as u128);
+            if end > 0xffffffffffffffff {
+                Option::none()
+            } else {
+                Option::some(end as u64)
+            }
+        } else {
+            Option::none()
+        }
+}
+
 /// Evaluates root validity only based on existence, revocation status, and validity timestamps
 pub fn is_root_valid_at_timestamp(status: RootStatus, timestamp: u64) -> bool {
     status.exists

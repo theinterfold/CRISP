@@ -39,7 +39,7 @@ See `contracts/README.md` for the entry points and the nationality commitment.
 - **Ballot proof.** The voter proves only the two base circuits and `cast` verifies them (`contracts/README.md`). They are
   private arguments of `cast`, must be proved client-side and **must never leave the voter's device**.
 - **Identity.** ZKPassport `compressed` outer proofs (bb 6.0.0, circuits release 0.23.0) are verified in the private `register*`
-  functions, bound to the caller and scoped per round: one registration per document per round, so a person with two documents
+  functions, bound to the caller and the network (the app must bind the chain, `aztec_testnet` or `aztec`) and scoped per round: one registration per document per round, so a person with two documents
   can register twice.
 - **Availability.** Ciphertexts stay off-chain: the server stages them against a **staging pass** and signs an `InputAvailability`
   attestation that `cast` verifies, as on L1.

@@ -309,6 +309,7 @@ const runRound = async (): Promise<void> => {
       const started = Date.now()
       const proof = await generateMockRegistrationProof({
         aztecAddress: session.address.toString(),
+        chainId: session.rollupVersion,
         domain: domainHash(ZKPASSPORT_DOMAIN),
         scope: scopeOf(L1_CHAIN_ID, d.program, e3Id),
         minAge: Number(rules.minAge),

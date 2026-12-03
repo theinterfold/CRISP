@@ -10,7 +10,7 @@ use aztec::macros::aztec;
 #[aztec]
 pub contract CrispAztec {
     use crate::{
-        identity::{assert_registration_shape, service_config},
+        identity::{assert_registration_shape, service_config, with_nationality_rule},
         messages::round_content,
         types::{Config, RoundConfig},
     };
@@ -231,9 +231,7 @@ pub contract CrispAztec {
         assert_registration_shape(round, false, true);
 
         let user = self.msg_sender();
-        let query = Query::new()
-            .nationality_committed(round.nationality_mode == NATIONALITY_OUT, round.nationality_commitment)
-            .bind_user_address(user);
+        let query = with_nationality_rule(Query::new(), round).bind_user_address(user);
         let verified = verify_zkpassport_proof_with_registry(
             self.context,
             config.zkpassport_registry,
@@ -255,10 +253,7 @@ pub contract CrispAztec {
         assert_registration_shape(round, true, true);
 
         let user = self.msg_sender();
-        let query = Query::new()
-            .age_min(round.min_age)
-            .nationality_committed(round.nationality_mode == NATIONALITY_OUT, round.nationality_commitment)
-            .bind_user_address(user);
+        let query = with_nationality_rule(Query::new().age_min(round.min_age), round).bind_user_address(user);
         let verified = verify_zkpassport_proof_with_registry(
             self.context,
             config.zkpassport_registry,
