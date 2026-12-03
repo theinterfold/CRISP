@@ -36,19 +36,29 @@ Brillig function call isn't properly covered…` lines come from aztec-nr and th
 
 `vendor/zkpassport/{core,registry_contract,verifier}` are copied from
 [`zkpassport/zkpassport-packages`](https://github.com/zkpassport/zkpassport-packages) `packages/aztec/noir` at commit
-`bc1c080fb56e3c2679f8b396056a0679637a3308` (Apache-2.0), because Nargo can only pin a git dependency to a tag and upstream has none.
-Upstream's own tests are removed; `core/src/fixtures*` stays because `crisp_aztec_test` uses `fixtures::proof`. The registry is a
-workspace member so that TXE can deploy it. Two CRISP patches, to drop when upstream catches up:
+`1aa9d007601433e1c0c63d1bde4f260cbae6bd39` (Apache-2.0), because Nargo can only pin a git dependency to a tag and upstream has none.
+Upstream's own tests (`mod test` blocks, `registry_contract/src/test.nr`, `verifier_test_contract`) are removed; `core/src/fixtures*`
+stays because `crisp_aztec_test` uses `fixtures::proof` and `fixtures::txe`. The registry is a workspace member so that TXE can deploy
+it. Upstream targets Aztec 6.1.0; the vendored `Nargo.toml`s point at aztec-nr / aztec-packages `v6.0.0` instead (the code compiles
+unchanged). Two CRISP patches, to drop when upstream catches up:
 
-- **`Query::nationality_committed(exclusion, commitment)`** (`verifier/src/query.nr`). Upstream's `nationality_in` / `nationality_out`
-  take the country list; a round stores only its commitment (`nationality_commitment`), so this builds the same `ParamCommitment`
-  from a commitment given as is. The SDK computes it with `@zkpassport/utils` `getCountryParameterCommitment`.
-- **ZKPassport circuits release 0.23.0 only** (`core/src/{constants,parse,verify}.nr`, `verifier/src/verify.nr`). Upstream is on the
-  0.22.0 layout. Release 0.23.0 adds the `verification_method` public input last in every `outer_count_K` proof (`K + 6` public
-  inputs instead of `K + 5`), so the proof capsule is `vk(115) ‖ proof(458) ‖ public_inputs(K + 6)`; `verify_outer_proof_core` asserts
-  it equals 100 (an eMRTD chip read, the only method CRISP accepts). 0.22.0 proofs are rejected, and not supported together.
-  `core/src/fixtures/proof.nr` is a real `outer_count_5` proof of release 0.23.0 (made by `e2e/zkpassport/src/prove-mock.cts`); the SDK
-  builds the same capsule (`sdk/src/zkpassport.ts`).
+- **`Query::nationality_in_commitment(commitment)`** (`verifier/src/query.nr`). Upstream's `nationality_in` takes the country list
+  (`nationality_out_commitment` takes a commitment); a round stores only its commitment (`nationality_commitment`), so this builds the
+  inclusion check from a commitment given as is. The SDK computes it with `@zkpassport/utils` `getCountryParameterCommitment`.
+- **`LOCAL_NETWORK_REGISTRY_ADDRESS`** (`registry_contract/src/local_network_registry.nr`). The registry's address depends on its compiled
+  bytecode, so it moves with the aztec-nr version; the constant is the address of the registry compiled with v6.0.0.
+
+This vendored library verifies ZKPassport circuits **0.23.x**, whose `outer_count_K` proofs carry `K + 6` public inputs (the last is
+the `verification_method`, 100 for an eMRTD chip read). The proof capsule is `vk(115) ‖ proof(458) ‖ public_inputs(K + 6) ‖ circuit_version`,
+the version packed as the registry keys verification keys by it (`0.23.0` is `0x0000001700…00`); the SDK builds it
+(`sdk/src/zkpassport.ts`). `core/src/fixtures/proof.nr` is a real `outer_count_5` proof of that release.
+
+**The proof is bound to the caller and the network.** `bind_user_address` commits to the caller's address *and* the chain id of the
+network the contract runs on, which for an Aztec network is its rollup version (`context.version()`: `679261766` on the testnet,
+`2070860440` on mainnet). The app must request the proof with `.bind('chain', 'aztec_testnet')` (`'aztec'` on mainnet) as well as the
+user address; a proof bound to the address alone, or to another network, fails with `param commitment mismatch`. This is what lets the
+proof use the certificate root of that network's ZKPassport registry. Contracts deployed from the earlier vendored verifier
+(`bc1c080`) commit to the address only, so they accept only proofs that bind no chain.
 
 ## Storage and trees
 
@@ -70,7 +80,7 @@ root after an insert is kept, so a ballot proved against an earlier census still
 | ----------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
 | `open_round`            | public                  | Rebuilds the ROUND message content from its arguments, consumes it (secret `0`, sender = L1 program), stores `RoundConfig`. Rejects `input_limit` 0 or > 65536, an empty window. |
 | `publish_key`           | public                  | Same for the KEY message; stores the committee public key.                                                                                   |
-| `register`, `register_with_age`, `register_with_nationality`, `register_with_age_and_nationality` | private | Verify a ZKPassport proof bound to the caller and the round scope, spend the uniqueness nullifier, enqueue `_add_member`. One entry point per rule combination because a ZKPassport query's size is a compile-time constant. |
+| `register`, `register_with_age`, `register_with_nationality`, `register_with_age_and_nationality` | private | Verify a ZKPassport proof bound to the caller, the network and the round scope, spend the uniqueness nullifier, enqueue `_add_member`. One entry point per rule combination because a ZKPassport query's size is a compile-time constant. |
 | `_add_member`           | public, `#[only_self]`  | Registration window, slot uniqueness, census capacity, LeanIMT insert, new root, log.                                                        |
 | `cast`                  | private                 | Verifies the two base proofs, their verification-key hashes, the links between them and the availability attestation (ECDSA); enqueues `_append_input`. |
 | `_append_input`         | public, `#[only_self]`  | Window, attestation expiry, known census root, input limit, parent rule, replay (`inputId`), LazyIMT insert.                                |
@@ -84,7 +94,7 @@ Non-obvious points:
 
 - **The public follow-ups are enqueued with `enqueue_self`**: `#[only_self]` needs `msg_sender` to be this contract, which
   `enqueue_incognito` (a hidden sender) cannot give. The public side never sees the voter's account.
-- **Registration is bound twice**: to `msg_sender` (`bind_user_address`) and to the service scope `round.scope_hash`, which L1
+- **Registration is bound twice**: to `msg_sender` and the network's chain id (`bind_user_address`) and to the service scope `round.scope_hash`, which L1
   derives from `crisp-aztec:<chainId>:<lowercase program address>:<full e3Id, decimal>`. One document registers once per
   contract (the uniqueness nullifier); `_add_member` also refuses a slot twice.
 - **The attestation covers the ballot**: `cast` recomputes `inputId` and the EIP-712 `InputAvailability` digest from its arguments.
@@ -124,7 +134,7 @@ message contents of `message-vectors.json`.
 
 `crisp_aztec_test` (TXE) covers everything around the proofs. **TXE does not run proof verification** (`verify_honk_proof` and the
 ZKPassport outer-proof check are no-ops), so real verification, the L1 round trip and the public logs need a local network (the
-`../e2e` harness). The ZKPassport fixture is bound to an address TXE has no account for, so the tests re-bind it to a created account
+`../e2e` harness). The ZKPassport fixture is bound to an address and a chain TXE does not have (TXE is rollup version 1), so the tests re-bind it to a created account on TXE's chain
 and move its unique identifier to stand for different documents; that works only because TXE does not check the proof. The `cast`
 tests use zero proofs with the real verification keys of `crisp_aztec_test/src/base_fixture.nr` (`insecure-64`).
 

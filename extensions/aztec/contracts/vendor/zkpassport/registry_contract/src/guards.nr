@@ -1,13 +1,14 @@
 use crate::types::{
     MODE_LATEST_AND_PREVIOUS, MODE_LATEST_ONLY, MODE_VALID_AT_TIMESTAMP, MODE_VALID_WITHIN_WINDOW,
-    REGISTRY_CERTIFICATE, REGISTRY_CIRCUIT, REGISTRY_SANCTIONS,
+    REGISTRY_ATTESTATION_REVOCATION, REGISTRY_CERTIFICATE, REGISTRY_CIRCUIT, REGISTRY_SANCTIONS,
 };
 use aztec::protocol::address::AztecAddress;
 
 pub fn assert_valid_registry_id(registry_id: Field) {
     let ok = (registry_id == REGISTRY_CERTIFICATE)
         | (registry_id == REGISTRY_CIRCUIT)
-        | (registry_id == REGISTRY_SANCTIONS);
+        | (registry_id == REGISTRY_SANCTIONS)
+        | (registry_id == REGISTRY_ATTESTATION_REVOCATION);
     assert(ok, "unknown registry id");
 }
 

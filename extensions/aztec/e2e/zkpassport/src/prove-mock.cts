@@ -78,6 +78,8 @@ type Request = {
   mode?: 'roots'
   /** 32-byte hex: the account the proof is bound to (`bind_user_address`). */
   aztecAddress: string
+  /** The network the proof is bound to: its rollup version, which a contract reads as `context.version()` (the bind's chain id). */
+  chainId: number
   /** `domain` public input: the contract's `zkpassport_domain` hash, decimal or 0x string. */
   domain: string
   /** `scope` (subscope) public input: the round's scope hash, decimal or 0x string. */
@@ -94,6 +96,15 @@ type Request = {
   birthDate: string
   /** Expiry date, YYMMDD. */
   expiryDate: string
+}
+
+/** The chain id entry of the bound data: identifier 2, a 2-byte length, the chain id as few big-endian bytes as hold it. */
+const chainIdEntry = (chainId: number): number[] => {
+  const bytes: number[] = []
+  for (let value = chainId; value > 0; value = Math.floor(value / 256)) bytes.unshift(value % 256)
+  assert(bytes.length >= 1 && bytes.length <= 4, `chain id ${chainId} fits 1 to 4 bytes`)
+
+  return [2, 0, bytes.length, ...bytes]
 }
 
 type Subproof = { proof: string[]; publicInputs: string[]; vkey: string[]; vkeyHash: string; paramCommitment?: bigint }
@@ -300,12 +311,16 @@ const main = async () => {
     disclosures.push({ name, subproof: { ...toSubproof(r), paramCommitment } })
   }
 
+  // The bound data is the account and the network, as `formatBoundData` writes it for a named chain. A local network's rollup
+  // version has no name in the SDK, so the chain id entry is written here.
+  const bound = [...formatBoundData({ user_address: request.aztecAddress }), ...chainIdEntry(request.chainId)]
   const bindInputs = await getBindCircuitInputs(helper.passport, { bind: { user_address: request.aztecAddress } }, SALTS, 0n, domain, scope, now)
   assert(!!bindInputs, 'bind inputs generated')
+  bindInputs.data = [...bound, ...new Array(509 - bound.length).fill(0)]
   const bindR = await proveSubproof('bind', bindInputs)
   chainCheck('bind', bindR)
   const bindCommitment = getParameterCommitmentFromDisclosureProof(bindR.proof)
-  assert((await getBindParameterCommitment(formatBoundData({ user_address: request.aztecAddress }))) === bindCommitment, 'bind param commitment reproduced')
+  assert((await getBindParameterCommitment(bound)) === bindCommitment, 'bind param commitment reproduced')
   disclosures.push({ name: 'bind', subproof: { ...toSubproof(bindR), paramCommitment: bindCommitment } })
 
   // ---- Outer proof ----

@@ -13,7 +13,7 @@ import { ProofType, getCountryParameterCommitment, getProofData } from '@zkpassp
 import { NATIONALITY_MODE, assertCountries } from './rules'
 
 /** The part of a ZKPassport SDK `ProofResult` (mode `compressed`) that registration needs. */
-export type CompressedProofResult = { proof?: string; vkeyHash?: string }
+export type CompressedProofResult = { proof?: string; vkeyHash?: string; version?: string }
 
 /**
  * Subproofs the outer circuit aggregates for a query: 4 for one that only binds the proof to the sender (`register`),
@@ -29,11 +29,27 @@ export type OuterSubproofCount = 4 | 5 | 6
 export const outerPublicInputCount = (subproofs: OuterSubproofCount): number => subproofs + 6
 
 /**
- * The proof capsule blob the verifier loads: `vk(115) ‖ proof(458) ‖ public_inputs(K + 6)`, one field per element. A
- * wrong-shaped blob would only surface on chain as "missing zkpassport proof capsule", so the shape is checked here.
+ * A circuits release (`ProofResult.version`, such as "0.23.0") as the registry keys verification keys by it: major, minor and
+ * patch as 2-byte big-endian numbers, left-aligned in 32 bytes. "0.23.0" is `0x0000001700…00`.
+ */
+export const packCircuitVersion = (version: string): bigint => {
+  const parts = version.split('.').map(Number)
+  if (parts.length !== 3 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) throw new Error(`Invalid circuits version: ${version}`)
+  const [major, minor, patch] = parts as [number, number, number]
+
+  return (BigInt(major) << 240n) | (BigInt(minor) << 224n) | (BigInt(patch) << 208n)
+}
+
+/**
+ * The proof capsule blob the verifier loads: `vk(115) ‖ proof(458) ‖ public_inputs(K + 6) ‖ circuit_version`, one field per
+ * element; the version is the circuits release that made the proof, packed by `packCircuitVersion`. A wrong-shaped blob would
+ * only surface on chain as "missing zkpassport proof capsule", so the shape is checked here.
  * The SDK emits field elements as bare hex, which `Fr.fromString` would misread, so each is parsed as hex.
  */
-export const assembleProofCapsule = (parts: { vk: string[]; proof: string[]; publicInputs: string[] }, subproofs: OuterSubproofCount): Fr[] => {
+export const assembleProofCapsule = (
+  parts: { vk: string[]; proof: string[]; publicInputs: string[]; version: string },
+  subproofs: OuterSubproofCount,
+): Fr[] => {
   const want = outerPublicInputCount(subproofs)
   if (parts.vk.length !== VK_FIELDS || parts.proof.length !== PROOF_FIELDS || parts.publicInputs.length !== want) {
     throw new Error(
@@ -42,7 +58,7 @@ export const assembleProofCapsule = (parts: { vk: string[]; proof: string[]; pub
     )
   }
 
-  return [...parts.vk, ...parts.proof, ...parts.publicInputs].map((field) => Fr.fromHexString(field))
+  return [...parts.vk, ...parts.proof, ...parts.publicInputs].map((field) => Fr.fromHexString(field)).concat(new Fr(packCircuitVersion(parts.version)))
 }
 
 /**
@@ -50,6 +66,9 @@ export const assembleProofCapsule = (parts: { vk: string[]; proof: string[]; pub
  *
  * The verifier library loads the proof from a capsule scoped to the account that sends the transaction, and the
  * circuit constrains every field it reads, so a wrong capsule makes the proof fail instead of being trusted.
+ *
+ * The proof must have been requested bound to the voter's address **and the network** (`.bind('chain', 'aztec_testnet')` or
+ * `'aztec'` in the ZKPassport SDK): the contract rebuilds the bind commitment from the caller and its own rollup version.
  */
 export const registrationCapsule = async (
   contract: AztecAddress,
@@ -57,10 +76,12 @@ export const registrationCapsule = async (
   result: CompressedProofResult,
   subproofs: OuterSubproofCount,
 ): Promise<Capsule> => {
-  if (!result.proof || !result.vkeyHash) throw new Error('A compressed ZKPassport proof result carries the outer proof and its vkey hash')
+  if (!result.proof || !result.vkeyHash || !result.version) {
+    throw new Error('A compressed ZKPassport proof result carries the outer proof, its vkey hash and the circuits version')
+  }
   const { proof, publicInputs } = getProofData(result.proof, outerPublicInputCount(subproofs))
   const vk = await fetchOuterVk(result.vkeyHash)
-  const fields = assembleProofCapsule({ vk, proof, publicInputs }, subproofs)
+  const fields = assembleProofCapsule({ vk, proof, publicInputs, version: result.version }, subproofs)
 
   return new Capsule(contract, new Fr(PROOF_CAPSULE_SLOT), fields, sender)
 }

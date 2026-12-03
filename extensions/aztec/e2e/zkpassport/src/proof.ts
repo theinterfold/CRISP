@@ -36,6 +36,8 @@ export const packCircuitVersion = (semver: string): bigint => {
 export type MockRegistrationProofOptions = {
   /** The Aztec account that will send the `register` transaction: the proof is bound to it (`bind_user_address`). */
   aztecAddress: string
+  /** The network the contract runs on, as its rollup version (`context.version()`): a registration proof binds the account and the chain. */
+  chainId: number
   /** The contract's `zkpassport_domain` hash (the `domain` public input). */
   domain: bigint
   /** The round's scope string (`CRISPAztecProgram.scopeOf(e3Id)`); its hash is the `scope` public input. */
@@ -68,6 +70,8 @@ export type MockRegistrationProof = {
   proof: string
   /** `ProofResult.vkeyHash`: the outer circuit's verification key hash, which the registry has to accept. */
   vkeyHash: string
+  /** `ProofResult.version`: the circuits release that made the proof; the capsule carries it after the public inputs. */
+  version: string
   /** The outer circuit's verification key (115 fields); the SDK would fetch it by `vkeyHash`, here it comes with the proof. */
   vkeyFields: string[]
   proofFields: string[]
@@ -178,6 +182,7 @@ export const generateMockRegistrationProof = async (options: MockRegistrationPro
   const year = new Date(now * 1000).getUTCFullYear()
   const result = await runProver<ProverResult>({
     aztecAddress: options.aztecAddress,
+    chainId: options.chainId,
     domain: options.domain.toString(),
     scope: scopeHash(options.scope).toString(),
     minAge: options.minAge ?? 0,
@@ -195,6 +200,7 @@ export const generateMockRegistrationProof = async (options: MockRegistrationPro
     subproofs: Number(result.circuit.slice('outer_count_'.length)) as 4 | 5 | 6,
     proof: [...result.publicInputs, ...result.proofFields].map(bare).join(''),
     vkeyHash: result.vkeyHash,
+    version: result.circuitVersion,
     vkeyFields: result.vkeyFields,
     proofFields: result.proofFields,
     publicInputs: result.publicInputs,

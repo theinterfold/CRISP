@@ -19,7 +19,8 @@ await seedLocalRegistry(context) // idempotent: deploys, seeds the mock roots + 
 // zkpassportDomainHash: domainHash('<your domain>')
 
 const proof = await generateMockRegistrationProof({
-  aztecAddress: session.address.toString(), // the proof is bound to the sender
+  aztecAddress: session.address.toString(), // the proof is bound to the sender ...
+  chainId: session.rollupVersion, // ... and to the network, whose chain id is its rollup version
   domain: domainHash('<your domain>'),
   scope: scopeOf(chainId, l1Program, e3Id), // hashed to the round's scope_hash
   minAge: 18, // 0 → outer_count_4, > 0 → outer_count_5
