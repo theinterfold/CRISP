@@ -608,15 +608,15 @@
       "constructorArgs": {}
     },
     "CRISPProgram": {
-      "address": "0xeCA6589a150905E7a52111b18610cb098159bc22",
-      "blockNumber": 12220039,
+      "address": "0x1b3a9c730b3D46Db0f9A57938F84cE3B58E49De4",
+      "blockNumber": 12268626,
       "constructorArgs": {
         "initialOwner": "0x8837e47c4Bb520ADE83AAB761C3B60679443af1B",
         "verifierAddress": "0xA3E42546Bc343ef68dd9DB78798D87861BE8e1A5",
         "honkVerifierAddress": "0x6898076f676cf2121465c7989dc417dE7D245D7c",
         "onchainHonkVerifierAddress": "0xE77Af9b6c13DBA65Ef103b9971367ca21e686bA9",
-        "dataAvailabilityVerifierAddress": "0x258EE786Cf73565eac606e09Ed93D40E349481BC",
-        "availabilityFinalizationWindow": 0,
+        "dataAvailabilityVerifierAddress": "0x7a692d2417449FC8f232DF368564A6B0A25D0B23",
+        "availabilityFinalizationWindow": 10800,
         "inputAvailabilitySigner": "0x8837e47c4Bb520ADE83AAB761C3B60679443af1B",
         "imageId": "0x8f89dce6af1131013a8606177f2d2ba3ca7c4c1a61b1b094cd3228c2896355e6"
       }
@@ -628,6 +628,14 @@
     "SelfRegistry": {
       "address": "0x3c906Be82Fc4C642C08db141C7F85254fD792B8E",
       "blockNumber": 12220044
+    },
+    "AvailVectorXDataAvailabilityVerifier": {
+      "address": "0x7a692d2417449FC8f232DF368564A6B0A25D0B23",
+      "blockNumber": 12268625,
+      "constructorArgs": {
+        "bridge": "0x967F7DdC4ec508462231849AE81eeaa68Ad01389",
+        "vectorx": "0xe542db219a7e2b29c7aeaeace242c9a2cd528f96"
+      }
     }
   }
 }
