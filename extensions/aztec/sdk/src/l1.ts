@@ -126,12 +126,21 @@ export const getSentMessages = async (client: PublicClient, program: Address, e3
  */
 const withHeadroom = (estimate: bigint): bigint => estimate + estimate / 4n
 
+/**
+ * The fee caps of every L1 write. Sepolia's base fee swings by a factor of five within minutes at a level of hundreds of
+ * wei, and a transaction whose `maxFeePerGas` is the node's estimate (a small multiple of the current base fee) stays
+ * pending when the base fee rises. Its nonce then blocks every later write of the account: on 2026-12-03 a relay
+ * waited two hours, and the receipt timeout of 180 s queued a new transaction behind it every three minutes. The
+ * price paid is the base fee plus the tip, never the cap, so a high cap costs nothing.
+ */
+const FEE_CAPS = { maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000n } as const
+
 /** Relay the committee key to Aztec. Permissionless; the key is read from Interfold. */
 export const publishCommitteeKey = async (wallet: WalletClient, client: PublicClient, program: Address, e3Id: bigint): Promise<Hex> => {
   const call = { address: program, abi: programAbi, functionName: 'publishCommitteeKey', args: [e3Id], account: wallet.account } as const
   const { request } = await client.simulateContract(call)
 
-  return wallet.writeContract({ ...request, gas: withHeadroom(await client.estimateContractGas(call)) })
+  return wallet.writeContract({ ...request, gas: withHeadroom(await client.estimateContractGas(call)), ...FEE_CAPS })
 }
 
 /** The Outbox witness of the ROOT message, as `getL2ToL1MembershipWitness` reports it. */
@@ -154,7 +163,7 @@ export const submitInputRoot = async (
   } as const
   const { request } = await client.simulateContract(call)
 
-  return wallet.writeContract({ ...request, gas: withHeadroom(await client.estimateContractGas(call)) })
+  return wallet.writeContract({ ...request, gas: withHeadroom(await client.estimateContractGas(call)), ...FEE_CAPS })
 }
 
 // ---------------------------------------------------------------------------------------------------------
