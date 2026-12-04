@@ -59,12 +59,12 @@ chains:
     rpc_url: "wss://ethereum-sepolia-rpc.publicnode.com"
     chain_id: 11155111
     data_availability:
-      mode: mock_http
-      rpc_url: "http://127.0.0.1:4000/availability"
+      mode: avail
+      rpc_url: "https://turing-rpc.avail.so/rpc"
     contracts:
       e3_program:
-        address: "0xeCA6589a150905E7a52111b18610cb098159bc22"
-        deploy_block: 12220039
+        address: "0x1b3a9c730b3D46Db0f9A57938F84cE3B58E49De4"
+        deploy_block: 12268626
       interfold:
         address: "0x5611c8aa517FE57D05229Ff94eA37E88b1b8FDDB"
         deploy_block: 12219881

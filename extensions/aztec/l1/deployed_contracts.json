@@ -1,13 +1,13 @@
 {
   "sepolia": {
     "CRISPAztecProgram": {
-      "address": "0xe66F394c334607b76a7BA003358C7EA40B1a800D",
-      "blockNumber": 12264094,
+      "address": "0xA2b8C15F4CC09ad61Bd10f5C4573A1327a3D2986",
+      "blockNumber": 12268629,
       "constructorArgs": {
         "initialOwner": "0x8837e47c4Bb520ADE83AAB761C3B60679443af1B",
         "openVmVerifier": "0xA3E42546Bc343ef68dd9DB78798D87861BE8e1A5",
         "imageId": "0x8f89dce6af1131013a8606177f2d2ba3ca7c4c1a61b1b094cd3228c2896355e6",
-        "dataAvailabilityVerifier": "0x258EE786Cf73565eac606e09Ed93D40E349481BC",
+        "dataAvailabilityVerifier": "0x7a692d2417449FC8f232DF368564A6B0A25D0B23",
         "minVotingDuration": "3600",
         "remoteFinalityWindow": "10800",
         "inbox": "0x7cdC32Dd7d008870A95f1837Ffd7229ef676EF8A",
@@ -16,13 +16,13 @@
       }
     },
     "CRISPAztecVotesProgram": {
-      "address": "0xb42772d7b79901d7269202d9b5F366E4dC0F7275",
-      "blockNumber": 12220048,
+      "address": "0x6395e7646664255dB0d22885bB2f7f1D564cb977",
+      "blockNumber": 12268632,
       "constructorArgs": {
         "initialOwner": "0x8837e47c4Bb520ADE83AAB761C3B60679443af1B",
         "openVmVerifier": "0xA3E42546Bc343ef68dd9DB78798D87861BE8e1A5",
         "imageId": "0x8f89dce6af1131013a8606177f2d2ba3ca7c4c1a61b1b094cd3228c2896355e6",
-        "dataAvailabilityVerifier": "0x258EE786Cf73565eac606e09Ed93D40E349481BC",
+        "dataAvailabilityVerifier": "0x7a692d2417449FC8f232DF368564A6B0A25D0B23",
         "minVotingDuration": "3600",
         "remoteFinalityWindow": "10800",
         "inbox": "0x7cdC32Dd7d008870A95f1837Ffd7229ef676EF8A",
