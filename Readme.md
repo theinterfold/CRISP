@@ -259,13 +259,15 @@ Before starting the CRISP server with Avail:
 4. Deploy CRISP with `INPUT_AVAILABILITY_SIGNER` set to the Ethereum address derived from the
    server's `PRIVATE_KEY`. On every network, the server `PRIVATE_KEY` must be the key of the signer
    address that CRISPProgram stores. The current Sepolia deployment used
-   `CRISP_UNPROVED_TEST=1 ALLOW_SEPOLIA_UNPROVED_COMPUTE=true USE_MOCKS=true MOCK_DATA_AVAILABILITY=true`.
+   `CRISP_UNPROVED_TEST=1 ALLOW_SEPOLIA_UNPROVED_COMPUTE=true USE_MOCKS=true MOCK_DATA_AVAILABILITY=false`.
    `USE_MOCKS=true` deploys the mock voting token and selects the mock data-availability verifier,
    unless `MOCK_DATA_AVAILABILITY=false` keeps Avail. It does not select a compute mock: every
    network except the isolated local chain deploys the real OpenVM receipt verifier, unless
    `CRISP_UNPROVED_TEST=1` and `ALLOW_SEPOLIA_UNPROVED_COMPUTE=true` opt in to the unproved verifier
    on Sepolia. Ciphernodes read all inputs on a chain from one data-availability source, so keep
-   Avail on a shared network.
+   Avail on a shared network. A Sepolia ciphernode with `mode: mock_http` cannot fetch the outputs and stalls
+   decryption. VectorX proves Avail blocks to Sepolia with a lag of about two hours, so a round result
+   arrives a few hours after its input window closes.
 5. Schedule voting after the current on-chain committee setup budget. The server reads that bound
    from `CRISPProgram.earliestVotingStart()` and adds `VOTING_START_BUFFER_SECONDS` for transaction
    mining. `E3_DURATION` starts at that fixed voting time; it covers voting plus the VectorX
