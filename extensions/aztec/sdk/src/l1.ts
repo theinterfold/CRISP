@@ -126,21 +126,49 @@ export const getSentMessages = async (client: PublicClient, program: Address, e3
  */
 const withHeadroom = (estimate: bigint): bigint => estimate + estimate / 4n
 
+const TIP = 1_000_000n
+const RECEIPT_TIMEOUT_MS = 60_000
+const MAX_REPLACEMENTS = 5
+
 /**
- * The fee caps of every L1 write. Sepolia's base fee swings by a factor of five within minutes at a level of hundreds of
- * wei, and a transaction whose `maxFeePerGas` is the node's estimate (a small multiple of the current base fee) stays
- * pending when the base fee rises. Its nonce then blocks every later write of the account: on 2026-12-03 a relay
- * waited two hours, and the receipt timeout of 180 s queued a new transaction behind it every three minutes. The
- * price paid is the base fee plus the tip, never the cap, so a high cap costs nothing.
+ * Send an L1 write and wait for it. The fee cap follows the latest base fee (twice the base fee plus the tip, so a rise
+ * of the base fee does not strand the transaction); the price paid is the base fee plus the tip, never the cap. Sepolia's
+ * base fee swings by a factor of five within minutes, and on 2026-12-03 a transaction priced at the node's estimate stayed
+ * pending for two hours: its nonce blocked every later write, and a new transaction queued behind it every three minutes.
+ * When no receipt arrives in time, the write is sent again with the SAME nonce and double the fee, which replaces the
+ * pending transaction. Any of the sent transactions can be the one that mines, so the first receipt wins.
  */
-const FEE_CAPS = { maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000n } as const
+const sendWithReplacement = async (
+  wallet: WalletClient,
+  client: PublicClient,
+  request: Parameters<WalletClient['writeContract']>[0],
+  gas: bigint,
+): Promise<Hex> => {
+  const account = wallet.account
+  if (!account) throw new Error('The L1 wallet has no account')
+  const nonce = await client.getTransactionCount({ address: account.address, blockTag: 'pending' })
+  const { baseFeePerGas } = await client.getBlock({ blockTag: 'latest' })
+  let maxFeePerGas = 2n * (baseFeePerGas ?? 0n) + TIP
+  let maxPriorityFeePerGas = TIP
+  const sent: Hex[] = []
+  for (let attempt = 0; ; attempt++) {
+    sent.push(await wallet.writeContract({ ...request, gas, nonce, maxFeePerGas, maxPriorityFeePerGas } as typeof request))
+    try {
+      return await Promise.any(sent.map(async (hash) => (await client.waitForTransactionReceipt({ hash, timeout: RECEIPT_TIMEOUT_MS })).transactionHash))
+    } catch (error) {
+      if (attempt >= MAX_REPLACEMENTS) throw error
+      maxFeePerGas *= 2n
+      maxPriorityFeePerGas *= 2n
+    }
+  }
+}
 
 /** Relay the committee key to Aztec. Permissionless; the key is read from Interfold. */
 export const publishCommitteeKey = async (wallet: WalletClient, client: PublicClient, program: Address, e3Id: bigint): Promise<Hex> => {
   const call = { address: program, abi: programAbi, functionName: 'publishCommitteeKey', args: [e3Id], account: wallet.account } as const
   const { request } = await client.simulateContract(call)
 
-  return wallet.writeContract({ ...request, gas: withHeadroom(await client.estimateContractGas(call)), ...FEE_CAPS })
+  return sendWithReplacement(wallet, client, request, withHeadroom(await client.estimateContractGas(call)))
 }
 
 /** The Outbox witness of the ROOT message, as `getL2ToL1MembershipWitness` reports it. */
@@ -163,7 +191,7 @@ export const submitInputRoot = async (
   } as const
   const { request } = await client.simulateContract(call)
 
-  return wallet.writeContract({ ...request, gas: withHeadroom(await client.estimateContractGas(call)), ...FEE_CAPS })
+  return sendWithReplacement(wallet, client, request, withHeadroom(await client.estimateContractGas(call)))
 }
 
 // ---------------------------------------------------------------------------------------------------------
