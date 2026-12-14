@@ -1684,6 +1684,53 @@ mod tests {
             .unwrap();
     }
 
+    /// The whole entry point, in the order a request meets it: a round whose census reads as empty
+    /// is refused for its root, and the first registration's request then gets past the capacity
+    /// pre-check and the pass check to the part that needs the chain (`attest_staged`), with its
+    /// tag given back.
+    #[tokio::test]
+    async fn the_first_registration_is_not_refused_for_storage_at_the_entry_point() {
+        let chain = Chain::with(vec![]);
+        let verdict = Arc::new(Verdict(true, AtomicUsize::new(0)));
+        let mut service = test_service(1 << 30);
+        service.remote = Some(RemoteInputs::for_test(
+            chain.clone(),
+            StagingPasses::new(verdict.clone(), 16, CHAIN_ID, program())
+                .with_refresh_interval(Duration::ZERO),
+        ));
+        service
+            .round_records
+            .insert(
+                format!("{}{}", crate::server::repo::CRISP_KEY_PREFIX, e3_id()),
+                &b"round"[..],
+            )
+            .unwrap();
+        service.remote.as_ref().unwrap().passes.cache_window(
+            e3_id(),
+            RoundWindow {
+                program: Address::ZERO,
+                input_end: wall_clock_seconds() + 3600,
+                mock_documents: false,
+            },
+        );
+
+        let error = service.stage_remote_input(request()).await.unwrap_err();
+        assert_eq!(input_rejection_message(&error), Some(UNKNOWN_ROOT));
+
+        // The member registers. The next request passes every check that needs no chain read: it
+        // fails only at the read of Interfold, which the test has no node for, and gets its tag back.
+        lock(&chain.roots).push(census_root());
+        let error = service.stage_remote_input(request()).await.unwrap_err();
+        assert!(input_rejection_message(&error).is_none(), "{error:#}");
+        let text = format!("{error:#}");
+        assert!(
+            !text.contains("quota") && !text.contains("registrations"),
+            "{text}"
+        );
+        assert_eq!(verdict.1.load(Ordering::SeqCst), 1);
+        assert!(service.staging_tags.is_empty());
+    }
+
     /// The census bound is applied once the census is known, before a tag is taken or a proof is
     /// verified.
     #[tokio::test]

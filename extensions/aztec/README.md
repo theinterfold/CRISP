@@ -154,6 +154,11 @@ is built with `INTERFOLD_ADDRESS` and maps each log's 96-bit `round_id` to the f
   server keeps running byte counters, so a request reads two numbers rather than the store. Accounts can still request rounds
   directly on Interfold, and each costs a registration per staged key: the program contracts, not the server, decide who may open
   a round, and a server that does not trust that sets `STAGING_ALLOW_MOCK_ROUNDS=false` (the default off a local chain).
+- **One consistent Aztec node.** The ingest reads the proven tip, the logs up to it and the timestamp of that block from
+  `AZTEC_NODE_URL`, and the release of expired staged bytes trusts that the logs cover the block the timestamp names. A node serves
+  all three from one store, and a node that lacks the block fails the timestamp read, so nothing is released then. A load
+  balancer that spreads these calls over nodes at different heights breaks that: point `AZTEC_NODE_URL` at one node, or make the
+  balancer sticky.
 - **One signer.** The attestation key is the server's `PRIVATE_KEY`. Rotating it requires a new Aztec deployment, and two servers
   cannot both serve one Aztec round.
 - **Chain clocks.** `expires_at` is compared with the Aztec block time, which lags the wall clock on an idle chain; the server uses
