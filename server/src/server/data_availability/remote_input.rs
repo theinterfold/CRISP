@@ -537,20 +537,20 @@ impl AvailabilityService {
         proven_clock: u64,
     ) -> anyhow::Result<usize> {
         let _storage = lock(&self.storage);
-        let (mut released, mut bytes) = (0, 0u64);
+        let mut released = 0;
         for entry in self.staging_expiry.scan_prefix(e3_id.to_be_bytes::<32>()) {
             let (key, held) = entry?;
             if !expiry_of(&held).is_some_and(|expires_at| expires_at < proven_clock) {
                 continue;
             }
+            // The counter follows each removal, so a failure later in the loop leaves it exact.
             if let Some(object) = self.remote_objects.remove(&key)? {
-                bytes += object.len() as u64;
+                lock(&self.staged_bytes).remove(e3_id, object.len() as u64);
                 released += 1;
             }
             self.staging_expiry.remove(&key)?;
         }
         if released > 0 {
-            lock(&self.staged_bytes).remove(e3_id, bytes);
             self.remote_objects.flush()?;
             self.staging_expiry.flush()?;
         }
@@ -562,18 +562,18 @@ impl AvailabilityService {
     pub fn release_remote_objects(&self, e3_id: U256) -> anyhow::Result<usize> {
         let _storage = lock(&self.storage);
         self.release_staging_passes(e3_id)?;
-        let (mut released, mut bytes) = (0, 0u64);
+        let mut released = 0;
         for entry in self.remote_objects.scan_prefix(e3_id.to_be_bytes::<32>()) {
             let (key, object) = entry?;
             self.remote_objects.remove(key)?;
-            bytes += object.len() as u64;
+            // The counter follows each removal, so a failure later in the loop leaves it exact.
+            lock(&self.staged_bytes).remove(e3_id, object.len() as u64);
             released += 1;
         }
         for entry in self.staging_expiry.scan_prefix(e3_id.to_be_bytes::<32>()) {
             self.staging_expiry.remove(entry?.0)?;
         }
         if released > 0 {
-            lock(&self.staged_bytes).remove(e3_id, bytes);
             self.remote_objects.flush()?;
         }
         self.staging_expiry.flush()?;
