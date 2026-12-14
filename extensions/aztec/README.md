@@ -1,13 +1,13 @@
 # CRISP on Aztec
 
 Voters register with ZKPassport and cast CRISP ballots on Aztec v6; Interfold, the committee and the compute stay on Ethereum.
-The poll creator makes one L1 transaction (`Interfold.request`); voter transactions are paid by Aztec's SponsoredFPC; every relay
+The poll creator makes one L1 transaction (`Interfold.request`); voter transactions are paid by Aztec's SponsoredFPC on the testnet and by `CrispFpc` (single-use operator tickets) where there is none; every relay
 step is permissionless (`keeper/`). See `../README.md` for the cross-chain flow.
 
 | Path | Contents |
 | --- | --- |
 | `l1/` | `CRISPAztecProgram`: Inbox (ROUND, KEY) and Outbox (ROOT) adapter over `CRISPRemoteProgram`. |
-| `contracts/` | aztec-nr `CrispAztec`: ZKPassport registration (age, nationality), census LeanIMT, ballot verification, input LazyIMT, close. Vendored ZKPassport Aztec verifier/registry. |
+| `contracts/` | aztec-nr `CrispFpc` (`contracts/crisp_fpc`: the fee payer of mainnet, with its design, funding and ops notes) and `CrispAztec`: ZKPassport registration (age, nationality), census LeanIMT, ballot verification, input LazyIMT, close. Vendored ZKPassport Aztec verifier/registry. |
 | `sdk/` | `@crisp-e3/aztec`: voter client, deploy, L1 helpers, round rules and nationality commitments, log readers, generated bindings. |
 | `keeper/` | Relay service: open round, relay and publish key, close round, submit root. |
 | `ingest/` | Rust crate the CRISP server uses to read `INPUT_COMMITTED` logs. |
@@ -29,7 +29,7 @@ SDK does not either, so applications must recompute it from `RoundRules` and ref
 `credits` is at least 1. `allowMockDocuments` is refused unless the deployment
 allows mock documents (testnets only). Only the creator needs an Ethereum wallet.
 
-The voter submits the ZKPassport proof from an Aztec account (fees by SponsoredFPC) to `CrispAztec.register*`, which verifies it
+The voter submits the ZKPassport proof from an Aztec account (fees by SponsoredFPC or `CrispFpc`) to `CrispAztec.register*`, which verifies it
 in private and inserts the slot into the census; the SDK's `client.register` picks the entry point that fits the round's rules.
 See `contracts/README.md` for the entry points and the nationality commitment.
 

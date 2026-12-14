@@ -1,0 +1,9 @@
+[package]
+name = "crisp_fpc_test"
+type = "lib"
+authors = ["Gnosis Guild / Interfold"]
+
+[dependencies]
+aztec = { git = "https://github.com/aztec-labs-eng/aztec-nr", tag = "v6.0.0", directory = "aztec" }
+crisp_fpc = { path = "../crisp_fpc" }
+crisp_aztec_lib = { path = "../crisp_aztec_lib" }

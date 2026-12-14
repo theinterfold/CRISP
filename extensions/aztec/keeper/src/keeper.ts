@@ -10,7 +10,9 @@ import {
   type RoundClosed,
   type WithOrigin,
   CrispAztecVotes,
+  accountKeysFromHex,
   connectAztec,
+  feeJuiceBalance,
   getEnrolledMessages,
   getL1Round,
   getRootWitness,
@@ -59,7 +61,23 @@ export class Keeper {
   }
 
   static async start(config: KeeperConfig, log: Log): Promise<Keeper> {
-    const session = await connectAztec(config.aztecNodeUrl)
+    const session = await connectAztec(
+      config.aztecNodeUrl,
+      config.fee.mode === 'account'
+        ? {
+            feeFromAccount: true,
+            account: accountKeysFromHex(config.fee.account),
+          }
+        : {},
+    )
+    if (config.fee.mode === 'account') {
+      const balance = await feeJuiceBalance(session)
+      log(`The keeper pays its own Aztec fees: account ${session.address.toString()} holds ${balance} Fee Juice (wei)`)
+      if (balance === 0n) {
+        await session.stop()
+        throw new Error(`The keeper's Aztec account ${session.address.toString()} holds no Fee Juice: bridge some to it and claim it (see the FPC README)`)
+      }
+    }
     // The passport entry loads ZKPassport, which a keeper of token-weighted rounds has no use for.
     const crisp =
       config.kind === 'votes'

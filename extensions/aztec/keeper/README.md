@@ -1,7 +1,8 @@
 # CRISP Aztec keeper
 
 A service that takes the steps of an Aztec round nobody else has a reason to take. All are permissionless; the keeper only needs an
-L1 account with gas and an Aztec node (Aztec fees are paid by the SponsoredFPC). For every round the L1 program announced
+L1 account with gas and an Aztec node. Its own Aztec transactions are paid by the SponsoredFPC (testnet), or, with `AZTEC_FEE=account`, from the Fee Juice of its
+account (below; mainnet has no SponsoredFPC). For every round the L1 program announced
 (`RoundConfigSent`), it does what is due, read from chain state:
 
 | Step         | When                                                         | Effect                                            |
@@ -38,6 +39,14 @@ pnpm -C extensions/aztec/keeper start
 `CRISP_AZTEC_PROGRAM` is `CRISPAztecProgram` (`CRISPAztecVotesProgram` for `CRISP_AZTEC_KIND=votes`) on L1 and `CRISP_AZTEC_CONTRACT`
 is `crisp_aztec` (`crisp_aztec_votes`) on Aztec. `KEEPER_START_BLOCK` (default `0`) is the first L1 block to look for rounds in: set it to the
 program's deployment block on a public network. `KEEPER_POLL_INTERVAL_MS` defaults to `10000`.
+
+### Fees on a network without a SponsoredFPC
+
+`AZTEC_FEE=account` makes the keeper send as a fixed account and pay every fee from that account's Fee Juice balance. Set
+`AZTEC_ACCOUNT_SECRET`, `AZTEC_ACCOUNT_SALT` and `AZTEC_ACCOUNT_SIGNING_KEY` (hex; keep them: they are the account, which needs no
+deployment) and fund the address the keeper logs at start: bridge Fee Juice to it from L1 and claim it (`../contracts/crisp_fpc/README.md`,
+"Funding"). The keeper refuses to start with an empty balance. A round costs it a handful of small transactions (`open_round`,
+`publish_key`, `close_round`); see the FPC README for what they cost. Keep a margin: an empty account stalls every round.
 
 ## Things that are not obvious
 

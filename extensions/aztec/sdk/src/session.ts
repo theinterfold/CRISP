@@ -6,27 +6,37 @@
 
 import { AztecAddress } from '@aztec-labs/aztec.js/addresses'
 import { getContractInstanceFromInstantiationParams } from '@aztec-labs/aztec.js/contracts'
-import { SponsoredFeePaymentMethod } from '@aztec-labs/aztec.js/fee'
+import { getFeeJuiceBalance } from '@aztec-labs/aztec.js/utils'
+import { type FeePaymentMethod, SponsoredFeePaymentMethod } from '@aztec-labs/aztec.js/fee'
 import { createAztecNodeClient } from '@aztec-labs/aztec.js/node'
 import { SPONSORED_FPC_SALT } from '@aztec-labs/constants'
 import { Fq, Fr } from '@aztec-labs/foundation/curves/bn254'
 import { SponsoredFPCContract } from '@aztec-labs/noir-contracts.js/SponsoredFPC'
+import { Gas } from '@aztec-labs/stdlib/gas'
 import type { AztecNode } from '@aztec-labs/stdlib/interfaces/client'
 import { EmbeddedWallet, type EmbeddedWalletOptions } from '@aztec-labs/wallets/embedded'
+
+import { CrispFpcFeePaymentMethod } from './fpc'
+import type { FeeTicket } from './fpc-ticket'
 
 /**
  * A connection to an Aztec network: a node, a wallet holding one account, and the sponsor that pays its fees.
  *
  * The account is an initializerless Schnorr account. It needs no deployment transaction. By default its keys are random:
  * nothing links two sessions and nothing is stored once the process exits, so a voter's account is disposable and a
- * keeper's holds no funds. The fee is paid by the network's canonical SponsoredFPC, which sponsors every transaction.
+ * keeper's holds no funds. The fee is paid by the network's canonical SponsoredFPC, which sponsors every transaction, or by a
+ * `CrispFpc` when `ConnectOptions.fpc` names one (mainnet has no SponsoredFPC).
  */
 export type AztecSession = {
   node: AztecNode
   wallet: EmbeddedWallet
   /** The account every transaction is sent from. A ZKPassport proof is bound to this address. */
   address: AztecAddress
-  fee: { paymentMethod: SponsoredFeePaymentMethod }
+  /**
+   * How every transaction pays. With a `CrispFpc` the gas limits are fixed (`ConnectOptions.fpc.gasLimits`): the wallet would
+   * otherwise simulate with estimation limits far above the FPC's policy, and the FPC refuses those.
+   */
+  fee: { paymentMethod?: FeePaymentMethod; gasSettings?: { gasLimits: Gas; teardownGasLimits: Gas } }
   /** The rollup version L1 messages are addressed to. */
   rollupVersion: number
   /** The L1 chain the rollup settles on. */
@@ -49,6 +59,25 @@ export type ConnectOptions = {
   account?: { secret: Fr; salt: Fr; signingKey: Fq }
   /** The PXE's store. Default: the wallet's own. A browser passes an in-memory store, so that every tab can hold a session. */
   pxeStore?: NonNullable<EmbeddedWalletOptions['pxe']>['store']
+  /**
+   * Pay every fee from the account's own Fee Juice balance, with no fee payer: for a keeper on a network without a SponsoredFPC. The
+   * account must be funded (`account` keys that stay the same between runs, Fee Juice bridged to its address and claimed).
+   * Mutually exclusive with `fpc`.
+   */
+  feeFromAccount?: boolean
+  /**
+   * Pay fees through this `CrispFpc` instead of the SponsoredFPC: its address and where the account's tickets come from (the
+   * operator's service: `signFeeTicket` on its side). The FPC must be deployed; the wallet learns its instance from the node.
+   */
+  fpc?: {
+    address: AztecAddress
+    getTicket: (account: AztecAddress) => Promise<FeeTicket>
+    /**
+     * The gas limits of every transaction: at most the policy's `max_l2_gas` and `max_da_gas`, at least what the dearest call uses
+     * (a `cast` or a registration). Gas is charged as used, not as limited. Default: the node's per-transaction maximum (`txsLimits.gas`), which is also what a wallet declares without limits.
+     */
+    gasLimits?: { l2Gas: number; daGas: number }
+  }
 }
 
 export const connectAztec = async (nodeUrl: string, options: ConnectOptions = {}): Promise<AztecSession> => {
@@ -60,14 +89,31 @@ export const connectAztec = async (nodeUrl: string, options: ConnectOptions = {}
   try {
     const { secret, salt, signingKey } = options.account ?? { secret: Fr.random(), salt: Fr.random(), signingKey: Fq.random() }
     const account = await wallet.createSchnorrInitializerlessAccount(secret, salt, signingKey)
-    const fpc = await sponsoredFpc()
-    await wallet.registerContract(fpc, SponsoredFPCContract.artifact)
+    if (options.fpc && options.feeFromAccount) throw new Error('Pay fees through a CrispFpc or from the account, not both')
+    let paymentMethod: FeePaymentMethod | undefined
+    let gasSettings: AztecSession['fee']['gasSettings']
+    if (options.feeFromAccount) {
+      paymentMethod = undefined
+    } else if (options.fpc) {
+      const instance = await node.getContract(options.fpc.address)
+      if (!instance) throw new Error(`No contract is deployed at the fee payer ${options.fpc.address.toString()}`)
+      // Dynamic so that the artifact (1.7 MB) is a chunk only a session with a CrispFpc fetches.
+      const { CrispFpcContractArtifact } = await import('./bindings/CrispFpc')
+      await wallet.registerContract(instance, CrispFpcContractArtifact)
+      paymentMethod = new CrispFpcFeePaymentMethod(options.fpc.address, account.address, options.fpc.getTicket)
+      const { l2Gas, daGas } = options.fpc.gasLimits ?? (await node.getNodeInfo()).txsLimits.gas
+      gasSettings = { gasLimits: new Gas(daGas, l2Gas), teardownGasLimits: new Gas(0, 0) }
+    } else {
+      const fpc = await sponsoredFpc()
+      await wallet.registerContract(fpc, SponsoredFPCContract.artifact)
+      paymentMethod = new SponsoredFeePaymentMethod(fpc.address)
+    }
 
     return {
       node,
       wallet,
       address: account.address,
-      fee: { paymentMethod: new SponsoredFeePaymentMethod(fpc.address) },
+      fee: { ...(paymentMethod && { paymentMethod }), ...(gasSettings && { gasSettings }) },
       rollupVersion: await node.getVersion(),
       l1ChainId: await node.getChainId(),
       stop: () => wallet.stop(),
@@ -77,3 +123,14 @@ export const connectAztec = async (nodeUrl: string, options: ConnectOptions = {}
     throw error
   }
 }
+
+/** An account's keys from the hex strings a configuration holds (`Fr`/`Fq` are not a keeper's concern). */
+export const accountKeysFromHex = (keys: { secret: string; salt: string; signingKey: string }) => ({
+  secret: Fr.fromHexString(keys.secret),
+  salt: Fr.fromHexString(keys.salt),
+  signingKey: Fq.fromHexString(keys.signingKey),
+})
+
+/** The Fee Juice an address holds, in wei-like units (18 decimals): the session's account by default. Monitor an FPC's with its address. */
+export const feeJuiceBalance = (session: Pick<AztecSession, 'node' | 'address'>, address: AztecAddress = session.address): Promise<bigint> =>
+  getFeeJuiceBalance(address, session.node)

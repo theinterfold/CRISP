@@ -8,7 +8,8 @@
   "scripts": {
     "e2e": "tsx src/run.ts",
     "deploy:votes": "tsx src/deploy-votes.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "fpc": "tsx src/fpc.ts"
   },
   "dependencies": {
     "@aztec-labs/accounts": "6.0.0",

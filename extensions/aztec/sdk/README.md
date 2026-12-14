@@ -8,6 +8,7 @@ import { connectAztec, buildCast } from '@crisp-e3/aztec'
 import { CrispAztec } from '@crisp-e3/aztec/passport'
 
 const session = await connectAztec('http://localhost:8080') // a fresh account, fees paid by the SponsoredFPC
+// Mainnet has no SponsoredFPC: pass `{ fpc: { address, getTicket } }` (a `CrispFpc` and the operator's ticket service)
 const crisp = await CrispAztec.connect(session, contractAddress)
 
 await crisp.register({ e3Id, slot, proof: zkPassportResult }) // ZKPassport `compressed` result, bound to session.address
@@ -52,6 +53,11 @@ contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` 
 - **Sessions must prove client-side.** `connectAztec(url, { prove })` defaults to `true`. The embedded wallet's simulation skips
   the `verify_honk_proof` recursion, so unproven transactions are not checked against the ZKPassport or ballot proofs; a public
   network rejects them, a local network accepts them.
+- **`CrispFpc` tickets.** `connectAztec(url, { fpc: { address, getTicket } })` pays through a `CrispFpc`; `getTicket(account)` is called for every
+  payment the wallet builds (a simulation and the send each build one) and must return a fresh ticket (`signFeeTicket` on the issuer's side,
+  `feeTicketDigest` for the bytes). The session then fixes the gas limits (`fpc.gasLimits`, default the node's per-transaction maximum): the
+  wallet would simulate with estimation limits far above the FPC's policy, which the FPC refuses. `connectAztec(url, { feeFromAccount: true, account })`
+  pays from the account's own Fee Juice instead (a keeper on mainnet). `feeJuiceBalance(session, address)` reads any address's balance.
 - **The SponsoredFPC is not visible through `getContract`**, so the session does not check for it; a transaction fails if the
   network has none.
 - **L1→L2 messages need a block.** `openRound` and `publishKey` wait until a block includes the Inbox message; an idle local

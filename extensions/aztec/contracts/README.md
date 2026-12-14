@@ -1,7 +1,7 @@
 # CRISP on Aztec: contracts
 
 `CrispAztec` (crate `crisp_aztec`, aztec-nr v6.0.0) is the Aztec side of a CRISP round whose ballots are
-cast on Aztec. It is paired with `CRISPAztecProgram` on L1 (`../l1`). The workspace holds a second contract, `CrispAztecVotes`
+cast on Aztec. It is paired with `CRISPAztecProgram` on L1 (`../l1`). The workspace also holds `CrispFpc` (crate `crisp_fpc`, [its README](crisp_fpc/README.md)): the fee payer of networks without a SponsoredFPC. And a second contract, `CrispAztecVotes`
 (crate `crisp_aztec_votes`, [below](#crispaztecvotes-token-weighted-voting)), for token-weighted rounds; both use the library crate
 `crisp_aztec_lib`.
 
@@ -23,7 +23,7 @@ export PATH=$HOME/.aztec/versions/6.0.0/bin:$HOME/.aztec/bin:$PATH   # aztec CLI
 cd extensions/aztec/contracts
 
 aztec compile        # target/crisp_aztec-CrispAztec.json and target/crisp_aztec_votes-CrispAztecVotes.json, transpiled for the AVM
-aztec test           # crisp_aztec_test (TXE): both contracts; add --package crisp_aztec_test
+aztec test           # crisp_aztec_test (TXE): both contracts, crisp_fpc_test (TXE): the fee payer; add --package to pick one
 aztec-nargo test --package crisp_aztec   # pure-function unit tests of the shared code (crisp_aztec/src/tests.nr)
 aztec profile gates target
 pnpm -C ../sdk codegen   # regenerate the TypeScript bindings (../sdk/src/bindings/)

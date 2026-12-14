@@ -31,8 +31,11 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest --run",
     "base-vk-hashes": "node scripts/base-vk-hashes.mjs",
+    "fpc-test-vectors": "node scripts/fpc-test-vectors.mjs",
+    "fpc-artifact": "node scripts/export-fpc-artifact.mjs",
     "codegen": "aztec codegen ../contracts/target/crisp_aztec-CrispAztec.json -o src/bindings -f",
     "codegen:votes": "aztec codegen ../contracts/target/crisp_aztec_votes-CrispAztecVotes.json -o src/bindings -f",
+    "codegen:fpc": "aztec codegen ../contracts/target/crisp_fpc-CrispFpc.json -o src/bindings -f",
     "check:dist": "node scripts/check-dist.mjs",
     "prepublishOnly": "pnpm check:dist"
   },
