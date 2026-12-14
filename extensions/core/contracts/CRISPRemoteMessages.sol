@@ -26,7 +26,8 @@ library CRISPRemoteMessages {
     uint256 credits;
     uint256 inputStart;
     uint256 inputEnd;
-    uint256 inputLimit;
+    /// @dev The most census slots (registrations) the round takes. Inputs are bounded by the tree, not by this.
+    uint256 censusLimit;
     uint256 scopeHash;
     uint256 minAge;
     bool allowMockDocuments;
@@ -37,7 +38,7 @@ library CRISPRemoteMessages {
     uint256 nationalityCommitment;
   }
 
-  /// @notice The Aztec / ZKPassport ROUND: `abi.encode(1, roundId, numOptions, credits, inputStart, inputEnd, inputLimit,
+  /// @notice The Aztec / ZKPassport ROUND: `abi.encode(1, roundId, numOptions, credits, inputStart, inputEnd, censusLimit,
   /// scopeHash, minAge, allowMockDocuments, nationalityMode, nationalityCommitment)`: 12 words. An adapter with other round
   /// rules builds its own ROUND (kind 1, round id in word 2); {committeeKey} and {inputRoot} are shared.
   function round(RoundConfig memory config) internal pure returns (bytes memory) {
@@ -49,7 +50,7 @@ library CRISPRemoteMessages {
         config.credits,
         config.inputStart,
         config.inputEnd,
-        config.inputLimit,
+        config.censusLimit,
         config.scopeHash,
         config.minAge,
         config.allowMockDocuments ? uint256(1) : uint256(0),

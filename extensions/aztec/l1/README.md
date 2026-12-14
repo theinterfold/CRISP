@@ -32,12 +32,27 @@ crisp_aztec.close_round ──ROOT──▶ Outbox ─ submitInputRoot ─▶ ve
   `getL2ToL1MembershipWitness` returns for the `close_round` transaction. The Outbox only lets the message's recipient consume it
   and pins its sender to `l2Program`.
 - **`publishCommitteeKey` and the ROOT are only accepted while the E3 is in `KeyPublished`.**
-- **Rounds are bounded at 65,536 inputs** (L2 gas); the limit sent to the L2 is `min(65536, (t - 1) / credits)`. `minAge` is at
-  most 99.
-- **`minVotingDuration`**: zero (local network) skips the key-deadline and one-hour checks; otherwise at least one hour.
-- **`remoteFinalityWindow`** is the tail between the end of voting and a deliverable root (Aztec must close the round and an epoch
-  proof containing it must reach the Outbox); `validate` reverts `ComputeWindowTooShort` when Interfold's compute window is
-  shorter. Deploy default: 10800 s on Sepolia, 0 locally; override with `CRISP_REMOTE_FINALITY_WINDOW`.
+- **Census and input limits.** `censusLimitOf(e3Id)` (sent to the L2 in ROUND) is `min(65536, (t - 1) / credits)`: it caps
+  registrations, so one selected input per slot cannot push an option total to `t`. Inputs (votes, updates, masks) are bounded only
+  by the 65,536-leaf tree (L2 gas), which is also L1's `inputLimit`. `credits` must be at least 1. `minAge` is at most 99.
+- **Mock documents.** `allowMockDocuments` (immutable) refuses a request whose `customParams` accept ZKPassport mock documents
+  (anyone can mint those). Sepolia: true; the constructor refuses true on chain id 1. The L2 `CrispAztec` has the same switch.
+- **One parameter set.** `expectedParamsHash` (immutable) is `keccak256(e3ProgramParams)` of the one BFV set the L2's pinned
+  verification keys serve; `validate` reverts `UnexpectedParamsHash` for any other. The deploy script reads it from Interfold's
+  `paramSetRegistry(CRISP_E3_PARAM_SET)`.
+- **`minVotingDuration`**: zero (local network) skips the key-deadline and one-hour checks; otherwise at least one hour. An empty
+  input window is always refused.
+- **Compute window.** `validate` requires `computeWindow >= remoteFinalityWindow + outputPipelineBudget`. `remoteFinalityWindow` is
+  the tail between the end of voting and a deliverable root (Aztec must close the round and an epoch proof containing it must
+  reach the Outbox); `outputPipelineBudget` is what the compute side needs after the root is on L1 (re-ingest, FHE sum, OpenVM
+  proof, DA attestation, `publishCiphertextOutput`). Deploy defaults: 10800 s and 3600 s on Sepolia, 0 locally
+  (`CRISP_REMOTE_FINALITY_WINDOW`, `CRISP_OUTPUT_PIPELINE_BUDGET`).
+- **On chain id 1** the constructor refuses a zero `minVotingDuration`, `remoteFinalityWindow` or `outputPipelineBudget`, and
+  `allowMockDocuments`.
+- **Ownership** is `Ownable2Step`. The owner's only powers are `bindInterfold` and `setL2Program`, once each; the mainnet deploy
+  renounces after both. `l2Program` cannot be verified on-chain: recompute the Aztec address as described in
+  [`../contracts/README.md`](../contracts/README.md#order-and-recomputing-the-address) before calling `setL2Program`. Neither contract is
+  upgradeable, and an upgrade of the Interfold proxy is outside CRISP's control.
 - The ABIs the SDK, keeper and server read are tracked at `abi/CRISPAztecProgram.json` and `abi/CRISPAztecVotesProgram.json`; regenerate them with `pnpm export:abi` after
   any contract change (a test fails on drift).
 
@@ -66,6 +81,7 @@ pnpm test               # unit tests: real Aztec Inbox and Outbox bytecode (v6.0
 pnpm check:network      # needs `aztec start --local-network`: sends ROUND and KEY through the live Inbox
 pnpm deploy:localhost   # CRISPAztecProgram (CRISP_AZTEC_KIND=votes: CRISPAztecVotesProgram) next to the Interfold + CRISP stack already on the local anvil
 pnpm deploy:sepolia     # Aztec testnet bridge, Interfold + CRISP from packages/crisp-contracts/deployed_contracts.json
+pnpm deploy:mainnet     # needs explicit verifier addresses and pins; never reads the CRISP deploy record or a mock (see the header of deploy/deploy.ts)
 ```
 
 ### Deploy
@@ -91,3 +107,9 @@ tip, which can cost far more than Sepolia's base fee justifies.
 
 Governance-owned Interfold deployments need their owner to call `registerE3Program(program)` and then the program owner
 `bindInterfold(interfold)`; the script prints that. Do not commit the `localhost` entry of `deployed_contracts.json`.
+
+`--network mainnet` (`MAINNET_RPC_URL`) needs `INTERFOLD_ADDRESS`, `OPENVM_RECEIPT_VERIFIER`, `OPENVM_IMAGE_ID`,
+`DATA_AVAILABILITY_VERIFIER`, `AZTEC_INBOX`, `AZTEC_OUTBOX`, `AZTEC_ROLLUP_VERSION`, `CRISP_E3_PARAM_SET`, `MIN_VOTING_DURATION`,
+`CRISP_REMOTE_FINALITY_WINDOW`, `CRISP_OUTPUT_PIPELINE_BUDGET` and `CRISP_INITIAL_OWNER`; it refuses a verifier that has no code,
+is a recorded mock, or whose `imageId()` is not `OPENVM_IMAGE_ID`, and always deploys with mock documents off. Run the checklist in
+[`../contracts/README.md`](../contracts/README.md#mainnet-checklist) first.

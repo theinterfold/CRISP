@@ -15,6 +15,7 @@ always reverts.
 | `_sendToRemote(e3Id, message) returns (content)`             | Deliver one of the messages to the remote CRISP contract. Called inside `validate` (ROUND) and `publishCommitteeKey` (KEY). |
 | `scopeOf(e3Id)`                                              | The string a voter's identity proof is bound to. Unique per program, chain and round.                                                            |
 | an entry point calling `_acceptInputRoot(e3Id, root, count)` | Authenticate the ROOT message through the L2's own bridge first. Everything the base needs is the root and the count.                            |
+| `_validateParams(paramsHash)` (optional)                     | Refuse a BFV parameter set the remote contract cannot serve (it is pinned to one preset's verification keys). Default: accept any. `CRISPAztecProgram` pins one. |
 
 `CRISPAztecProgram` (`extensions/aztec/l1`) is the reference implementation. A new L2 adds a sibling under `extensions/<l2>/`,
 imports `@crisp-e3/extension-core/contracts/CRISPRemoteProgram.sol`, and implements the hooks above, with its own custom parameters
@@ -42,10 +43,16 @@ makes the poll unregistrable, so apps recompute it from `RoundRules` and refuse 
 - **Message layouts are a protocol.** `CRISPRemoteMessages` fixes them as 32-byte ABI words with the message kind first. KEY and
   ROOT are shared; ROUND is the adapter's (12 words on the Aztec poll). The L2 contract and every off-chain encoder copy them by
   hand; a change is a cross-component change. The Aztec byte vectors live in `extensions/aztec/l1/tests/fixtures/message-vectors.json`.
-- **`minVotingDuration` of zero turns off the timing checks** (local networks only).
-- **`remoteFinalityWindow` guards the compute deadline.** Interfold's compute deadline counts from the end of the input window, but
-  the remote root only becomes deliverable after the L2 closes the round and settles. `validate` reverts `ComputeWindowTooShort` if
-  Interfold's compute window is shorter than this adapter-chosen tail (zero disables it).
+- **`minVotingDuration` of zero turns off the timing checks** (local networks only). An empty input window is always refused
+  (`EmptyInputWindow`): the L2 could never take an input.
+- **The compute window must cover `remoteFinalityWindow + outputPipelineBudget`.** Interfold's compute deadline counts from the end
+  of the input window, but the remote root only becomes deliverable after the L2 closes the round and settles, and the compute
+  side then still has to re-ingest, sum, prove, attest and publish. `validate` reverts `ComputeWindowTooShort` if Interfold's
+  compute window is shorter than the sum of those two adapter-chosen tails (zero disables each).
+- **On Ethereum mainnet (`block.chainid == 1`) the constructor refuses a zero `minVotingDuration`, `remoteFinalityWindow` or
+  `outputPipelineBudget`**, which would switch those checks off.
+- **The owner is `Ownable2Step`** and only wires the program (`bindInterfold`, and the adapter's one-time remote address); it can
+  renounce once both are done.
 
 ## Staging pass (`circuits/staging_pass`)
 

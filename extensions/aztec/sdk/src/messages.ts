@@ -31,7 +31,8 @@ export type RoundConfig = {
   credits: bigint
   inputStart: bigint
   inputEnd: bigint
-  inputLimit: bigint
+  /** The most census slots (registrations) the round takes; inputs are bounded by the input tree. */
+  censusLimit: bigint
   scopeHash: bigint
   minAge: bigint
   allowMockDocuments: boolean
@@ -47,7 +48,7 @@ export const sha256ToField = (data: Hex | Uint8Array): bigint => BigInt(sha256(d
 const words = (count: number) => Array.from({ length: count }, () => ({ type: 'uint256' }) as const)
 
 /**
- * `abi.encode(1, roundId, numOptions, credits, inputStart, inputEnd, inputLimit, scopeHash, minAge, allowMock,
+ * `abi.encode(1, roundId, numOptions, credits, inputStart, inputEnd, censusLimit, scopeHash, minAge, allowMock,
  * nationalityMode, nationalityCommitment)`: 12 words.
  */
 export const encodeRoundMessage = (c: RoundConfig): Hex =>
@@ -58,7 +59,7 @@ export const encodeRoundMessage = (c: RoundConfig): Hex =>
     c.credits,
     c.inputStart,
     c.inputEnd,
-    c.inputLimit,
+    c.censusLimit,
     c.scopeHash,
     c.minAge,
     c.allowMockDocuments ? 1n : 0n,

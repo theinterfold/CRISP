@@ -3,6 +3,9 @@
 pub global MAX_DEPTH: u32 = 16;
 pub global MAX_LEAVES: u32 = 65536;
 
+/// The longest ZKPassport proof validity period a deployment may configure: a week.
+pub global MAX_VALIDITY_PERIOD: u64 = 7 * 86400;
+
 /// Level `i` holds the root of an empty subtree of height `i` (zk-kit `InternalLazyIMT._defaultZero`).
 pub global LAZY_ZEROS: [Field; 17] = [
     0x0000000000000000000000000000000000000000000000000000000000000000,

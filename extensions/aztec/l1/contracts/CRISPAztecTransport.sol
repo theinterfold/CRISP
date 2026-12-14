@@ -62,10 +62,21 @@ abstract contract CRISPAztecTransport is CRISPRemoteProgram {
     IDataAvailabilityVerifier _dataAvailabilityVerifier,
     uint256 _minVotingDuration,
     uint256 _remoteFinalityWindow,
+    uint256 _outputPipelineBudget,
     IAztecInbox _inbox,
     IAztecOutbox _outbox,
     uint256 _rollupVersion
-  ) CRISPRemoteProgram(_initialOwner, _openVmVerifier, _imageId, _dataAvailabilityVerifier, _minVotingDuration, _remoteFinalityWindow) {
+  )
+    CRISPRemoteProgram(
+      _initialOwner,
+      _openVmVerifier,
+      _imageId,
+      _dataAvailabilityVerifier,
+      _minVotingDuration,
+      _remoteFinalityWindow,
+      _outputPipelineBudget
+    )
+  {
     if (address(_inbox) == address(0)) revert InboxAddressZero();
     if (address(_outbox) == address(0)) revert OutboxAddressZero();
     uint256 inboxVersion = _inbox.VERSION();

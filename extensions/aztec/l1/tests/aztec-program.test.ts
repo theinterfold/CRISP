@@ -14,6 +14,7 @@ import {
   deployFixture,
   ethers,
   FIELD_MODULUS,
+  MOCK_PARAMS_HASH,
   l1ToL2Leaf,
   l2ToL1Leaf,
   latestTimestamp,
@@ -89,9 +90,12 @@ describe('CRISPAztecProgram', function () {
           f.dataAvailability.target,
           0n,
           0n,
+          0n,
           inbox,
           outbox,
           version,
+          true,
+          MOCK_PARAMS_HASH,
         ])
 
       await expect(deploy(await f.inbox.getAddress(), await f.outbox.getAddress(), ROLLUP_VERSION + 1n)).to.be.revertedWithCustomError(
@@ -120,9 +124,12 @@ describe('CRISPAztecProgram', function () {
           f.dataAvailability.target,
           minVotingDuration,
           0n,
+          0n,
           f.inbox.target,
           f.outbox.target,
           ROLLUP_VERSION,
+          true,
+          MOCK_PARAMS_HASH,
         ])
       await expect(deploy(ethers.ZeroHash, 0n)).to.be.revertedWithCustomError(f.program, 'InvalidImageId')
       await expect(deploy(await f.receiptVerifier.imageId(), 59n * 60n)).to.be.revertedWithCustomError(
@@ -238,12 +245,15 @@ describe('CRISPAztecProgram', function () {
       expect(await f.program.getParamsHash(e3Id)).to.equal(round.paramsHash)
     })
 
-    it('caps the input limit at 65_536 and derives it from credits otherwise', async function () {
+    it('caps the census at (t - 1) / credits and lets inputs fill the tree', async function () {
       const f = await deployFixture()
       // (17_000_000 - 1) / 1000 = 16_999 ballots keep every option total below the plaintext modulus.
       const limited = await request(f, customParams({ credits: 1000n }))
-      expect((await f.program.getRound(limited.e3Id)).inputLimit).to.equal(16_999n)
-      // The remote contract is told the same limit.
+      const limitedRound = await f.program.getRound(limited.e3Id)
+      expect(await f.program.censusLimitOf(limited.e3Id)).to.equal(16_999n)
+      // Inputs (votes, updates, masks) are not bounded by the census: L1 accepts up to the tree capacity.
+      expect(limitedRound.inputLimit).to.equal(65536n)
+      // The remote contract is told the census limit.
       const [message] = inboxMessages(f, limited.receipt)
       const scopeHash = await f.program.scopeHashOf(limited.e3Id)
       const bytes = abiCoder.encode(Array(12).fill('uint256'), [
@@ -262,10 +272,41 @@ describe('CRISPAztecProgram', function () {
       ])
       expect(message.args.message.content).to.equal(sha256ToField(bytes))
 
-      const zeroCredits = await request(f, customParams({ credits: 0n }))
-      expect((await f.program.getRound(zeroCredits.e3Id)).inputLimit).to.equal(65536n)
+      await expect(request(f, customParams({ credits: 0n }))).to.be.revertedWithCustomError(f.program, 'InvalidCredits')
       const huge = await request(f, customParams({ credits: 1n }))
-      expect((await f.program.getRound(huge.e3Id)).inputLimit).to.equal(65536n)
+      expect(await f.program.censusLimitOf(huge.e3Id)).to.equal(65536n)
+    })
+
+    it('refuses mock documents unless the deployment allows them', async function () {
+      const strict = await deployFixture({ allowMockDocuments: false })
+      expect(await strict.program.allowMockDocuments()).to.equal(false)
+      await expect(request(strict, customParams({ allowMockDocuments: true }))).to.be.revertedWithCustomError(
+        strict.program,
+        'MockDocumentsNotAllowed',
+      )
+      await request(strict, customParams({ allowMockDocuments: false }))
+
+      const open = await deployFixture({ allowMockDocuments: true })
+      expect(await open.program.allowMockDocuments()).to.equal(true)
+      await request(open, customParams({ allowMockDocuments: true }))
+      await request(open, customParams({ allowMockDocuments: false }))
+    })
+
+    it('accepts only the pinned parameter set', async function () {
+      const f = await deployFixture()
+      expect(await f.program.expectedParamsHash()).to.equal(MOCK_PARAMS_HASH)
+      const [decoded] = abiCoder.decode(['(uint256,uint256,uint256[],string)'], await f.interfold.e3ProgramParams())
+      const other = abiCoder.encode(['(uint256,uint256,uint256[],string)'], [[decoded[0] * 2n, decoded[1], decoded[2], decoded[3]]])
+      await (await f.interfold.setE3ProgramParams(other)).wait()
+      await expect(request(f))
+        .to.be.revertedWithCustomError(f.program, 'UnexpectedParamsHash')
+        .withArgs(MOCK_PARAMS_HASH, ethers.keccak256(other))
+    })
+
+    it('refuses an empty input window', async function () {
+      const f = await deployFixture()
+      const now = await latestTimestamp()
+      await expect(request(f, customParams(), [now + 600, now + 600])).to.be.revertedWithCustomError(f.program, 'EmptyInputWindow')
     })
 
     it('refuses configurations the circuit or the plaintext modulus cannot serve', async function () {
@@ -396,6 +437,16 @@ describe('CRISPAztecProgram', function () {
       await request(f, customParams(), [now + 1000, now + 1000 + 3600])
     })
   })
+  describe('ownership', function () {
+    it('hands ownership over in two steps', async function () {
+      const f = await deployFixture()
+      const [owner, next] = await ethers.getSigners()
+      await (await f.program.transferOwnership(next.address)).wait()
+      expect(await f.program.owner()).to.equal(owner.address)
+      await (await f.program.connect(next).acceptOwnership()).wait()
+      expect(await f.program.owner()).to.equal(next.address)
+    })
+  })
 
   describe('remote finality window', function () {
     it('refuses a round whose compute window cannot cover remote finality', async function () {
@@ -406,6 +457,17 @@ describe('CRISPAztecProgram', function () {
         .to.be.revertedWithCustomError(f.program, 'ComputeWindowTooShort')
         .withArgs(await e3IdOf(f, 0n), 999, 1000)
       await (await f.interfold.setComputeWindow(1000)).wait()
+      await request(f)
+    })
+
+    it('also reserves the output pipeline budget after finality', async function () {
+      const f = await deployFixture({ remoteFinalityWindow: 1000n, outputPipelineBudget: 500n })
+      expect(await f.program.outputPipelineBudget()).to.equal(500n)
+      await (await f.interfold.setComputeWindow(1499)).wait()
+      await expect(request(f))
+        .to.be.revertedWithCustomError(f.program, 'ComputeWindowTooShort')
+        .withArgs(await e3IdOf(f, 0n), 1499, 1500)
+      await (await f.interfold.setComputeWindow(1500)).wait()
       await request(f)
     })
 

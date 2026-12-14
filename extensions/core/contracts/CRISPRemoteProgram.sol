@@ -5,7 +5,7 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 pragma solidity >=0.8.27;
 
-import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
+import { Ownable, Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { IERC165 } from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import { IE3Program } from "@interfold/contracts/contracts/interfaces/IE3Program.sol";
 import { IInterfold } from "@interfold/contracts/contracts/interfaces/IInterfold.sol";
@@ -52,7 +52,7 @@ struct BfvParameters {
 ///
 /// An adapter supplies only transport: {_sendToRemote}, {scopeOf}, and an entry point that authenticates the L2's
 /// root message and calls {_acceptInputRoot}. Everything else is chain-agnostic.
-abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, IERC165, Ownable {
+abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, IERC165, Ownable2Step {
   /// @notice Per-round state kept on L1.
   struct Round {
     bytes32 paramsHash;
@@ -96,6 +96,11 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   /// round whose Interfold compute window is shorter, because the root could then arrive after the compute deadline
   /// and the round would fail as a requester-paid compute timeout. Zero disables the check.
   uint256 public immutable remoteFinalityWindow;
+  /// @notice Time the compute side needs after the input root arrives on L1: the availability server re-ingests, the FHE sum
+  /// and OpenVM proof run, the data-availability attestation lands and `publishCiphertextOutput` is mined. `validate`
+  /// requires `computeWindow >= remoteFinalityWindow + outputPipelineBudget`, so a round that only just clears finality
+  /// is refused instead of ending as a requester-paid compute timeout.
+  uint256 public immutable outputPipelineBudget;
 
   mapping(uint256 e3Id => Round) internal rounds;
 
@@ -114,6 +119,13 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   error InvalidMinVotingDuration(uint256 minVotingDuration);
   /// @notice The compute window leaves no budget for the remote chain to finalize the round's input root.
   error ComputeWindowTooShort(uint256 e3Id, uint256 computeWindow, uint256 required);
+  /// @notice The input window is empty (`inputWindow[0] >= inputWindow[1]`), so the round could never take an input.
+  error EmptyInputWindow(uint256 e3Id, uint256 start, uint256 end);
+  /// @notice On Ethereum mainnet a zero `minVotingDuration`, `remoteFinalityWindow` or `outputPipelineBudget` (which switch the
+  /// timing checks off) is refused.
+  error MainnetRequiresTimingChecks();
+  /// @notice The adapter pins a parameter set and `e3ProgramParams` hashes to another one.
+  error UnexpectedParamsHash(bytes32 expected, bytes32 actual);
   error VotingStartsBeforeKeyDeadline(uint256 e3Id, uint256 earliestStart, uint256 actualStart);
   error VotingWindowTooShort(uint256 e3Id, uint256 votingStartsAt, uint256 votingEndsAt, uint256 required);
   error KeyNotPublished(uint256 e3Id);
@@ -144,24 +156,31 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   /// @param _dataAvailabilityVerifier Verifier for the aggregate ciphertext output.
   /// @param _minVotingDuration 0 or {MIN_VOTING_DURATION}-or-more seconds; see {minVotingDuration}.
   /// @param _remoteFinalityWindow Seconds; see {remoteFinalityWindow}.
+  /// @param _outputPipelineBudget Seconds; see {outputPipelineBudget}.
   constructor(
     address _initialOwner,
     IOpenVmReceiptVerifier _openVmVerifier,
     bytes32 _imageId,
     IDataAvailabilityVerifier _dataAvailabilityVerifier,
     uint256 _minVotingDuration,
-    uint256 _remoteFinalityWindow
+    uint256 _remoteFinalityWindow,
+    uint256 _outputPipelineBudget
   ) Ownable(_initialOwner) {
     if (address(_openVmVerifier) == address(0)) revert OpenVmVerifierAddressZero();
     if (_imageId != _openVmVerifier.imageId()) revert InvalidImageId();
     if (address(_dataAvailabilityVerifier).code.length == 0) revert InvalidDataAvailabilityVerifier();
     if (_minVotingDuration != 0 && _minVotingDuration < MIN_VOTING_DURATION) revert InvalidMinVotingDuration(_minVotingDuration);
+    // Zero switches the timing checks off, which is for local networks only.
+    if (block.chainid == 1 && (_minVotingDuration == 0 || _remoteFinalityWindow == 0 || _outputPipelineBudget == 0)) {
+      revert MainnetRequiresTimingChecks();
+    }
 
     openVmVerifier = _openVmVerifier;
     imageId = _imageId;
     dataAvailabilityVerifier = _dataAvailabilityVerifier;
     minVotingDuration = _minVotingDuration;
     remoteFinalityWindow = _remoteFinalityWindow;
+    outputPipelineBudget = _outputPipelineBudget;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -193,6 +212,11 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   /// @notice The scope string a voter's identity proof is bound to for this round.
   /// @dev Must be unique per program, chain, and round so a proof cannot be replayed into another round.
   function scopeOf(uint256 e3Id) public view virtual returns (string memory);
+
+  /// @notice Refuse a round whose BFV parameters the remote side cannot serve.
+  /// @dev Called from {validate} with `keccak256(e3ProgramParams)`, before the round is configured. The default accepts any
+  /// set; an adapter whose remote contract is pinned to one preset (verification keys) overrides it.
+  function _validateParams(bytes32) internal view virtual {}
 
   // ---------------------------------------------------------------------------------------------
   // Wiring
@@ -234,6 +258,7 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
     if (e3Id >> 96 != uint256(uint160(address(interfold)))) revert E3NotOfBoundInterfold(e3Id);
 
     _validateInputTiming(e3Id, e3);
+    _validateParams(keccak256(e3ProgramParams));
 
     (bytes memory message, uint256 numOptions, uint256 inputLimit) = _initRound(
       e3Id,
@@ -416,9 +441,13 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   /// the remote chain has closed the round and settled. Interfold derives `computeDeadline` from `inputWindow[1]`, so
   /// the compute window is the whole budget for that.
   function _validateInputTiming(uint256 e3Id, E3 memory e3) internal view {
+    // Interfold accepts an equal window; the L2 contract asserts `input_start < input_end`, so such a round is dead.
+    if (e3.inputWindow[0] >= e3.inputWindow[1]) revert EmptyInputWindow(e3Id, e3.inputWindow[0], e3.inputWindow[1]);
+
     IInterfold.E3TimeoutConfig memory timeouts = interfold.getE3TimeoutConfig(e3Id);
-    if (timeouts.computeWindow < remoteFinalityWindow) {
-      revert ComputeWindowTooShort(e3Id, timeouts.computeWindow, remoteFinalityWindow);
+    uint256 requiredComputeWindow = remoteFinalityWindow + outputPipelineBudget;
+    if (timeouts.computeWindow < requiredComputeWindow) {
+      revert ComputeWindowTooShort(e3Id, timeouts.computeWindow, requiredComputeWindow);
     }
     if (minVotingDuration == 0) return;
 

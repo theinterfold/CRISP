@@ -45,9 +45,12 @@ async function main() {
     await dataAvailability.getAddress(),
     0n,
     0n,
+    0n,
     bridge.inbox,
     bridge.outbox,
     bridge.rollupVersion,
+    true,
+    ethers.keccak256(await interfold.e3ProgramParams()),
   ])
   await (await interfold.registerE3Program(await program.getAddress())).wait()
   await (await program.bindInterfold(await interfold.getAddress())).wait()

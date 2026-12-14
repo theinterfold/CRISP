@@ -18,7 +18,7 @@ pub contract CrispAztec {
         ballot::{crisp_public_inputs, ENCRYPTION_PUBLIC_INPUTS},
         constants::{
             LOG_INPUT_COMMITTED, LOG_KEY_PUBLISHED, LOG_MEMBER_REGISTERED, LOG_ROUND_CLOSED, LOG_ROUND_OPENED,
-            MAX_LEAVES, NATIONALITY_NONE, NATIONALITY_OUT,
+            MAX_LEAVES, MAX_VALIDITY_PERIOD, NATIONALITY_NONE, NATIONALITY_OUT,
         },
         hashing::{
             availability_digest, ballot_digest, bytes_to_field, from_halves, full_e3_id, input_id, input_leaf,
@@ -54,11 +54,13 @@ pub contract CrispAztec {
         census_roots: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
         registered_slots: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
         // Input tree (LazyIMT): leaf count, frontier by level, the (slot, commitment) of each input for the parent
-        // rule, and the ids of the inputs already committed.
+        // rule, the head of each slot's chain (index + 1 of its latest input, 0 for none), and the ids of the inputs
+        // already committed.
         input_count: Map<Field, PublicMutable<u32, Context>, Context>,
         input_frontier: Map<Field, Map<u32, PublicMutable<Field, Context>, Context>, Context>,
         inputs: Map<Field, Map<u32, PublicMutable<InputEntry, Context>, Context>, Context>,
         input_ids: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
+        slot_heads: Map<Field, Map<Field, PublicMutable<u32, Context>, Context>, Context>,
     }
 
     #[external("public")]
@@ -76,7 +78,14 @@ pub contract CrispAztec {
         zkpassport_circuit_version: Field,
         zkpassport_validity_period: u64,
         zkpassport_registry: AztecAddress,
+        allow_mock_documents: bool,
     ) {
+        // A zero period accepts no proof; one near u64::MAX overflows the validity check. ZKPassport proofs are
+        // timestamped by the day, so a week is far beyond any need.
+        assert(
+            (zkpassport_validity_period != 0) & (zkpassport_validity_period <= MAX_VALIDITY_PERIOD),
+            "validity period out of range",
+        );
         self.storage.config.initialize(Config {
             l1_program,
             interfold,
@@ -90,6 +99,7 @@ pub contract CrispAztec {
             zkpassport_version: zkpassport_circuit_version,
             zkpassport_validity_period,
             zkpassport_registry,
+            allow_mock_documents,
         });
     }
 
@@ -106,7 +116,7 @@ pub contract CrispAztec {
         credits: Field,
         input_start: u64,
         input_end: u64,
-        input_limit: u32,
+        census_limit: u32,
         scope_hash: Field,
         min_age: u8,
         allow_mock_documents: bool,
@@ -115,7 +125,7 @@ pub contract CrispAztec {
         leaf_index: Field,
     ) {
         round_id.assert_max_bit_size::<96>();
-        assert((input_limit != 0) & (input_limit <= MAX_LEAVES), "input limit out of range");
+        assert((census_limit != 0) & (census_limit <= MAX_LEAVES), "census limit out of range");
         assert(input_start < input_end, "empty input window");
         assert(nationality_mode <= NATIONALITY_OUT, "invalid nationality mode");
         if nationality_mode == NATIONALITY_NONE {
@@ -125,13 +135,15 @@ pub contract CrispAztec {
         }
 
         let config = self.storage.config.read();
+        // Mock documents are free to mint: only a deployment that opted in (testnets) opens rounds that accept them.
+        assert(!allow_mock_documents | config.allow_mock_documents, "mock documents not allowed");
         let content = round_content(
             round_id,
             num_options,
             credits,
             input_start,
             input_end,
-            input_limit,
+            census_limit,
             scope_hash,
             min_age,
             allow_mock_documents,
@@ -145,7 +157,7 @@ pub contract CrispAztec {
             credits,
             input_start,
             input_end,
-            input_limit,
+            census_limit,
             scope_hash,
             min_age,
             allow_mock_documents,
@@ -180,6 +192,7 @@ pub contract CrispAztec {
     /// compile-time constant, so each rule shape needs its own.
     #[external("private")]
     fn register(round_id: Field, slot: Field) {
+        slot.assert_max_bit_size::<160>();
         let config = self.storage.config.read();
         let round = self.storage.rounds.at(round_id).read();
         assert_registration_shape(round, false, false);
@@ -203,6 +216,7 @@ pub contract CrispAztec {
     /// that old.
     #[external("private")]
     fn register_with_age(round_id: Field, slot: Field) {
+        slot.assert_max_bit_size::<160>();
         let config = self.storage.config.read();
         let round = self.storage.rounds.at(round_id).read();
         assert_registration_shape(round, true, false);
@@ -226,6 +240,7 @@ pub contract CrispAztec {
     /// in (or, for mode 2, not in) the list whose ZKPassport parameter commitment the round carries.
     #[external("private")]
     fn register_with_nationality(round_id: Field, slot: Field) {
+        slot.assert_max_bit_size::<160>();
         let config = self.storage.config.read();
         let round = self.storage.rounds.at(round_id).read();
         assert_registration_shape(round, false, true);
@@ -248,6 +263,7 @@ pub contract CrispAztec {
     /// Registers `slot` for a round with both a minimum age and a nationality rule.
     #[external("private")]
     fn register_with_age_and_nationality(round_id: Field, slot: Field) {
+        slot.assert_max_bit_size::<160>();
         let config = self.storage.config.read();
         let round = self.storage.rounds.at(round_id).read();
         assert_registration_shape(round, true, true);
@@ -280,7 +296,7 @@ pub contract CrispAztec {
         registered.write(true);
 
         let index = self.storage.census_count.at(round_id).read();
-        assert(index < MAX_LEAVES, "census full");
+        assert(index < round.census_limit, "census full");
         let mut nodes = PublicNodes { nodes: self.storage.census_nodes.at(round_id) };
         let root = lean_insert(&mut nodes, index, census_leaf);
         self.storage.census_count.at(round_id).write(index + 1);
@@ -415,8 +431,14 @@ pub contract CrispAztec {
         assert(self.storage.census_roots.at(round_id).at(census_root).read(), "unknown census root");
 
         let index = self.storage.input_count.at(round_id).read();
-        assert(index < round.input_limit, "input limit reached");
+        assert(index < MAX_LEAVES, "input tree full");
 
+        // The input must extend the slot's current head, so a lost race (another input landed on the slot first)
+        // reverts and can be retried, instead of being committed and then dropped by the tally, which only takes an
+        // entry whose parent is the head of its slot (`program/src/lib.rs`, `chain_head_per_slot`; the L1 `CRISPProgram`
+        // applies the same rule).
+        let head = self.storage.slot_heads.at(round_id).at(slot);
+        assert(parent_index_plus_one == head.read(), "parent is not the slot head");
         if parent_index_plus_one == 0 {
             assert(prev_commitment == 0, "first ballot names a parent commitment");
         } else {
@@ -432,6 +454,7 @@ pub contract CrispAztec {
         used.write(true);
 
         self.storage.inputs.at(round_id).at(index).write(InputEntry { slot, commitment: ct_commitment });
+        head.write(index + 1);
         let mut nodes = PublicNodes { nodes: self.storage.input_frontier.at(round_id) };
         lazy_insert(&mut nodes, index, leaf);
         self.storage.input_count.at(round_id).write(index + 1);

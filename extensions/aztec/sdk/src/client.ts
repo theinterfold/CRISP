@@ -24,7 +24,8 @@ export type RoundParams = {
   credits: bigint
   inputStart: bigint
   inputEnd: bigint
-  inputLimit: bigint
+  /** The most census slots (registrations) the round takes; inputs are bounded by the input tree. */
+  censusLimit: bigint
   scopeHash: bigint
   minAge: bigint
   allowMockDocuments: boolean
@@ -41,6 +42,8 @@ export type DeployParams = SharedDeployParams & {
   zkpassportCircuitVersion: bigint
   zkpassportValiditySeconds: bigint
   zkpassportRegistry: AztecAddress
+  /** Whether rounds that accept ZKPassport mock documents may be opened: testnets only (the L1 program refuses it on mainnet). */
+  allowMockDocuments: boolean
 }
 
 /** Deploy `crisp_aztec`. Deploy the L1 program first (its address is a constructor argument), then call `setL2Program` with the result. */
@@ -52,6 +55,7 @@ export const deployCrispAztec = async (session: AztecSession, params: DeployPara
     new Fr(params.zkpassportCircuitVersion),
     params.zkpassportValiditySeconds,
     params.zkpassportRegistry,
+    params.allowMockDocuments,
   ).send({ from: session.address, fee: session.fee })
 
   return new CrispAztec(session, contract, getAddress(params.interfold))
@@ -99,7 +103,7 @@ export class CrispAztec extends RoundClient {
       credits: bigint
       input_start: bigint
       input_end: bigint
-      input_limit: bigint
+      census_limit: bigint
       scope_hash: bigint
       min_age: bigint
       allow_mock_documents: boolean
@@ -112,7 +116,7 @@ export class CrispAztec extends RoundClient {
       credits: BigInt(round.credits),
       inputStart: BigInt(round.input_start),
       inputEnd: BigInt(round.input_end),
-      inputLimit: BigInt(round.input_limit),
+      censusLimit: BigInt(round.census_limit),
       scopeHash: BigInt(round.scope_hash),
       minAge: BigInt(round.min_age),
       allowMockDocuments: round.allow_mock_documents,
@@ -142,7 +146,7 @@ export class CrispAztec extends RoundClient {
         config.credits,
         config.inputStart,
         config.inputEnd,
-        config.inputLimit,
+        config.censusLimit,
         config.scopeHash,
         config.minAge,
         config.allowMockDocuments,

@@ -4,7 +4,7 @@ Dev tooling (used by the `../src` e2e harness) that lets `CrispAztec.register*` 
 proofs**, no passport needed. Every subproof is proved with `bb` 6.0.0 and aggregated by the published `outer_count_4` / `_5` / `_6`
 circuits of ZKPassport circuits release **0.23.0** (built for bb 6.0.0; its outer proofs end with the `verification_method` public
 input). Only the passport (issuing country `ZKR`, ICAO's mock code) and the certificate authority that signs it are synthetic; the
-contract accepts mock documents only for rounds opened with `allowMockDocuments`.
+contract accepts mock documents only for rounds opened with `allowMockDocuments`, and only when it was deployed with `allowMockDocuments: true`.
 
 Prerequisites: Aztec 6.0.0 on the `PATH` (it ships `bb` 6.0.0), network access to `circuits2.zkpassport.id` and GitHub (first run only),
 a local network (`aztec start --local-network`).
@@ -16,7 +16,7 @@ import { connectRegistryContext, seedLocalRegistry, generateMockRegistrationProo
 const context = await connectRegistryContext(nodeUrl)
 await seedLocalRegistry(context) // idempotent: deploys, seeds the mock roots + the outer vks, warps the clock once
 // deploy CrispAztec with zkpassportRegistry: LOCAL_NETWORK_REGISTRY_ADDRESS, zkpassportCircuitVersion: circuitsVersionField(),
-// zkpassportDomainHash: domainHash('<your domain>')
+// zkpassportDomainHash: domainHash('<your domain>'), allowMockDocuments: true
 
 const proof = await generateMockRegistrationProof({
   aztecAddress: session.address.toString(), // the proof is bound to the sender ...

@@ -70,6 +70,11 @@ global FIXTURE_SCOPE: Field = 0;
 
 /// A TXE with the ZKPassport registry seeded for the age fixture and `CrispAztec` deployed, at time `T0`.
 unconstrained fn deploy() -> (TestEnvironment, AztecAddress) {
+    deploy_with(7 * DAY, true)
+}
+
+/// `deploy` with the proof validity period and the deployment's mock-document switch given.
+unconstrained fn deploy_with(validity_period: u64, allow_mock_documents: bool) -> (TestEnvironment, AztecAddress) {
     let mut env = TestEnvironment::new();
     let _ = deploy_local_network_registry(&mut env, "@zkpassport_registry_contract/ZKPassportRegistry");
     seed_local_network_registry(
@@ -94,8 +99,9 @@ unconstrained fn deploy() -> (TestEnvironment, AztecAddress) {
             CRISP_VK_HASH,
             scope_hash("example.com"),
             ZKPASSPORT_VERSION,
-            7 * DAY,
+            validity_period,
             LOCAL_NETWORK_REGISTRY_ADDRESS,
+            allow_mock_documents,
         ),
     );
     env.mine_block_at(T0);
@@ -422,6 +428,61 @@ unconstrained fn constructor_stores_the_configuration() {
     assert_eq(config.zkpassport_registry, LOCAL_NETWORK_REGISTRY_ADDRESS);
     assert_eq(config.zkpassport_domain, scope_hash("example.com"));
     assert_eq(config.zkpassport_validity_period, 7 * DAY);
+    assert(config.allow_mock_documents);
+}
+
+#[test(should_fail_with = "validity period out of range")]
+unconstrained fn constructor_rejects_a_zero_validity_period() {
+    let _ = deploy_with(0, true);
+}
+
+#[test(should_fail_with = "validity period out of range")]
+unconstrained fn constructor_rejects_a_validity_period_above_a_week() {
+    let _ = deploy_with(7 * DAY + 1, true);
+}
+
+#[test]
+unconstrained fn constructor_accepts_a_validity_period_of_a_week_and_no_mock_documents() {
+    let (env, crisp) = deploy_with(7 * DAY, false);
+    let config: Config = env.execute_utility(CrispAztec::at(crisp).get_config());
+    assert(!config.allow_mock_documents);
+}
+
+#[test(should_fail_with = "mock documents not allowed")]
+unconstrained fn open_round_rejects_mock_documents_the_deployment_does_not_allow() {
+    let (env, crisp) = deploy_with(7 * DAY, false);
+    // `send_round_with` announces a round that accepts mock documents.
+    open_round(env, crisp, FIXTURE_SCOPE, 0, LIMIT);
+}
+
+#[test]
+unconstrained fn a_deployment_without_mock_documents_opens_rounds_without_them() {
+    let (env, crisp) = deploy_with(7 * DAY, false);
+    let leaf_index = env.send_l1_to_l2_message(
+        round_content(ROUND_ID, NUM_OPTIONS, CREDITS, INPUT_START, INPUT_END, LIMIT, FIXTURE_SCOPE, 0, false, 0, 0),
+        0,
+        L1_PROGRAM,
+        crisp,
+    );
+    let _ = env.call_public(
+        KEEPER,
+        CrispAztec::at(crisp).open_round(
+            ROUND_ID,
+            NUM_OPTIONS,
+            CREDITS,
+            INPUT_START,
+            INPUT_END,
+            LIMIT,
+            FIXTURE_SCOPE,
+            0,
+            false,
+            0,
+            0,
+            leaf_index,
+        ),
+    );
+    let round: RoundConfig = env.execute_utility(CrispAztec::at(crisp).get_round(ROUND_ID));
+    assert(!round.allow_mock_documents);
 }
 
 #[test]
@@ -433,7 +494,7 @@ unconstrained fn open_round_consumes_the_round_message() {
     assert_eq(round.credits, CREDITS);
     assert_eq(round.input_start, INPUT_START);
     assert_eq(round.input_end, INPUT_END);
-    assert_eq(round.input_limit, 1000);
+    assert_eq(round.census_limit, 1000);
     assert_eq(round.min_age, 18);
     assert(round.allow_mock_documents);
     assert_eq(round.nationality_mode, 0);
@@ -488,7 +549,7 @@ unconstrained fn open_round_rejects_arguments_the_message_does_not_carry() {
     );
 }
 
-#[test(should_fail_with = "input limit out of range")]
+#[test(should_fail_with = "census limit out of range")]
 unconstrained fn open_round_rejects_a_limit_above_the_tree_capacity() {
     let (env, crisp) = deploy();
     open_round(env, crisp, FIXTURE_SCOPE, 0, 65537);
@@ -664,6 +725,24 @@ unconstrained fn a_slot_registers_once() {
     register(env, crisp, first, SLOT_1, 1);
     // A different document asking for the same slot.
     register(env, crisp, second, SLOT_1, 2);
+}
+
+#[test(should_fail)]
+unconstrained fn register_rejects_a_slot_that_is_not_an_address() {
+    let (mut env, crisp) = open(LIMIT);
+    let user = env.create_light_account();
+    // 2^160: no ballot could ever be cast for it, since the input leaf only holds an address.
+    register(env, crisp, user, 0x10000000000000000000000000000000000000000, 1);
+}
+
+#[test(should_fail_with = "census full")]
+unconstrained fn the_census_limit_is_enforced() {
+    // Inputs are bounded by the tree, registrations by the round's census limit.
+    let (mut env, crisp) = open(1);
+    let first = env.create_light_account();
+    let second = env.create_light_account();
+    register(env, crisp, first, SLOT_1, 1);
+    register(env, crisp, second, SLOT_2, 2);
 }
 
 #[test(should_fail_with = "registration closed")]
@@ -935,11 +1014,30 @@ unconstrained fn cast_rejects_an_expired_attestation() {
     cast(env, crisp, voter, SHORT_LIVED, census_root);
 }
 
-#[test(should_fail_with = "input already committed")]
+#[test(should_fail_with = "parent is not the slot head")]
 unconstrained fn a_ballot_cannot_be_replayed() {
     let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
     cast(env, crisp, voter, FIRST_BALLOT, census_root);
     cast(env, crisp, voter, FIRST_BALLOT, census_root);
+}
+
+// A lost race reverts instead of being committed and then dropped by the tally: the slot has moved on, so an input
+// prepared against the old head (here, "no parent") is refused.
+#[test(should_fail_with = "parent is not the slot head")]
+unconstrained fn an_input_naming_a_stale_parent_reverts() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    cast(env, crisp, voter, REVOTE, census_root);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+}
+
+#[test(should_fail_with = "parent is not the slot head")]
+unconstrained fn a_revote_skipping_the_head_reverts() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    cast(env, crisp, voter, REVOTE, census_root);
+    // REVOTE names index 0 (plus one: 1) as its parent, but the head is now index 1.
+    cast(env, crisp, voter, REVOTE, census_root);
 }
 
 #[test(should_fail_with = "unknown census root")]
@@ -957,7 +1055,7 @@ unconstrained fn cast_accepts_an_older_census_root() {
     cast(env, crisp, voter, FIRST_BALLOT, census_root);
 }
 
-#[test(should_fail_with = "parent does not match")]
+#[test(should_fail_with = "parent is not the slot head")]
 unconstrained fn a_revote_must_extend_an_input_of_its_own_slot() {
     let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
     cast(env, crisp, voter, FIRST_BALLOT, census_root);
@@ -974,7 +1072,7 @@ unconstrained fn a_revote_must_name_its_parents_commitment() {
     cast(env, crisp, voter, wrong, census_root);
 }
 
-#[test(should_fail_with = "parent does not match")]
+#[test(should_fail_with = "parent is not the slot head")]
 unconstrained fn a_revote_cannot_name_a_parent_that_does_not_exist() {
     let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
     cast(env, crisp, voter, REVOTE, census_root);
@@ -988,11 +1086,13 @@ unconstrained fn a_first_ballot_names_no_parent_commitment() {
     cast(env, crisp, voter, first, census_root);
 }
 
-#[test(should_fail_with = "input limit reached")]
-unconstrained fn the_input_limit_is_enforced() {
-    let (env, crisp, voter, census_root) = open_for_casting(1);
+#[test]
+unconstrained fn a_chain_of_revotes_each_extends_the_head() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
     cast(env, crisp, voter, FIRST_BALLOT, census_root);
     cast(env, crisp, voter, REVOTE, census_root);
+    cast(env, crisp, voter, SECOND_REVOTE, census_root);
+    assert_eq(env.execute_utility(CrispAztec::at(crisp).get_input_count(ROUND_ID)), 3);
 }
 
 #[test(should_fail_with = "outside the input window")]

@@ -245,6 +245,7 @@ const deployAztecSide = async (program: Address, interfold: Address): Promise<{ 
       zkpassportCircuitVersion: circuitsVersionField(CIRCUITS_VERSION),
       zkpassportValiditySeconds: ZKPASSPORT_VALIDITY_SECONDS,
       zkpassportRegistry: LOCAL_NETWORK_REGISTRY_ADDRESS,
+      allowMockDocuments: true,
     })
     const baseVkHashes = { encryption: keys.encryption.vkHash, crisp: keys.crisp.vkHash }
     return { contract: contract.address.toString(), baseVkHashes, rollupVersion: session.rollupVersion }

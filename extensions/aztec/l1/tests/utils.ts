@@ -73,13 +73,16 @@ export function outboxTree(leaves: string[]): { root: string; path: (index: numb
 
 const require = createRequire(import.meta.url)
 
-/** Deploy the real, v6.0.0-compiled Aztec contract from `@aztec-foundation/l1-artifacts`. */
-async function deployAztec(name: 'Inbox' | 'Outbox', args: unknown[]) {
+/** `keccak256(e3ProgramParams)` of the parameter set `MockInterfold` passes to `validate`. */
+export const MOCK_PARAMS_HASH = ethers.keccak256(await (await ethers.deployContract('MockInterfold')).e3ProgramParams())
+
+/** Deploy the real, v6.0.0-compiled Aztec contract from `@aztec-foundation/l1-artifacts` (on `eth`'s network). */
+export async function deployAztec(name: 'Inbox' | 'Outbox', args: unknown[], eth: HardhatEthers = ethers) {
   const artifact = JSON.parse(
     readFileSync(require.resolve(`@aztec-foundation/l1-artifacts/l1-contracts/out/${name}.sol/${name}.json`), 'utf8'),
   )
-  const [signer] = await ethers.getSigners()
-  const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode.object, signer)
+  const [signer] = await eth.getSigners()
+  const factory = new eth.ContractFactory(artifact.abi, artifact.bytecode.object, signer)
   const contract = await factory.deploy(...args)
   await contract.waitForDeployment()
   return contract
@@ -103,12 +106,22 @@ export async function deployFixture(
   options: {
     minVotingDuration?: bigint
     remoteFinalityWindow?: bigint
+    outputPipelineBudget?: bigint
+    allowMockDocuments?: boolean
     setL2Program?: boolean
     bind?: boolean
     contract?: 'CRISPAztecProgram' | 'CRISPAztecVotesProgram'
   } = {},
 ): Promise<Fixture> {
-  const { minVotingDuration = 0n, remoteFinalityWindow = 0n, setL2Program = true, bind = true, contract = 'CRISPAztecProgram' } = options
+  const {
+    minVotingDuration = 0n,
+    remoteFinalityWindow = 0n,
+    outputPipelineBudget = 0n,
+    allowMockDocuments = true,
+    setL2Program = true,
+    bind = true,
+    contract = 'CRISPAztecProgram',
+  } = options
   const [owner, , , , , rollup] = await ethers.getSigners()
 
   // The Inbox needs a rollup address and a fee asset only for its fee-juice portal; neither is exercised here.
@@ -125,9 +138,12 @@ export async function deployFixture(
     await dataAvailability.getAddress(),
     minVotingDuration,
     remoteFinalityWindow,
+    outputPipelineBudget,
     await inbox.getAddress(),
     await outbox.getAddress(),
     ROLLUP_VERSION,
+    // The ZKPassport program also pins the parameter set Interfold passes and gates mock documents.
+    ...(contract === 'CRISPAztecProgram' ? [allowMockDocuments, MOCK_PARAMS_HASH] : []),
   ])
 
   await (await interfold.registerE3Program(await program.getAddress())).wait()
