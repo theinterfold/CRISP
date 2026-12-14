@@ -116,10 +116,18 @@ be replayed for other bytes), `max_requests` and a one-time `tag` of the slot pu
 staging, vote or mask, spends one tag; a mask is staged with the masker's own slot's pass.
 
 The server checks the public inputs, `max_requests`, an acceptable `census_root` and a fresh `tag`, then the proof (`bb verify`). A
-tag stays spent when the request is refused for what the caller sent. Census roots come from the `MEMBER_REGISTERED` logs. A pass
-naming a root registered within the last seconds may be refused (`names a census root this round no longer accepts`) and should be
-retried against the newest census.
+tag stays spent when the request is refused for what the caller sent. Census roots come from the `MEMBER_REGISTERED` logs.
 Tags are unlinkable to slots only while the slot public key stays unpublished; the pass limits a key, not a person.
+
+What a client does with a refusal (`stageWithNextPass`, used by `buildCast` for both circuits) depends on whether the pass was spent:
+
+| Refusal (`POST /voting/remote-input`) | Status | Spent? | The client |
+| --- | --- | --- | --- |
+| `The staging pass names a census root this round has not had` | 400 | no | **Resends the same pass** every 5 s for 3 minutes: the server has not read that registration yet. |
+| `The staging pass names a census root this round has superseded; prove against the newest census` | 400 | no | **Re-proves** the pass against a fresh census (`refreshStagingCensus`) with the **same counter**, at most 3 times; the ballot is not rebuilt. |
+| `The staging pass was already used` | 400 | yes | **Re-proves** with the **next counter**. |
+| `This round is receiving too many staging passes, try again shortly` or `The server is checking too many staging passes, try again shortly` | 429 | no | **Resends the same pass** after a pause of 5 s that doubles to 60 s, for 5 minutes; no new counter. |
+| Any other (`...proof is invalid`, `...not made for this request`, ...) | 400 | the caller's | Reports it. |
 
 **Which roots are accepted.** The root a pass names says how large the sender's census was, so a sender with a stale view, or one
 that stages right after registering, would stand out from the others by the root it names. The server therefore accepts the round's

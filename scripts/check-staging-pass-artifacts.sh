@@ -7,7 +7,7 @@
 # deployed verifier disagree without any test noticing.
 #
 # Needs nargo 1.0.0-rc.3 and bb 6.0.0 on the PATH (what `build.sh` needs). The committed files are
-# restored afterwards, so the check leaves the working tree as it found it.
+# restored afterwards, also when a build fails, so the check leaves the working tree as it found it.
 #
 # The `hash` field of the circuit JSON is left out of the comparison: nargo derives it from the
 # build environment (it differs between two builds of unchanged source on different checkouts),
@@ -15,11 +15,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/../extensions/core/circuits"
 
-failed=0
-for circuit in staging_pass staging_pass_votes; do
-    committed="$(mktemp -d)"
+committed="$(mktemp -d)"
+circuits=(staging_pass staging_pass_votes)
+for circuit in "${circuits[@]}"; do
     cp "$circuit/compiled/$circuit.json" "$circuit/compiled/$circuit.vk" "$committed/"
+done
+# Restore the committed files whatever happens, also when a build fails half way.
+restore() {
+    for circuit in "${circuits[@]}"; do
+        cp "$committed/$circuit.json" "$committed/$circuit.vk" "$circuit/compiled/"
+    done
+    rm -rf "$committed"
+}
+trap restore EXIT
 
+failed=0
+for circuit in "${circuits[@]}"; do
     "./$circuit/build.sh" >/dev/null
 
     if ! cmp -s "$committed/$circuit.vk" "$circuit/compiled/$circuit.vk"; then
@@ -31,9 +42,6 @@ for circuit in staging_pass staging_pass_votes; do
         echo "::error::$circuit/compiled/$circuit.json is not the compiled circuit source" >&2
         failed=1
     fi
-
-    cp "$committed/$circuit.json" "$committed/$circuit.vk" "$circuit/compiled/"
-    rm -rf "$committed"
 done
 
 if [ "$failed" -ne 0 ]; then

@@ -63,6 +63,11 @@ pub struct InputPage {
     pub scanned_to: Option<String>,
     /// Whether a further page may exist.
     pub more: bool,
+    /// The timestamp, in the clock of `latest_timestamp`, of the newest proven block this page was
+    /// read through; `None` when nothing is proven. Every input committed in a block stamped at or
+    /// before it is in this page or an earlier page of the same pass, and an attestation that
+    /// expired before it can never be used by a block that has not been read.
+    pub proven_timestamp: Option<u64>,
 }
 
 /// One page of the census roots of a round, in the order the L2 produced them.
@@ -100,10 +105,4 @@ pub trait RemoteInputSource: Send + Sync {
     /// The timestamp of the newest remote block, in the clock the remote contract compares an
     /// attestation's `expiresAt` against.
     async fn latest_timestamp(&self) -> eyre::Result<u64>;
-
-    /// The timestamp of the newest proven remote block, in the same clock, or `None` while nothing
-    /// is proven. `fetch_inputs` reads exactly the proven blocks, so an input committed in a block
-    /// stamped at or before this time is visible to it, and an attestation that expired before this
-    /// time can never be used by a block that is not.
-    async fn proven_timestamp(&self) -> eyre::Result<Option<u64>>;
 }

@@ -367,6 +367,9 @@ struct Ingested {
     stored: usize,
     /// The first input the server cannot store because it holds no bytes for it.
     missing: Option<(u64, B256)>,
+    /// The clock of the proven block the last page was read through: every input committed in a
+    /// block stamped at or before it is stored or `missing`.
+    read_through: Option<u64>,
 }
 
 /// Store the inputs the remote chain accepted for a round, with the bytes this server staged.
@@ -396,6 +399,7 @@ where
 
     loop {
         let page = source.fetch_inputs(e3_value, cursor.as_deref()).await?;
+        outcome.read_through = page.proven_timestamp;
         let mut last_stored: Option<&str> = None;
         for input in &page.inputs {
             let Some(ciphertext) = staged(input)? else {
@@ -556,19 +560,19 @@ pub(super) async fn run_ingest<S: DataStore>(
                 continue;
             }
 
-            // Read before the ingest: every input that an attestation expired before this time
-            // could carry is in a proven block, which the ingest below reads.
-            let proven_clock = source.proven_timestamp().await.unwrap_or_else(|error| {
-                warn!("[e3_id={e3_id}] Could not read the proven Aztec clock: {error:#}");
-                None
-            });
             match ingest_round(&e3_id, store.clone(), &availability, source.as_ref()).await {
-                Ok(Ingested { stored, missing }) => {
+                Ok(Ingested {
+                    stored,
+                    missing,
+                    read_through,
+                }) => {
                     if stored > 0 {
                         info!("[e3_id={e3_id}] Ingested {stored} remote input(s)");
                     }
-                    if let (None, Some(proven_clock)) = (&missing, proven_clock) {
-                        release_expired(&e3_id, proven_clock, &availability);
+                    // The inputs are stored up to the block the ingest read through, so bytes whose
+                    // attestation expired before it can never be needed.
+                    if let (None, Some(read_through)) = (&missing, read_through) {
+                        release_expired(&e3_id, read_through, &availability);
                     }
                     match missing {
                         Some(missing) if reported_missing.get(&e3_id) != Some(&missing) => {
@@ -800,6 +804,8 @@ mod tests {
         inputs: Vec<RemoteInput>,
         page_size: usize,
         requested_after: Mutex<Vec<Option<String>>>,
+        /// The clock each page reports, which rises with every page served.
+        clock: Option<u64>,
     }
 
     impl Pages {
@@ -819,6 +825,7 @@ mod tests {
                 inputs,
                 page_size,
                 requested_after: Mutex::new(Vec::new()),
+                clock: None,
             }
         }
     }
@@ -842,10 +849,12 @@ mod tests {
                 .take(self.page_size)
                 .cloned()
                 .collect();
+            let served = self.requested_after.lock().unwrap().len() as u64;
             Ok(InputPage {
                 scanned_to: page.last().map(|input| input.cursor.clone()),
                 more: page.len() == self.page_size,
                 inputs: page,
+                proven_timestamp: self.clock.map(|clock| clock + served),
             })
         }
 
@@ -860,10 +869,6 @@ mod tests {
 
         async fn latest_timestamp(&self) -> eyre::Result<u64> {
             Ok(0)
-        }
-
-        async fn proven_timestamp(&self) -> eyre::Result<Option<u64>> {
-            Ok(None)
         }
     }
 
@@ -900,7 +905,8 @@ mod tests {
             outcome,
             Ingested {
                 stored: 5,
-                missing: None
+                missing: None,
+                read_through: None
             }
         );
         let snapshot = repo.get_input_snapshot().await.unwrap();
@@ -914,6 +920,23 @@ mod tests {
         assert_eq!(snapshot.slots[3], [4u8; 20]);
         // 5 inputs in pages of 2: a third page, short, ends the pass.
         assert_eq!(source.requested_after.lock().unwrap().len(), 3);
+    }
+
+    /// The pass reports the clock of the last page it read, which is the newest block it read
+    /// through; the release of expired staged bytes is judged against it.
+    #[tokio::test]
+    async fn the_pass_reports_the_clock_of_the_proven_block_it_read_through() {
+        let store = store();
+        round(&store).await;
+        let mut source = Pages::new(5, 2);
+        source.clock = Some(1_000);
+
+        let outcome = ingest_inputs(store.clone(), "1", &bfv(), &source, staged_all)
+            .await
+            .unwrap();
+
+        // Three pages: the clock the last one reported.
+        assert_eq!(outcome.read_through, Some(1_003));
     }
 
     #[tokio::test]
@@ -955,7 +978,8 @@ mod tests {
             outcome,
             Ingested {
                 stored: 2,
-                missing: Some((2, hole))
+                missing: Some((2, hole)),
+                read_through: None
             }
         );
         assert_eq!(
@@ -972,7 +996,8 @@ mod tests {
             outcome,
             Ingested {
                 stored: 2,
-                missing: None
+                missing: None,
+                read_through: None
             }
         );
         assert_eq!(

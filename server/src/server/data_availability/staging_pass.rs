@@ -245,31 +245,38 @@ impl RootSet {
             || self.proven.iter().rev().any(|entry| recent(&entry))
     }
 
-    /// Take in what a read of the chain showed: the roots of newly proven blocks, in order, and,
-    /// when the read got that far, the whole unproven tail after them.
+    /// What a read of the chain starts from. A read has two phases (`merge`), so this is taken once
+    /// before it, not by each phase: the second phase would otherwise see the first one's roots as
+    /// history.
+    fn begin_read(&self, now: Instant, ttl: Duration) -> Read {
+        Read {
+            had_previous: self.refreshed_at.is_some(),
+            old_latest: self.latest(now, ttl),
+            fresh: HashSet::new(),
+        }
+    }
+
+    /// Take in one phase of a read of the chain: the roots of newly proven blocks, in order, or the
+    /// whole unproven tail after them.
     ///
     /// A root that stops being the newest is superseded now: the server cannot tell when its
-    /// successor registered, only that it was not there at the last read. Roots that this read
-    /// brings in below the newest are superseded now too, unless the server had seen nothing of the
-    /// round before, which would otherwise make the whole history acceptable for the grace.
+    /// successor registered, only that it was not there at the last read. Roots that the read
+    /// brings in below the newest are superseded now too, unless the server had never completed a
+    /// read of the round, which would otherwise make the whole history acceptable for the grace.
     fn merge(
         &mut self,
+        read: &mut Read,
         newly_proven: Vec<U256>,
         tail: Option<Vec<U256>>,
         now: Instant,
-        ttl: Duration,
     ) {
-        let had_previous = self.refreshed_at.is_some() || self.census_size() > 0;
-        let old_latest = self.latest(now, ttl);
-        let mut fresh = HashSet::new();
-
         for root in newly_proven {
             if !self.proven_roots.insert(root) {
                 continue;
             }
             let promoted = self.unproven.iter().find(|entry| entry.root == root);
             if promoted.is_none() {
-                fresh.insert(root);
+                read.fresh.insert(root);
             }
             self.proven.push(RootEntry {
                 root,
@@ -291,7 +298,7 @@ impl RootSet {
                 }
                 let previous = before.iter().find(|entry| entry.root == root);
                 if previous.is_none() {
-                    fresh.insert(root);
+                    read.fresh.insert(root);
                 }
                 self.unproven.push(RootEntry {
                     root,
@@ -310,11 +317,23 @@ impl RootSet {
             if Some(entry.root) == newest {
                 continue;
             }
-            if Some(entry.root) == old_latest || (had_previous && fresh.contains(&entry.root)) {
+            if Some(entry.root) == read.old_latest
+                || (read.had_previous && read.fresh.contains(&entry.root))
+            {
                 entry.superseded_at = Some(now);
             }
         }
     }
+}
+
+/// The facts a read of the chain holds across its phases (`RootSet::begin_read`).
+struct Read {
+    /// A read of this round finished before.
+    had_previous: bool,
+    /// The newest root before the read.
+    old_latest: Option<U256>,
+    /// The roots the read has brought in so far.
+    fresh: HashSet<U256>,
 }
 
 /// What the server makes of the census root a pass names.
@@ -539,12 +558,13 @@ impl StagingPasses {
         self.max_requests
     }
 
-    /// How many registrations the round is known to have had, once its census was read.
+    /// How many registrations the round is known to have had. `None` while the census is unread
+    /// or empty: either way the server knows nothing to bound the round by.
     pub(super) fn census_size(&self, e3_id: U256) -> Option<u64> {
         let round = lock(&self.roots).get(&e3_id).cloned()?;
         let roots = lock(&round.roots);
         roots.refreshed_at?;
-        Some(roots.census_size() as u64)
+        Some(roots.census_size() as u64).filter(|size| *size > 0)
     }
 
     /// Everything the pass states that is a function of the request and the configuration:
@@ -640,7 +660,8 @@ impl StagingPasses {
                 break;
             }
         }
-        lock(&round.roots).merge(newly_proven, None, now, self.limits.unproven_root_ttl);
+        let mut read = lock(&round.roots).begin_read(now, self.limits.unproven_root_ttl);
+        lock(&round.roots).merge(&mut read, newly_proven, None, now);
         refresh.proven_cursor = cursor.clone();
 
         let mut tail = Vec::new();
@@ -658,7 +679,7 @@ impl StagingPasses {
             }
         }
         let mut roots = lock(&round.roots);
-        roots.merge(Vec::new(), Some(tail), now, self.limits.unproven_root_ttl);
+        roots.merge(&mut read, Vec::new(), Some(tail), now);
         roots.refreshed_at = Some(now);
         Ok(roots.standing(root, now, &self.limits))
     }
@@ -718,6 +739,13 @@ impl AvailabilityService {
             RootStanding::Superseded => return Err(reject_input(STALE_ROOT)),
             RootStanding::Unknown => return Err(reject_input(UNKNOWN_ROOT)),
         }
+        // The census is known now. A round that stages as much as it could, refuses here, before
+        // a tag is taken or a proof is verified, so the pass is not lost and `bb` does not run.
+        self.ensure_census_capacity(
+            e3_id,
+            keccak256(&request.ciphertext),
+            request.ciphertext.len(),
+        )?;
         let key = tag_key(e3_id, statement.tag);
         if self.staging_tags.contains_key(key)? {
             return Err(reject_input(TAG_USED));
@@ -878,10 +906,6 @@ mod tests {
 
         async fn latest_timestamp(&self) -> eyre::Result<u64> {
             Ok(0)
-        }
-
-        async fn proven_timestamp(&self) -> eyre::Result<Option<u64>> {
-            Ok(None)
         }
     }
 
@@ -1277,8 +1301,9 @@ mod tests {
 
     /// A set whose chain read finished at `at`.
     fn read(set: &mut RootSet, proven: &[u64], tail: &[u64], at: Instant, limits: &StagingLimits) {
-        set.merge(roots(proven), None, at, limits.unproven_root_ttl);
-        set.merge(Vec::new(), Some(roots(tail)), at, limits.unproven_root_ttl);
+        let mut started = set.begin_read(at, limits.unproven_root_ttl);
+        set.merge(&mut started, roots(proven), None, at);
+        set.merge(&mut started, Vec::new(), Some(roots(tail)), at);
         set.refreshed_at = Some(at);
     }
 
@@ -1316,6 +1341,51 @@ mod tests {
         assert!(!set.accepts(U256::from(3), at(110), &limits));
         assert!(!set.accepts(U256::from(2), at(10), &limits));
         assert!(set.accepts(U256::from(4), at(5_000), &limits));
+    }
+
+    /// The two phases of one read share what the read started from: the first read of a round,
+    /// with proven and unproven roots, still accepts only the newest root.
+    #[test]
+    fn a_first_read_with_proven_and_unproven_roots_accepts_only_the_newest() {
+        let limits = limits(100, 300);
+        let t0 = Instant::now();
+        let mut set = RootSet::default();
+
+        read(&mut set, &[1, 2], &[3, 4], t0, &limits);
+
+        assert!(set.accepts(U256::from(4), t0, &limits));
+        for root in [1, 2, 3] {
+            assert_eq!(
+                set.standing(U256::from(root), t0, &limits),
+                RootStanding::Superseded,
+                "root {root}"
+            );
+        }
+    }
+
+    /// A later read that brings both proven and unproven roots supersedes the newest root of the
+    /// read before it and every root in between.
+    #[test]
+    fn a_later_read_supersedes_the_previous_newest_and_the_roots_in_between() {
+        let limits = limits(100, 300);
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(10);
+        let mut set = RootSet::default();
+        read(&mut set, &[1], &[], t0, &limits);
+
+        read(&mut set, &[2], &[3, 4], later, &limits);
+
+        for root in [1, 2, 3, 4] {
+            assert!(set.accepts(U256::from(root), later, &limits), "root {root}");
+        }
+        let expired = later + Duration::from_secs(100);
+        assert!(set.accepts(U256::from(4), expired, &limits));
+        for root in [1, 2, 3] {
+            assert!(
+                !set.accepts(U256::from(root), expired, &limits),
+                "root {root}"
+            );
+        }
     }
 
     #[test]
@@ -1387,9 +1457,8 @@ mod tests {
         read(&mut set, &[], &[3], later, &limits);
         assert!(!set.accepts(U256::from(2), later, &limits));
         assert!(set.accepts(U256::from(3), later, &limits));
-        // The root before the dropped one is the newest of the proven blocks and passes while the
-        // newer root is within the grace.
-        assert!(set.accepts(U256::from(1), later, &limits));
+        // The root before the dropped one was already old at the first read, so it does not pass.
+        assert!(!set.accepts(U256::from(1), later, &limits));
         assert_eq!(set.census_size(), 2);
     }
 
@@ -1539,6 +1608,9 @@ mod tests {
         service
             .ensure_remote_capacity(e3_id(), hash(1), object)
             .unwrap();
+        service
+            .ensure_census_capacity(e3_id(), hash(1), object)
+            .unwrap();
         assert_eq!(passes.census_size(e3_id()), None);
 
         // One registration, one request: one object.
@@ -1551,10 +1623,12 @@ mod tests {
             .admit_remote_object(e3_id(), hash(1), &vec![1u8; object], 100)
             .unwrap();
         assert!(service
-            .ensure_remote_capacity(e3_id(), hash(2), 1)
+            .ensure_census_capacity(e3_id(), hash(2), 1)
             .unwrap_err()
             .to_string()
-            .contains("quota"));
+            .contains("registrations"));
+        // The share and the allowance still have room: only the census bound is reached.
+        service.ensure_remote_capacity(e3_id(), hash(2), 1).unwrap();
 
         // A second registration doubles it.
         lock(&chain.roots).push(U256::from(99));
@@ -1566,7 +1640,79 @@ mod tests {
         service
             .admit_remote_object(e3_id(), hash(2), &vec![2u8; object], 100)
             .unwrap();
-        assert!(service.ensure_remote_capacity(e3_id(), hash(3), 1).is_err());
+        assert!(service.ensure_census_capacity(e3_id(), hash(3), 1).is_err());
+    }
+
+    /// A census the server read as empty, or has not read, bounds nothing: a request for a round
+    /// whose first member registers a moment later is not refused for it.
+    #[tokio::test]
+    async fn an_empty_census_does_not_bound_the_round_and_the_first_registration_is_staged() {
+        let chain = Chain::with(vec![]);
+        let verdict = Arc::new(Verdict(true, AtomicUsize::new(0)));
+        let mut service = test_service(1 << 30);
+        service.remote = Some(RemoteInputs::for_test(
+            chain.clone(),
+            StagingPasses::new(verdict.clone(), 16, CHAIN_ID, program())
+                .with_refresh_interval(Duration::ZERO),
+        ));
+        let passes = Arc::clone(&service.remote.as_ref().unwrap().passes);
+        let object = e3_data_availability::MAX_OBJECT_BYTES;
+        let hash = B256::repeat_byte(1);
+
+        // The census is read, and it is empty: the pass is refused for its root, not for storage.
+        assert_eq!(
+            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            UNKNOWN_ROOT
+        );
+        assert_eq!(passes.census_size(e3_id()), None);
+        service
+            .ensure_remote_capacity(e3_id(), hash, object)
+            .unwrap();
+        service
+            .ensure_census_capacity(e3_id(), hash, object)
+            .unwrap();
+
+        // The first member registers: the same request is admitted.
+        lock(&chain.roots).push(census_root());
+        service
+            .admit_staging_pass(e3_id(), &request())
+            .await
+            .unwrap();
+        assert_eq!(passes.census_size(e3_id()), Some(1));
+        service
+            .ensure_census_capacity(e3_id(), hash, object)
+            .unwrap();
+    }
+
+    /// The census bound is applied once the census is known, before a tag is taken or a proof is
+    /// verified.
+    #[tokio::test]
+    async fn a_round_at_its_census_bound_is_refused_before_the_proof_and_keeps_the_pass() {
+        let object = e3_data_availability::MAX_OBJECT_BYTES;
+        let verdict = Arc::new(Verdict(true, AtomicUsize::new(0)));
+        let mut service = test_service(1 << 30);
+        service.remote = Some(RemoteInputs::for_test(
+            Chain::with(vec![census_root()]),
+            StagingPasses::new(verdict.clone(), 16, CHAIN_ID, program())
+                .with_refresh_interval(Duration::ZERO),
+        ));
+        // One registration, 16 requests: 16 objects of the largest size, already staged.
+        for byte in 0..16u8 {
+            service
+                .admit_remote_object(e3_id(), B256::repeat_byte(byte), &vec![byte; object], 100)
+                .unwrap();
+        }
+
+        let error = service
+            .admit_staging_pass(e3_id(), &request())
+            .await
+            .err()
+            .expect("the round is at its census bound");
+
+        assert!(error.to_string().contains("registrations"), "{error}");
+        assert!(input_rejection_message(&error).is_none());
+        assert_eq!(verdict.1.load(Ordering::SeqCst), 0);
+        assert!(service.staging_tags.is_empty());
     }
 
     #[test]

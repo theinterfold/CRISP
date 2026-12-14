@@ -263,10 +263,14 @@ impl RemoteInputSource for AztecInputSource {
                 cursor: position.render(),
             });
         }
+        // The clock of what was just read, for the release of staged bytes that outlived their
+        // attestation. Housekeeping must not stop the ingest: without it nothing is released yet.
+        let proven_timestamp = self.block_timestamp(json!(proven)).await.ok();
         Ok(InputPage {
             inputs,
             scanned_to,
             more: logs.len() >= PAGE_SIZE,
+            proven_timestamp,
         })
     }
 
@@ -304,14 +308,6 @@ impl RemoteInputSource for AztecInputSource {
 
     async fn latest_timestamp(&self) -> Result<u64> {
         self.block_timestamp(json!("latest")).await
-    }
-
-    async fn proven_timestamp(&self) -> Result<Option<u64>> {
-        let proven = self.proven_block().await?;
-        if proven == 0 {
-            return Ok(None);
-        }
-        self.block_timestamp(json!(proven)).await.map(Some)
     }
 }
 

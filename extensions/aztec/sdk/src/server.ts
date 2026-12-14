@@ -43,9 +43,20 @@ export type StageInputRequest = {
   stagingPass: StagingPass
 }
 
+/** A refusal of the CRISP server; `status` is the HTTP status, so a caller can tell "slow down" (429) from "no". */
+export class ServerError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+    this.name = 'ServerError'
+  }
+}
+
 const failure = async (what: string, response: Response): Promise<Error> => {
   const body = await response.text()
-  return new Error(`CRISP server ${what} failed (${response.status}): ${body}`)
+  return new ServerError(`CRISP server ${what} failed (${response.status}): ${body}`, response.status)
 }
 
 /** Read how the server is wired to the Aztec network, so a client needs only the server URL. */

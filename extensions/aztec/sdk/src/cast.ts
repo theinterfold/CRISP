@@ -44,7 +44,7 @@ export type BuildCastInputs = {
         signer: DigestSigner
         /** The server's `staging_max_requests`. */
         maxRequests: number
-        /** The next unused pass counter of the signer's key in this round (`BuildStagingPassInputs.counter`). */
+        /** The first pass counter to try; a pass the server already holds moves on to the next one (`stagingCounter`). */
         counter: number
       }
     | {
@@ -60,7 +60,13 @@ export type BuildCastInputs = {
    * Omitted, the server's previous-ciphertext is used, which on Aztec lags by the ~1-2 h an epoch takes to be proven.
    */
   head?: SlotHead
-  /** Votes rounds: called each time staging waits for the server to read a staging key that was bound a moment ago. */
+  /**
+   * The newest census (passport rounds) or staging tree (votes rounds), read again: called when the server refuses the staging
+   * pass because a member registered since the census it was proved against. Only the pass is proved again; the ballot keeps
+   * the census it was made against, which the contract accepts on its own terms. Without it that refusal is reported.
+   */
+  refreshStagingCensus?: () => Promise<Census>
+  /** Called each time staging waits for the server to read a root, for example of a staging key that was bound a moment ago. */
   onStagingWait?: () => void
   onProgress?: ProofOptions['onProgress']
 }
@@ -151,16 +157,20 @@ export const buildCast = async (inputs: BuildCastInputs): Promise<CastArguments>
   }
   const request = { l1ChainId, program, ...staged }
   const stage = (stagingPass: StagingPass) => stageInput(serverUrl, { ...staged, stagingPass })
-  const { staging } = inputs
-  const { attestation, counter: stagingCounter } =
-    'secret' in staging
-      ? await stageWithNextPass({
-          ...staging,
-          prove: (counter) => buildVotesStagingPass({ ...staging, counter, request }),
-          stage,
-          onWait: inputs.onStagingWait,
-        })
-      : { attestation: await stage(await buildStagingPass({ ...staging, census, credits: inputs.credits, request })), counter: staging.counter }
+  const { staging, refreshStagingCensus } = inputs
+  // What the staging pass proves membership of: the round's census, or its staging tree. A refusal for a superseded root replaces it.
+  let passCensus = 'secret' in staging ? staging.stagingTree : census
+  const { attestation, counter: stagingCounter } = await stageWithNextPass({
+    counter: staging.counter,
+    maxRequests: staging.maxRequests,
+    prove: (counter) =>
+      'secret' in staging
+        ? buildVotesStagingPass({ ...staging, stagingTree: passCensus, counter, request })
+        : buildStagingPass({ ...staging, census: passCensus, credits: inputs.credits, request, counter }),
+    stage,
+    refresh: refreshStagingCensus && (async () => void (passCensus = await refreshStagingCensus())),
+    onWait: inputs.onStagingWait,
+  })
 
   const id = inputId({
     program,

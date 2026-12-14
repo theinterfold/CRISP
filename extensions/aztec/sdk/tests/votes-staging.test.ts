@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { TypedDataSigner } from '../src/ballot'
 import { e3IdOf } from '../src/messages'
-import type { InputAttestation } from '../src/server'
+import { ServerError, type InputAttestation } from '../src/server'
 import { stageWithNextPass, stagingCommitment, stagingKeyBinding, stagingSecret } from '../src/votes-staging'
 
 const INTERFOLD = getAddress('0xdFa59d66c173A00643eBE80e172Af5a8Cf244b30')
@@ -50,7 +50,9 @@ describe('stagingKeyBinding', () => {
   })
 
   it('refuses a signature of another key', async () => {
-    await expect(stagingKeyBinding({ ...args, slot: privateKeyToAccount(`0x${'01'.repeat(32)}`).address, signer })).rejects.toThrow(/not made by slot/)
+    await expect(stagingKeyBinding({ ...args, slot: privateKeyToAccount(`0x${'01'.repeat(32)}`).address, signer })).rejects.toThrow(
+      /not made by slot/,
+    )
   })
 })
 
@@ -59,31 +61,42 @@ describe('stageWithNextPass', () => {
   const refused = (reason: string) => `CRISP server input staging failed (400): ${reason}`
   const TAG_USED = refused('The staging pass was already used')
   const UNKNOWN_ROOT = refused('The staging pass names a census root this round has not had')
+  const STALE_ROOT = refused('The staging pass names a census root this round has superseded; prove against the newest census')
+  const RATE_LIMITED = new ServerError(
+    'CRISP server input staging failed (429): The server is checking too many staging passes, try again shortly',
+    429,
+  )
   const attestation = { inputId: '0x01' } as unknown as InputAttestation
 
   afterEach(() => void vi.useRealTimers())
 
-  /** Stage against a server that answers attempt `n` with `answers[n]`: a refusal, or `undefined` to accept. Pass `k`'s proof is `0x0k`. */
-  const run = (answers: (string | undefined)[], maxRequests = 4) => {
+  /**
+   * Stage against a server that answers attempt `n` with `answers[n]`: a refusal, or `undefined` to accept. Pass `k` proved
+   * against census `v` is `0x0kv`, so a re-proved pass differs from the first.
+   */
+  const run = (answers: (string | Error | undefined)[], maxRequests = 4, withRefresh = true) => {
     const sent: Hex[] = []
+    const refreshed: number[] = []
+    let census = 0
     const result = stageWithNextPass({
       counter: 0,
       maxRequests,
-      prove: async (counter) => ({ proof: `0x0${counter}`, publicInputs: [] }),
+      prove: async (counter) => ({ proof: `0x0${counter}${census}`, publicInputs: [] }),
       stage: async ({ proof }) => {
         const refusal = answers[sent.push(proof) - 1]
-        if (refusal) throw new Error(refusal)
+        if (refusal) throw typeof refusal === 'string' ? new Error(refusal) : refusal
         return attestation
       },
+      refresh: withRefresh ? async () => void refreshed.push(++census) : undefined,
     })
 
-    return { sent, result }
+    return { sent, refreshed, result }
   }
 
   it('proves the next pass when the server already holds the tag, and reports the counter that staged', async () => {
     const { sent, result } = run([TAG_USED, TAG_USED, undefined])
     expect(await result).toEqual({ attestation, counter: 2 })
-    expect(sent).toEqual(['0x00', '0x01', '0x02'])
+    expect(sent).toEqual(['0x000', '0x010', '0x020'])
   })
 
   it('sends the same pass again while the server has not read its root, for three minutes', async () => {
@@ -91,7 +104,8 @@ describe('stageWithNextPass', () => {
     const accepted = run([UNKNOWN_ROOT, UNKNOWN_ROOT, undefined])
     await vi.advanceTimersByTimeAsync(10_000)
     expect(await accepted.result).toEqual({ attestation, counter: 0 })
-    expect(accepted.sent).toEqual(['0x00', '0x00', '0x00'])
+    expect(accepted.sent).toEqual(['0x000', '0x000', '0x000'])
+    expect(accepted.refreshed).toEqual([])
 
     const never = run(Array(100).fill(UNKNOWN_ROOT))
     const failure = expect(never.result).rejects.toThrow(/has not had/)
@@ -99,8 +113,55 @@ describe('stageWithNextPass', () => {
     await failure
   })
 
+  it('reads the census again and proves only the pass again, with the same counter, when its root is superseded', async () => {
+    const { sent, refreshed, result } = run([STALE_ROOT, undefined])
+    // The counter was not spent: the server checks the root before it takes the tag.
+    expect(await result).toEqual({ attestation, counter: 0 })
+    expect(refreshed).toEqual([1])
+    expect(sent).toEqual(['0x000', '0x001'])
+
+    // A spent tag after a refresh still moves to the next counter, proved against the newest census.
+    const both = run([STALE_ROOT, TAG_USED, undefined])
+    expect(await both.result).toEqual({ attestation, counter: 1 })
+    expect(both.sent).toEqual(['0x000', '0x001', '0x011'])
+  })
+
+  it('reports a superseded root when it cannot read the census again, or when the census keeps moving', async () => {
+    const without = run([STALE_ROOT], 4, false)
+    await expect(without.result).rejects.toThrow(/has superseded/)
+    expect(without.sent).toHaveLength(1)
+
+    const moving = run(Array(10).fill(STALE_ROOT))
+    await expect(moving.result).rejects.toThrow(/has superseded/)
+    // The first proof and three proofs again, each against a newer census.
+    expect(moving.sent).toEqual(['0x000', '0x001', '0x002', '0x003'])
+    expect(moving.refreshed).toEqual([1, 2, 3])
+  })
+
+  it('sends the same pass again, after a growing pause, when the server is rationing its work', async () => {
+    vi.useFakeTimers()
+    const accepted = run([RATE_LIMITED, RATE_LIMITED, RATE_LIMITED, undefined])
+    // Pauses of 5 s, 10 s and 20 s.
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(accepted.sent).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(accepted.sent).toHaveLength(3)
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(await accepted.result).toEqual({ attestation, counter: 0 })
+    // No counter was spent and nothing was proved again.
+    expect(accepted.sent).toEqual(['0x000', '0x000', '0x000', '0x000'])
+    expect(accepted.refreshed).toEqual([])
+
+    const never = run(Array(100).fill(RATE_LIMITED))
+    const failure = expect(never.result).rejects.toThrow(/too many staging passes/)
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 60_000)
+    await failure
+  })
+
   it('stops at any other refusal, and when every pass is used', async () => {
     await expect(run([refused('The staging pass proof is invalid')]).result).rejects.toThrow(/proof is invalid/)
     await expect(run([TAG_USED, TAG_USED], 2).result).rejects.toThrow(/used all 2 passes/)
+    // A 400 that is not a rationing refusal is not retried.
+    await expect(run([new ServerError('CRISP server input staging failed (400): nope', 400)]).result).rejects.toThrow(/nope/)
   })
 })

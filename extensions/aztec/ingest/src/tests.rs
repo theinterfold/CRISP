@@ -275,12 +275,13 @@ async fn the_clock_is_the_timestamp_of_the_latest_block() {
     assert_eq!(request["params"], json!(["latest"]));
 }
 
-/// An attestation that expired before the proven tip cannot be used by any block that is not
-/// proven yet, so the staged bytes behind it can go: the proven block is the one asked for by number.
+/// A page reports the clock of the proven block it was read through, asked for by number, so the
+/// server frees staged bytes whose attestation expired before blocks it has read.
 #[tokio::test]
-async fn the_proven_clock_is_the_timestamp_of_the_newest_proven_block() {
+async fn a_page_reports_the_timestamp_of_the_proven_block_it_was_read_through() {
     let (chain, requests) = node(vec![
         proven(42),
+        answer(vec![]),
         json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -289,21 +290,23 @@ async fn the_proven_clock_is_the_timestamp_of_the_newest_proven_block() {
     ])
     .await;
 
-    let clock = source(chain, None).proven_timestamp().await.unwrap();
+    let page = source(chain, None).fetch_inputs(e3(7), None).await.unwrap();
 
-    assert_eq!(clock, Some(1_794_870_000));
+    assert_eq!(page.proven_timestamp, Some(1_794_870_000));
     let requests = requests.lock().unwrap();
-    assert_eq!(requests[0]["method"], "node_getChainTips");
-    assert_eq!(requests[1]["method"], "node_getBlockData");
-    assert_eq!(requests[1]["params"], json!([42]));
+    assert_eq!(requests[2]["method"], "node_getBlockData");
+    assert_eq!(requests[2]["params"], json!([42]));
 }
 
+/// The clock is housekeeping: a node that cannot give it does not stop the inputs.
 #[tokio::test]
-async fn there_is_no_proven_clock_while_nothing_is_proven() {
-    let (chain, requests) = node(vec![proven(0)]).await;
+async fn a_missing_proven_clock_does_not_stop_the_inputs() {
+    let (chain, _) = node(vec![proven(42), answer(vec![log(7, 0, (10, 0, 0))])]).await;
 
-    assert_eq!(source(chain, None).proven_timestamp().await.unwrap(), None);
-    assert_eq!(requests.lock().unwrap().len(), 1);
+    let page = source(chain, None).fetch_inputs(e3(7), None).await.unwrap();
+
+    assert_eq!(page.inputs.len(), 1);
+    assert_eq!(page.proven_timestamp, None);
 }
 
 #[test]

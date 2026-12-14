@@ -54,16 +54,15 @@ impl RemoteInputs {
         self
     }
 
-    /// The most staged bytes the round may hold: a share of the allowance, and no more than every
-    /// registration of its census could stage. The census bound counts the registrations seen so
-    /// far, so it follows a round that grows; it is absent until the census was read once.
-    fn round_quota(&self, e3_id: U256) -> u64 {
-        let census_bound = self.passes.census_size(e3_id).map(|registrations| {
+    /// The most staged bytes the registrations of the round could stage, once its census is known.
+    /// The census is read by the check of a pass, so a request that has not been through that check
+    /// has no census bound: an unread census, like an empty one, says nothing about the round.
+    fn census_quota(&self, e3_id: U256) -> Option<u64> {
+        self.passes.census_size(e3_id).map(|registrations| {
             registrations
                 .saturating_mul(u64::from(self.passes.max_requests()))
                 .saturating_mul(e3_data_availability::MAX_OBJECT_BYTES as u64)
-        });
-        self.round_max_bytes.min(census_bound.unwrap_or(u64::MAX))
+        })
     }
 
     /// `None` for an instance that serves the L1 program.
@@ -281,7 +280,8 @@ impl AvailabilityService {
         }
 
         // What costs a proof verification comes after what is known without one: a closed window,
-        // and a full store, which would otherwise let one valid pass be retried forever.
+        // and a full store, which would otherwise let one valid pass be retried forever. The
+        // census bound waits for the pass: it needs the census, which the pass check reads.
         self.refuse_closed_window(e3_id_value).await?;
         self.ensure_remote_capacity(
             e3_id_value,
@@ -413,6 +413,7 @@ impl AvailabilityService {
     ) -> anyhow::Result<()> {
         let _storage = lock(&self.storage);
         self.ensure_remote_capacity(e3_id, content_hash, ciphertext.len())?;
+        self.ensure_census_capacity(e3_id, content_hash, ciphertext.len())?;
         let key = staging_key(e3_id, content_hash);
         if !self.remote_objects.contains_key(key)? {
             self.remote_objects.insert(key, ciphertext)?;
@@ -429,7 +430,8 @@ impl AvailabilityService {
     }
 
     /// Whether `len` more bytes fit the staging allowance, and the share of it that the round may
-    /// use. Bytes already staged cost nothing again. Reads two counters, not the store.
+    /// use. Bytes already staged cost nothing again. Reads two counters, not the store. It needs no
+    /// pass: it is what a request is held to before its pass is checked.
     pub(super) fn ensure_remote_capacity(
         &self,
         e3_id: U256,
@@ -450,12 +452,44 @@ impl AvailabilityService {
             self.max_pending_bytes
         );
         if let Some(remote) = &self.remote {
-            let quota = remote.round_quota(e3_id);
             anyhow::ensure!(
-                staged.round(e3_id).saturating_add(len) <= quota,
-                "the staged inputs of this round are at its quota of {quota} bytes"
+                staged.round(e3_id).saturating_add(len) <= remote.round_max_bytes,
+                "the staged inputs of this round are at its quota of {} bytes",
+                remote.round_max_bytes
             );
         }
+        Ok(())
+    }
+
+    /// Whether `len` more bytes stay within what the round's registrations could stage. Run after
+    /// the pass check has read the census, and before the proof is verified: an unread or empty
+    /// census has no bound, so a request cannot be refused for a census the server has not seen.
+    pub(super) fn ensure_census_capacity(
+        &self,
+        e3_id: U256,
+        content_hash: B256,
+        len: usize,
+    ) -> anyhow::Result<()> {
+        let Some(quota) = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.census_quota(e3_id))
+        else {
+            return Ok(());
+        };
+        if self
+            .remote_objects
+            .contains_key(staging_key(e3_id, content_hash))?
+        {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            lock(&self.staged_bytes)
+                .round(e3_id)
+                .saturating_add(len as u64)
+                <= quota,
+            "the staged inputs of this round are at what its registrations could stage, {quota} bytes"
+        );
         Ok(())
     }
 
@@ -671,9 +705,6 @@ mod tests {
             unreachable!()
         }
         async fn latest_timestamp(&self) -> eyre::Result<u64> {
-            unreachable!()
-        }
-        async fn proven_timestamp(&self) -> eyre::Result<Option<u64>> {
             unreachable!()
         }
     }
