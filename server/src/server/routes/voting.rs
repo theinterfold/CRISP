@@ -11,7 +11,8 @@ use super::{
 use crate::server::{
     app_data::AppData,
     data_availability::{
-        input_rejection_message, AvailabilityService, ExternalOutputError, RemoteInputRequest,
+        input_rejection_message, throttled_message, AvailabilityService, ExternalOutputError,
+        RemoteInputRequest,
     },
     models::{
         canonical_e3_id, e3_id_to_u256, InputSelectionRequest, RemoteInputAttestation,
@@ -64,7 +65,10 @@ pub fn setup_routes(config: &mut web::ServiceConfig) {
                     .route(web::post().to(stage_remote_input)),
             )
             .route("/remote-input/config", web::get().to(remote_input_config))
-            .route("/remote-input/enroll", web::post().to(super::enroll::enroll)),
+            .route(
+                "/remote-input/enroll",
+                web::post().to(super::enroll::enroll),
+            ),
     );
 }
 
@@ -85,6 +89,10 @@ fn availability_error(e3_key: &str, error: &anyhow::Error) -> HttpResponse {
     if let Some(message) = input_rejection_message(error) {
         warn!("[e3_id={e3_key}] Vote rejected: {error}");
         return HttpResponse::BadRequest().json(failed(message));
+    }
+    if let Some(message) = throttled_message(error) {
+        warn!("[e3_id={e3_key}] Staging throttled: {error}");
+        return HttpResponse::TooManyRequests().json(failed(message));
     }
     error!("[e3_id={e3_key}] Availability service failed: {error}");
     HttpResponse::ServiceUnavailable().json(failed(
@@ -482,6 +490,28 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::RwLock;
+
+    /// A request turned away to ration the server's work is 429 with the reason, not the 503 of a
+    /// failing service, and the pass it carried was not spent.
+    #[actix_web::test]
+    async fn a_rationed_staging_is_answered_with_429_and_its_reason() {
+        let throttled = crate::server::data_availability::throttle("try again shortly");
+        let response = super::availability_error("5", &throttled);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = serde_json::from_slice(
+            &actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["message"], "try again shortly");
+
+        let failing = anyhow::anyhow!("the node is down");
+        assert_eq!(
+            super::availability_error("5", &failing).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 
     /// The selection route reads the input from the JSON body and answers in the documented
     /// shape. A round this server has no record of is 404, and a malformed field is 400.

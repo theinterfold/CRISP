@@ -275,6 +275,37 @@ async fn the_clock_is_the_timestamp_of_the_latest_block() {
     assert_eq!(request["params"], json!(["latest"]));
 }
 
+/// An attestation that expired before the proven tip cannot be used by any block that is not
+/// proven yet, so the staged bytes behind it can go: the proven block is the one asked for by number.
+#[tokio::test]
+async fn the_proven_clock_is_the_timestamp_of_the_newest_proven_block() {
+    let (chain, requests) = node(vec![
+        proven(42),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "header": { "globalVariables": { "blockNumber": 42, "timestamp": "1794870000" } } },
+        }),
+    ])
+    .await;
+
+    let clock = source(chain, None).proven_timestamp().await.unwrap();
+
+    assert_eq!(clock, Some(1_794_870_000));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[0]["method"], "node_getChainTips");
+    assert_eq!(requests[1]["method"], "node_getBlockData");
+    assert_eq!(requests[1]["params"], json!([42]));
+}
+
+#[tokio::test]
+async fn there_is_no_proven_clock_while_nothing_is_proven() {
+    let (chain, requests) = node(vec![proven(0)]).await;
+
+    assert_eq!(source(chain, None).proven_timestamp().await.unwrap(), None);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn a_cursor_round_trips_and_orders_by_position() {
     let position = Position::parse("11-0-2").unwrap();

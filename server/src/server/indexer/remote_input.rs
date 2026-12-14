@@ -70,6 +70,16 @@ fn round_params(custom_params: &[u8]) -> eyre::Result<CustomParams> {
     })
 }
 
+/// Whether a round of `PROGRAM_KIND=aztec` was requested with `allowMockDocuments`: it then takes
+/// registrations that carry no real passport, so anyone can build its census for free. The remote
+/// contract enforces the flag; the server reads it to decide whether to spend storage on the round.
+pub(in crate::server) fn allows_mock_documents(custom_params: &[u8]) -> eyre::Result<bool> {
+    let (_, _, _, allow_mock_documents, ..) =
+        <RemoteCustomParams as SolType>::abi_decode_params(custom_params)
+            .context("Failed to decode custom params from E3 event")?;
+    Ok(allow_mock_documents)
+}
+
 /// The custom parameters of a votes round (`PROGRAM_KIND=aztec-votes`) are `CRISPProgram`'s seven
 /// flat words: `abi.encode(token, minVotingPower, numOptions, creditMode, credits, censusMode,
 /// requestedDivisor)`. The L1 program accepts only CUSTOM credits with the ONCHAIN census.
@@ -436,9 +446,17 @@ async fn ingest_round<S: DataStore>(
         .await?;
     let params = decode_bfv_params_arc(&e3.e3_params)?;
     ingest_inputs(store, e3_id, &params, source, |input| {
-        availability
+        let bytes = availability
             .remote_object(e3_value, input.ciphertext_hash)
-            .map_err(report)
+            .map_err(report)?;
+        if bytes.is_some() {
+            // The remote chain accepted this input, so its bytes no longer depend on the
+            // attestation that was signed for them.
+            availability
+                .keep_remote_object(e3_value, input.ciphertext_hash)
+                .map_err(report)?;
+        }
+        Ok(bytes)
     })
     .await
 }
@@ -538,10 +556,19 @@ pub(super) async fn run_ingest<S: DataStore>(
                 continue;
             }
 
+            // Read before the ingest: every input that an attestation expired before this time
+            // could carry is in a proven block, which the ingest below reads.
+            let proven_clock = source.proven_timestamp().await.unwrap_or_else(|error| {
+                warn!("[e3_id={e3_id}] Could not read the proven Aztec clock: {error:#}");
+                None
+            });
             match ingest_round(&e3_id, store.clone(), &availability, source.as_ref()).await {
                 Ok(Ingested { stored, missing }) => {
                     if stored > 0 {
                         info!("[e3_id={e3_id}] Ingested {stored} remote input(s)");
+                    }
+                    if let (None, Some(proven_clock)) = (&missing, proven_clock) {
+                        release_expired(&e3_id, proven_clock, &availability);
                     }
                     match missing {
                         Some(missing) if reported_missing.get(&e3_id) != Some(&missing) => {
@@ -589,6 +616,21 @@ fn release_staged(e3_id: &str, availability: &AvailabilityService) {
         Ok(0) => {}
         Ok(released) => info!("[e3_id={e3_id}] Released {released} staged input(s)"),
         Err(error) => warn!("[e3_id={e3_id}] Could not release staged inputs: {error:#}"),
+    }
+}
+
+/// Staged bytes whose attestation expired before the proven tip and that no accepted input uses
+/// can never be cast, and would otherwise take storage until the round ends.
+fn release_expired(e3_id: &str, proven_clock: u64, availability: &AvailabilityService) {
+    let Ok(e3_value) = e3_id_to_u256(e3_id) else {
+        return;
+    };
+    match availability.release_expired_remote_objects(e3_value, proven_clock) {
+        Ok(0) => {}
+        Ok(released) => {
+            info!("[e3_id={e3_id}] Released {released} staged input(s) that were never cast")
+        }
+        Err(error) => warn!("[e3_id={e3_id}] Could not release expired staged inputs: {error:#}"),
     }
 }
 
@@ -656,6 +698,25 @@ mod tests {
         let old = (U256::from(4), U256::from(10), U256::from(18), true).abi_encode_params();
         assert!(round_params(&old).is_err());
         assert!(round_params(&[0u8; 31]).is_err());
+    }
+
+    #[test]
+    fn the_mock_document_flag_is_the_fourth_word_of_a_remote_round() {
+        let with = |allow: bool| {
+            <RemoteCustomParams as SolType>::abi_encode_params(&(
+                U256::from(4),
+                U256::from(10),
+                U256::from(18),
+                allow,
+                0u8,
+                Vec::<String>::new(),
+                U256::ZERO,
+            ))
+        };
+
+        assert!(allows_mock_documents(&with(true)).unwrap());
+        assert!(!allows_mock_documents(&with(false)).unwrap());
+        assert!(allows_mock_documents(&[0u8; 31]).is_err());
     }
 
     #[test]
@@ -799,6 +860,10 @@ mod tests {
 
         async fn latest_timestamp(&self) -> eyre::Result<u64> {
             Ok(0)
+        }
+
+        async fn proven_timestamp(&self) -> eyre::Result<Option<u64>> {
+            Ok(None)
         }
     }
 

@@ -13,6 +13,12 @@
 //! The checks run cheapest first and the proof verification last. This is anti-spam, not
 //! soundness: the remote contract checks the ballot and the census root itself.
 //!
+//! What a pass reveals is the census root it was proved against, and with it how large the
+//! sender's census was. To keep that from telling senders apart, the round's newest root is
+//! accepted, and an older one only for `STAGING_ROOT_GRACE_SECONDS` after a newer one was first
+//! seen (`RootSet`). The verification itself is rationed per round and overall before it starts
+//! (`VerifyBudget`), because a junk proof of the right length costs a `bb` run all the same.
+//!
 //! The proof is verified by the Barretenberg CLI (`bb verify`), the pinned 6.0.0 that made the
 //! verification key. No workspace crate verifies an UltraHonk proof natively, and a verifier of
 //! our own would be a second implementation of the protocol to keep in step with `bb`. A
@@ -20,8 +26,10 @@
 //! one may take are bounded.
 
 use super::*;
+use crate::{config, server::indexer};
 use crisp_remote_input::{staging_request_digest, RemoteInputSource, StagingPassStatement};
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -52,6 +60,10 @@ const MALFORMED: &str = "The staging pass is malformed";
 const NOT_FOR_REQUEST: &str = "The staging pass was not made for this request";
 const WRONG_LIMIT: &str = "The staging pass was made for another request limit";
 const UNKNOWN_ROOT: &str = "The staging pass names a census root this round has not had";
+const STALE_ROOT: &str =
+    "The staging pass names a census root this round has superseded; prove against the newest census";
+const ROUND_BUSY: &str = "This round is receiving too many staging passes, try again shortly";
+const SERVER_BUSY: &str = "The server is checking too many staging passes, try again shortly";
 const TAG_USED: &str = "The staging pass was already used";
 const BAD_PROOF: &str = "The staging pass proof is invalid";
 
@@ -143,12 +155,187 @@ impl PassVerifier for BbVerifier {
     }
 }
 
+/// One census root a round has had, with what decides whether a pass may still name it.
+struct RootEntry {
+    root: U256,
+    /// When the server first saw a newer root. `None` for the newest root, and for a root that was
+    /// already old when the server first read the round: only a root superseded a moment ago may be
+    /// named (`StagingLimits::root_grace`).
+    superseded_at: Option<Instant>,
+    /// The last read of the chain that showed this root. Only an unproven root's matters.
+    confirmed_at: Instant,
+}
+
+/// The census roots of one round, in the order the census produced them.
+///
+/// A pass names the root it was proved against, and the root tells the server how large the
+/// sender's census was: the sender is one of the members registered when it was current. If every
+/// root of the round's history were acceptable, a sender with a stale view, or one that stages
+/// right after registering, would stand out from the other senders by the root it names. So only
+/// the newest root is accepted outright, and an older one only for a short grace after it was
+/// superseded, so a sender that proved against the previous root while another member registered
+/// still passes.
+#[derive(Default)]
+struct RootSet {
+    /// Roots of proven blocks. They stay: the node keeps these blocks.
+    proven: Vec<RootEntry>,
+    proven_roots: HashSet<U256>,
+    /// Roots that only blocks the node can still replace show, replaced as a whole by each read of
+    /// the chain's tail and promoted to `proven` once a proven read lists them. An unproven root
+    /// that no read has confirmed lately lapses (`StagingLimits::unproven_root_ttl`), so a
+    /// registration in a dropped block is not a valid root for good.
+    unproven: Vec<RootEntry>,
+    /// When a complete read of the chain last finished.
+    refreshed_at: Option<Instant>,
+}
+
+impl RootSet {
+    fn live_unproven(&self, now: Instant, ttl: Duration) -> impl Iterator<Item = &RootEntry> {
+        self.unproven
+            .iter()
+            .filter(move |entry| now.saturating_duration_since(entry.confirmed_at) < ttl)
+    }
+
+    /// The newest root the server may still believe in.
+    fn latest(&self, now: Instant, ttl: Duration) -> Option<U256> {
+        self.live_unproven(now, ttl)
+            .last()
+            .or(self.proven.last())
+            .map(|entry| entry.root)
+    }
+
+    /// How many registrations the round is known to have had.
+    fn census_size(&self) -> usize {
+        self.proven.len() + self.unproven.len()
+    }
+
+    fn is_fresh(&self, now: Instant, interval: Duration) -> bool {
+        self.refreshed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < interval)
+    }
+
+    fn standing(&self, root: U256, now: Instant, limits: &StagingLimits) -> RootStanding {
+        if self.accepts(root, now, limits) {
+            RootStanding::Accepted
+        } else if self.knows(root) {
+            RootStanding::Superseded
+        } else {
+            RootStanding::Unknown
+        }
+    }
+
+    /// Whether the round has had `root`, whether or not a pass may still name it.
+    fn knows(&self, root: U256) -> bool {
+        self.proven_roots.contains(&root) || self.unproven.iter().any(|entry| entry.root == root)
+    }
+
+    /// Whether a pass may name `root` now.
+    fn accepts(&self, root: U256, now: Instant, limits: &StagingLimits) -> bool {
+        if self.latest(now, limits.unproven_root_ttl) == Some(root) {
+            return true;
+        }
+        let recent = |entry: &&RootEntry| {
+            entry.root == root
+                && entry
+                    .superseded_at
+                    .is_some_and(|at| now.saturating_duration_since(at) < limits.root_grace)
+        };
+        self.live_unproven(now, limits.unproven_root_ttl)
+            .any(|entry| recent(&entry))
+            || self.proven.iter().rev().any(|entry| recent(&entry))
+    }
+
+    /// Take in what a read of the chain showed: the roots of newly proven blocks, in order, and,
+    /// when the read got that far, the whole unproven tail after them.
+    ///
+    /// A root that stops being the newest is superseded now: the server cannot tell when its
+    /// successor registered, only that it was not there at the last read. Roots that this read
+    /// brings in below the newest are superseded now too, unless the server had seen nothing of the
+    /// round before, which would otherwise make the whole history acceptable for the grace.
+    fn merge(
+        &mut self,
+        newly_proven: Vec<U256>,
+        tail: Option<Vec<U256>>,
+        now: Instant,
+        ttl: Duration,
+    ) {
+        let had_previous = self.refreshed_at.is_some() || self.census_size() > 0;
+        let old_latest = self.latest(now, ttl);
+        let mut fresh = HashSet::new();
+
+        for root in newly_proven {
+            if !self.proven_roots.insert(root) {
+                continue;
+            }
+            let promoted = self.unproven.iter().find(|entry| entry.root == root);
+            if promoted.is_none() {
+                fresh.insert(root);
+            }
+            self.proven.push(RootEntry {
+                root,
+                superseded_at: promoted.and_then(|entry| entry.superseded_at),
+                confirmed_at: now,
+            });
+        }
+        let proven_roots = &self.proven_roots;
+        self.unproven
+            .retain(|entry| !proven_roots.contains(&entry.root));
+
+        if let Some(tail) = tail {
+            let before = std::mem::take(&mut self.unproven);
+            for root in tail {
+                if self.proven_roots.contains(&root)
+                    || self.unproven.iter().any(|entry| entry.root == root)
+                {
+                    continue;
+                }
+                let previous = before.iter().find(|entry| entry.root == root);
+                if previous.is_none() {
+                    fresh.insert(root);
+                }
+                self.unproven.push(RootEntry {
+                    root,
+                    superseded_at: previous.and_then(|entry| entry.superseded_at),
+                    confirmed_at: now,
+                });
+            }
+        }
+
+        let newest = self
+            .unproven
+            .last()
+            .or(self.proven.last())
+            .map(|entry| entry.root);
+        for entry in self.proven.iter_mut().chain(self.unproven.iter_mut()) {
+            if Some(entry.root) == newest {
+                continue;
+            }
+            if Some(entry.root) == old_latest || (had_previous && fresh.contains(&entry.root)) {
+                entry.superseded_at = Some(now);
+            }
+        }
+    }
+}
+
+/// What the server makes of the census root a pass names.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RootStanding {
+    /// The newest root, or one superseded within the grace.
+    Accepted,
+    /// The round had this root but a newer one has replaced it for good: prove again against the
+    /// newest census.
+    Superseded,
+    /// The round has not had it, as far as the chain shows. A member that registered a moment ago
+    /// is read at the next refresh, so a client may send the same pass again.
+    Unknown,
+}
+
 /// The census roots of one round.
 #[derive(Default)]
 struct RoundRoots {
-    /// Roots seen so far. Behind a plain lock so a known root is answered without waiting for any
+    /// Behind a plain lock so a request is answered from what is known without waiting for any
     /// read of the chain.
-    known: Mutex<HashSet<U256>>,
+    roots: Mutex<RootSet>,
     refresh: tokio::sync::Mutex<Refresh>,
 }
 
@@ -157,8 +344,115 @@ struct Refresh {
     /// Where the proven blocks have been read to: only ever a position of a proven block, because
     /// the node replaces the blocks of an epoch that is never proven.
     proven_cursor: Option<String>,
-    /// When the chain was last asked on behalf of an unknown root.
+    /// When the chain was last asked, whether or not the read succeeded.
     last: Option<Instant>,
+}
+
+/// The tunables of the pass checks. `config.rs` documents each one.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StagingLimits {
+    /// How long a census root stays acceptable after a newer one was seen.
+    pub(super) root_grace: Duration,
+    /// How long an unproven census root stays acceptable after the last read that showed it.
+    pub(super) unproven_root_ttl: Duration,
+    /// Passes verified per minute across all rounds.
+    pub(super) verify_per_minute: u32,
+    /// Passes verified per minute for one round.
+    pub(super) verify_per_round_per_minute: u32,
+}
+
+impl Default for StagingLimits {
+    fn default() -> Self {
+        Self {
+            root_grace: Duration::from_secs(config::default_staging_root_grace_seconds()),
+            unproven_root_ttl: Duration::from_secs(
+                config::default_staging_unproven_root_ttl_seconds(),
+            ),
+            verify_per_minute: config::default_staging_verify_per_minute(),
+            verify_per_round_per_minute: config::default_staging_verify_per_round_per_minute(),
+        }
+    }
+}
+
+impl StagingLimits {
+    pub(super) fn from_config(config: &Config) -> Self {
+        Self {
+            root_grace: Duration::from_secs(config.staging_root_grace_seconds),
+            unproven_root_ttl: Duration::from_secs(config.staging_unproven_root_ttl_seconds),
+            verify_per_minute: config.staging_verify_per_minute,
+            verify_per_round_per_minute: config.staging_verify_per_round_per_minute,
+        }
+    }
+}
+
+/// The window the verification limits count over.
+const VERIFY_WINDOW: Duration = Duration::from_secs(60);
+/// Rounds the verification budget tracks before it drops those that went quiet.
+const VERIFY_ROUNDS_BEFORE_SWEEP: usize = 1_024;
+
+/// The verifications the server has started lately, overall and by round. A pass that reaches
+/// `bb verify` costs a processor and needs only public data to forge, so the budget is spent
+/// before the proof is checked, whatever the proof turns out to be.
+#[derive(Default)]
+struct VerifyBudget {
+    taken: Mutex<Taken>,
+}
+
+#[derive(Default)]
+struct Taken {
+    global: VecDeque<Instant>,
+    rounds: HashMap<U256, VecDeque<Instant>>,
+}
+
+fn prune(taken: &mut VecDeque<Instant>, now: Instant) {
+    while taken
+        .front()
+        .is_some_and(|at| now.saturating_duration_since(*at) >= VERIFY_WINDOW)
+    {
+        taken.pop_front();
+    }
+}
+
+impl VerifyBudget {
+    /// Count one verification for `e3_id`, or say which budget is spent. A refusal counts nothing.
+    fn take(&self, e3_id: U256, now: Instant, limits: &StagingLimits) -> Result<(), &'static str> {
+        let mut taken = lock(&self.taken);
+        if taken.rounds.len() > VERIFY_ROUNDS_BEFORE_SWEEP {
+            taken.rounds.retain(|_, round| {
+                prune(round, now);
+                !round.is_empty()
+            });
+        }
+        prune(&mut taken.global, now);
+        let round = taken.rounds.entry(e3_id).or_default();
+        prune(round, now);
+        if round.len() >= limits.verify_per_round_per_minute as usize {
+            return Err(ROUND_BUSY);
+        }
+        if taken.global.len() >= limits.verify_per_minute as usize {
+            return Err(SERVER_BUSY);
+        }
+        taken
+            .rounds
+            .get_mut(&e3_id)
+            .expect("the round entry was just made")
+            .push_back(now);
+        taken.global.push_back(now);
+        Ok(())
+    }
+
+    fn forget(&self, e3_id: U256) {
+        lock(&self.taken).rounds.remove(&e3_id);
+    }
+}
+
+/// The program and input deadline of a round, which do not change once it is requested.
+#[derive(Clone, Copy)]
+pub(super) struct RoundWindow {
+    pub(super) program: Address,
+    pub(super) input_end: u64,
+    /// The round was requested with `allowMockDocuments`.
+    pub(super) mock_documents: bool,
 }
 
 /// What a staging pass is checked against.
@@ -170,11 +464,14 @@ pub(super) struct StagingPasses {
     program: Address,
     /// The proof size of the circuit the verification key belongs to.
     proof_bytes: usize,
+    /// Whether the rounds are those of `CRISPAztecVotesProgram`, which has no mock documents.
+    votes: bool,
     refresh_interval: Duration,
+    limits: StagingLimits,
+    budget: VerifyBudget,
     /// Roots by round, read from the remote chain on demand and kept until the round is released.
     roots: Mutex<HashMap<U256, Arc<RoundRoots>>>,
-    /// The program and input deadline of each round, which do not change once it is requested.
-    windows: Mutex<HashMap<U256, (Address, u64)>>,
+    windows: Mutex<HashMap<U256, RoundWindow>>,
 }
 
 impl StagingPasses {
@@ -190,7 +487,10 @@ impl StagingPasses {
             chain_id,
             program,
             proof_bytes: PROOF_BYTES,
+            votes: false,
             refresh_interval: ROOT_REFRESH_INTERVAL,
+            limits: StagingLimits::default(),
+            budget: VerifyBudget::default(),
             roots: Mutex::default(),
             windows: Mutex::default(),
         }
@@ -199,6 +499,12 @@ impl StagingPasses {
     /// Check the passes of `staging_pass_votes`, the circuit of `PROGRAM_KIND=aztec-votes`.
     pub(super) fn for_votes(mut self) -> Self {
         self.proof_bytes = VOTES_PROOF_BYTES;
+        self.votes = true;
+        self
+    }
+
+    pub(super) fn with_limits(mut self, limits: StagingLimits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -208,16 +514,37 @@ impl StagingPasses {
         self
     }
 
-    pub(super) fn cached_window(&self, e3_id: U256) -> Option<(Address, u64)> {
+    pub(super) fn cached_window(&self, e3_id: U256) -> Option<RoundWindow> {
         lock(&self.windows).get(&e3_id).copied()
     }
 
-    pub(super) fn cache_window(&self, e3_id: U256, program: Address, input_end: u64) {
-        lock(&self.windows).insert(e3_id, (program, input_end));
+    pub(super) fn cache_window(&self, e3_id: U256, window: RoundWindow) {
+        lock(&self.windows).insert(e3_id, window);
+    }
+
+    /// Whether a round of this program, requested with `custom_params`, accepts mock documents.
+    /// Only a round of this server's own program has the layout to read.
+    pub(super) fn accepts_mock_documents(
+        &self,
+        program: Address,
+        custom_params: &[u8],
+    ) -> anyhow::Result<bool> {
+        if self.votes || program != self.program {
+            return Ok(false);
+        }
+        indexer::allows_mock_documents(custom_params).map_err(from_eyre)
     }
 
     pub(super) fn max_requests(&self) -> u32 {
         self.max_requests
+    }
+
+    /// How many registrations the round is known to have had, once its census was read.
+    pub(super) fn census_size(&self, e3_id: U256) -> Option<u64> {
+        let round = lock(&self.roots).get(&e3_id).cloned()?;
+        let roots = lock(&round.roots);
+        roots.refreshed_at?;
+        Some(roots.census_size() as u64)
     }
 
     /// Everything the pass states that is a function of the request and the configuration:
@@ -253,71 +580,101 @@ impl StagingPasses {
         Ok((statement, proof, public_inputs))
     }
 
-    /// Whether `root` is a census root of the round.
+    /// Whether a pass may name `root` as the census root of the round.
     ///
-    /// A known root is answered at once. An unknown one makes at most one read of the chain per
+    /// The newest root, and one superseded within the grace, are answered from memory while the
+    /// last read of the chain is recent. Anything else makes at most one read of the chain per
     /// round at a time and one per `refresh_interval`: a voter who registered a moment ago retries,
-    /// while a flood of made-up roots costs the node one read per interval and no more. The refresh
-    /// pages the proven blocks from the saved cursor, then reads the unproven tail to the newest
-    /// block without saving a position there: those blocks can be replaced, and a cursor past them
-    /// would skip their replacements for good.
+    /// while a flood of made-up roots costs the node one read per interval and no more. The same
+    /// read keeps "newest" current, because a request that names the previous newest root must
+    /// not pass for as long as no one names the new one. It pages the proven blocks from the saved
+    /// cursor, then reads the unproven tail to the newest block without saving a position there:
+    /// those blocks can be replaced, and a cursor past them would skip their replacements for good.
     async fn has_root(
         &self,
         source: &dyn RemoteInputSource,
         e3_id: U256,
         root: U256,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<RootStanding> {
         let round = Arc::clone(lock(&self.roots).entry(e3_id).or_default());
-        if lock(&round.known).contains(&root) {
-            return Ok(true);
-        }
-        let mut refresh = round.refresh.lock().await;
-        // The refresh this request waited for may have found it.
-        if lock(&round.known).contains(&root) {
-            return Ok(true);
-        }
-        if refresh
-            .last
-            .is_some_and(|last| last.elapsed() < self.refresh_interval)
+        let now = Instant::now();
         {
-            return Ok(false);
-        }
-        refresh.last = Some(Instant::now());
-
-        let mut tail = None;
-        for proven_only in [true, false] {
-            let mut cursor = if proven_only {
-                refresh.proven_cursor.clone()
-            } else {
-                tail.clone().or_else(|| refresh.proven_cursor.clone())
-            };
-            loop {
-                let page = source
-                    .census_roots(e3_id, cursor.as_deref(), proven_only)
-                    .await
-                    .map_err(from_eyre)?;
-                lock(&round.known).extend(page.roots);
-                if page.scanned_to.is_some() {
-                    cursor = page.scanned_to;
-                }
-                if proven_only {
-                    refresh.proven_cursor = cursor.clone();
-                } else {
-                    tail = cursor.clone();
-                }
-                if !page.more {
-                    break;
-                }
+            let roots = lock(&round.roots);
+            if roots.is_fresh(now, self.refresh_interval) && roots.accepts(root, now, &self.limits)
+            {
+                return Ok(RootStanding::Accepted);
             }
         }
-        let found = lock(&round.known).contains(&root);
-        Ok(found)
+        let mut refresh = match round.refresh.try_lock() {
+            Ok(refresh) => refresh,
+            Err(_) => {
+                // Another request is reading the chain. A root that is acceptable by what is known
+                // does not wait for it.
+                if lock(&round.roots).accepts(root, Instant::now(), &self.limits) {
+                    return Ok(RootStanding::Accepted);
+                }
+                round.refresh.lock().await
+            }
+        };
+        let now = Instant::now();
+        if refresh
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < self.refresh_interval)
+        {
+            return Ok(lock(&round.roots).standing(root, now, &self.limits));
+        }
+        refresh.last = Some(now);
+
+        let mut newly_proven = Vec::new();
+        let mut cursor = refresh.proven_cursor.clone();
+        loop {
+            let page = source
+                .census_roots(e3_id, cursor.as_deref(), true)
+                .await
+                .map_err(from_eyre)?;
+            newly_proven.extend(page.roots);
+            if page.scanned_to.is_some() {
+                cursor = page.scanned_to;
+            }
+            if !page.more {
+                break;
+            }
+        }
+        lock(&round.roots).merge(newly_proven, None, now, self.limits.unproven_root_ttl);
+        refresh.proven_cursor = cursor.clone();
+
+        let mut tail = Vec::new();
+        loop {
+            let page = source
+                .census_roots(e3_id, cursor.as_deref(), false)
+                .await
+                .map_err(from_eyre)?;
+            tail.extend(page.roots);
+            if page.scanned_to.is_some() {
+                cursor = page.scanned_to;
+            }
+            if !page.more {
+                break;
+            }
+        }
+        let mut roots = lock(&round.roots);
+        roots.merge(Vec::new(), Some(tail), now, self.limits.unproven_root_ttl);
+        roots.refreshed_at = Some(now);
+        Ok(roots.standing(root, now, &self.limits))
+    }
+
+    /// Count a verification against the budgets, or refuse to start it.
+    fn reserve_verification(&self, e3_id: U256) -> anyhow::Result<()> {
+        self.budget
+            .take(e3_id, Instant::now(), &self.limits)
+            .map_err(throttle)
     }
 
     /// Forget a finished round's roots.
     pub(super) fn forget(&self, e3_id: U256) {
         lock(&self.roots).remove(&e3_id);
         lock(&self.windows).remove(&e3_id);
+        self.budget.forget(e3_id);
     }
 }
 
@@ -353,16 +710,19 @@ impl AvailabilityService {
         let passes = &remote.passes;
         let (statement, proof, public_inputs) = passes.screen(e3_id, request)?;
 
-        if !passes
+        match passes
             .has_root(remote.source.as_ref(), e3_id, statement.census_root)
             .await?
         {
-            return Err(reject_input(UNKNOWN_ROOT));
+            RootStanding::Accepted => {}
+            RootStanding::Superseded => return Err(reject_input(STALE_ROOT)),
+            RootStanding::Unknown => return Err(reject_input(UNKNOWN_ROOT)),
         }
         let key = tag_key(e3_id, statement.tag);
         if self.staging_tags.contains_key(key)? {
             return Err(reject_input(TAG_USED));
         }
+        passes.reserve_verification(e3_id)?;
         if !passes.verifier.verify(&proof, &public_inputs).await? {
             return Err(reject_input(BAD_PROOF));
         }
@@ -518,6 +878,10 @@ mod tests {
 
         async fn latest_timestamp(&self) -> eyre::Result<u64> {
             Ok(0)
+        }
+
+        async fn proven_timestamp(&self) -> eyre::Result<Option<u64>> {
+            Ok(None)
         }
     }
 
@@ -716,7 +1080,12 @@ mod tests {
     async fn a_root_seen_once_is_not_read_again() {
         let chain = Chain::with(vec![census_root()]);
         let verdict = Arc::new(Verdict(true, AtomicUsize::new(0)));
-        let service = service_with(chain.clone(), verdict, 16);
+        let mut service = test_service(1024);
+        service.remote = Some(RemoteInputs::for_test(
+            chain.clone(),
+            StagingPasses::new(verdict, 16, CHAIN_ID, program())
+                .with_refresh_interval(Duration::from_secs(3600)),
+        ));
 
         service
             .admit_staging_pass(e3_id(), &request())
@@ -835,7 +1204,11 @@ mod tests {
         // The replacement block was read although an earlier tail read passed its position.
         let passes = &service.remote.as_ref().unwrap().passes;
         let round = Arc::clone(lock(&passes.roots).get(&e3_id()).unwrap());
-        assert!(lock(&round.known).contains(&U256::from(2)));
+        let roots = lock(&round.roots);
+        assert!(roots
+            .unproven
+            .iter()
+            .any(|entry| entry.root == U256::from(2)));
     }
 
     #[tokio::test]
@@ -886,8 +1259,368 @@ mod tests {
             passes.has_root(source.as_ref(), e3_id(), census_root()),
         )
         .await;
-        assert!(known.unwrap().unwrap());
+        assert_eq!(known.unwrap().unwrap(), RootStanding::Accepted);
         assert_eq!(source.reads(), 0);
+    }
+
+    fn limits(grace: u64, unproven_ttl: u64) -> StagingLimits {
+        StagingLimits {
+            root_grace: Duration::from_secs(grace),
+            unproven_root_ttl: Duration::from_secs(unproven_ttl),
+            ..StagingLimits::default()
+        }
+    }
+
+    fn roots(values: &[u64]) -> Vec<U256> {
+        values.iter().copied().map(U256::from).collect()
+    }
+
+    /// A set whose chain read finished at `at`.
+    fn read(set: &mut RootSet, proven: &[u64], tail: &[u64], at: Instant, limits: &StagingLimits) {
+        set.merge(roots(proven), None, at, limits.unproven_root_ttl);
+        set.merge(Vec::new(), Some(roots(tail)), at, limits.unproven_root_ttl);
+        set.refreshed_at = Some(at);
+    }
+
+    /// STG-2: a root says how large the sender's census was, so only the newest is accepted, and
+    /// an older one for a short grace after a newer one appeared.
+    #[test]
+    fn only_the_newest_root_and_one_superseded_within_the_grace_pass() {
+        let limits = limits(100, 300);
+        let t0 = Instant::now();
+        let at = |seconds: u64| t0 + Duration::from_secs(seconds);
+        let mut set = RootSet::default();
+
+        // The first read of a round: its history is old, only its newest root passes.
+        read(&mut set, &[1, 2, 3], &[], t0, &limits);
+        assert!(set.accepts(U256::from(3), at(0), &limits));
+        assert!(!set.accepts(U256::from(2), at(0), &limits));
+        assert!(!set.accepts(U256::from(1), at(0), &limits));
+        assert!(!set.accepts(U256::from(99), at(0), &limits));
+        // A root the round had is told apart from one it never had: the sender re-proves in one
+        // case and retries the same pass in the other.
+        assert_eq!(
+            set.standing(U256::from(2), at(0), &limits),
+            RootStanding::Superseded
+        );
+        assert_eq!(
+            set.standing(U256::from(99), at(0), &limits),
+            RootStanding::Unknown
+        );
+
+        // A member registers. The previous root still passes for the grace, older ones do not.
+        read(&mut set, &[4], &[], at(10), &limits);
+        assert!(set.accepts(U256::from(4), at(10), &limits));
+        assert!(set.accepts(U256::from(3), at(10), &limits));
+        assert!(set.accepts(U256::from(3), at(109), &limits));
+        assert!(!set.accepts(U256::from(3), at(110), &limits));
+        assert!(!set.accepts(U256::from(2), at(10), &limits));
+        assert!(set.accepts(U256::from(4), at(5_000), &limits));
+    }
+
+    #[test]
+    fn several_registrations_between_two_reads_are_all_superseded_now() {
+        let limits = limits(100, 300);
+        let t0 = Instant::now();
+        let mut set = RootSet::default();
+        read(&mut set, &[1], &[], t0, &limits);
+
+        let later = t0 + Duration::from_secs(20);
+        read(&mut set, &[2, 3, 4], &[], later, &limits);
+
+        for root in [1, 2, 3, 4] {
+            assert!(set.accepts(U256::from(root), later, &limits));
+        }
+        let expired = later + Duration::from_secs(100);
+        assert!(set.accepts(U256::from(4), expired, &limits));
+        for root in [1, 2, 3] {
+            assert!(!set.accepts(U256::from(root), expired, &limits));
+        }
+    }
+
+    #[test]
+    fn no_grace_leaves_only_the_newest_root() {
+        let limits = limits(0, 300);
+        let t0 = Instant::now();
+        let mut set = RootSet::default();
+        read(&mut set, &[1], &[], t0, &limits);
+        read(&mut set, &[2], &[], t0, &limits);
+
+        assert!(set.accepts(U256::from(2), t0, &limits));
+        assert!(!set.accepts(U256::from(1), t0, &limits));
+    }
+
+    /// STG-5: a root of a block the node can still replace is kept apart, lapses, and is promoted
+    /// once a proven block shows it.
+    #[test]
+    fn an_unproven_root_lapses_and_is_promoted_once_proven() {
+        let limits = limits(100, 300);
+        let t0 = Instant::now();
+        let at = |seconds: u64| t0 + Duration::from_secs(seconds);
+        let mut set = RootSet::default();
+
+        read(&mut set, &[1], &[2], t0, &limits);
+        assert!(set.accepts(U256::from(2), at(0), &limits));
+        assert_eq!(set.proven.len(), 1);
+        assert_eq!(set.unproven.len(), 1);
+        // No read confirmed it for longer than the ttl: it no longer passes, the proven root does.
+        assert!(!set.accepts(U256::from(2), at(301), &limits));
+        assert!(set.accepts(U256::from(1), at(301), &limits));
+
+        // A proven block shows it: it is permanent now and leaves the unproven set.
+        read(&mut set, &[2], &[], at(400), &limits);
+        assert!(set.unproven.is_empty());
+        assert_eq!(set.proven.len(), 2);
+        assert!(set.accepts(U256::from(2), at(10_000), &limits));
+    }
+
+    #[test]
+    fn an_unproven_root_that_the_chain_dropped_stops_passing_at_the_next_read() {
+        let limits = limits(100, 300);
+        let t0 = Instant::now();
+        let mut set = RootSet::default();
+        read(&mut set, &[1], &[2], t0, &limits);
+        assert!(set.accepts(U256::from(2), t0, &limits));
+
+        // The block of root 2 was replaced by one with another registration.
+        let later = t0 + Duration::from_secs(10);
+        read(&mut set, &[], &[3], later, &limits);
+        assert!(!set.accepts(U256::from(2), later, &limits));
+        assert!(set.accepts(U256::from(3), later, &limits));
+        // The root before the dropped one is the newest of the proven blocks and passes while the
+        // newer root is within the grace.
+        assert!(set.accepts(U256::from(1), later, &limits));
+        assert_eq!(set.census_size(), 2);
+    }
+
+    /// The chain answers, and the server keeps "newest" current by itself: a request that names the
+    /// previous newest root must not keep passing for as long as nobody names the new one.
+    #[tokio::test]
+    async fn with_no_grace_the_previous_root_is_stale_at_once() {
+        let verdict = Arc::new(Verdict(true, AtomicUsize::new(0)));
+        let chain = Chain::with(vec![census_root()]);
+        let mut service = test_service(1024);
+        service.remote = Some(RemoteInputs::for_test(
+            chain.clone(),
+            StagingPasses::new(verdict.clone(), 16, CHAIN_ID, program())
+                .with_limits(limits(0, 300))
+                .with_refresh_interval(Duration::ZERO),
+        ));
+        let passes = &service.remote.as_ref().unwrap().passes;
+        assert_eq!(
+            passes
+                .has_root(chain.as_ref(), e3_id(), census_root())
+                .await
+                .unwrap(),
+            RootStanding::Accepted
+        );
+
+        // Another member registers; with no grace the pass's root is stale at once.
+        lock(&chain.roots).push(U256::from(99));
+        assert_eq!(
+            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            STALE_ROOT
+        );
+        assert_eq!(verdict.1.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_sender_that_proved_against_the_previous_root_still_passes_within_the_grace() {
+        let verdict = Arc::new(Verdict(true, AtomicUsize::new(0)));
+        let chain = Chain::with(vec![census_root()]);
+        let service = service_with(chain.clone(), verdict, 16);
+        let passes = &service.remote.as_ref().unwrap().passes;
+        passes
+            .has_root(chain.as_ref(), e3_id(), census_root())
+            .await
+            .unwrap();
+
+        lock(&chain.roots).push(U256::from(99));
+
+        service
+            .admit_staging_pass(e3_id(), &request())
+            .await
+            .unwrap();
+    }
+
+    /// The history of a round the server meets for the first time does not pass: the server cannot
+    /// tell how long ago those roots were superseded.
+    #[tokio::test]
+    async fn a_root_that_was_already_old_when_the_round_was_first_read_is_refused() {
+        let verdict = Arc::new(Verdict(true, AtomicUsize::new(0)));
+        let chain = Chain::with(vec![census_root(), U256::from(99)]);
+        let service = service_with(chain, verdict.clone(), 16);
+
+        assert_eq!(
+            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            STALE_ROOT
+        );
+        assert_eq!(verdict.1.load(Ordering::SeqCst), 0);
+    }
+
+    /// STG-4: the verification is rationed, before it runs and whatever the proof turns out to be.
+    #[tokio::test]
+    async fn junk_proofs_are_rationed_before_they_reach_the_verifier() {
+        let verdict = Arc::new(Verdict(false, AtomicUsize::new(0)));
+        let mut service = test_service(1024);
+        service.remote = Some(RemoteInputs::for_test(
+            Chain::with(vec![census_root()]),
+            StagingPasses::new(verdict.clone(), 16, CHAIN_ID, program()).with_limits(
+                StagingLimits {
+                    verify_per_minute: 2,
+                    ..StagingLimits::default()
+                },
+            ),
+        ));
+
+        for _ in 0..2 {
+            assert_eq!(
+                refused(service.admit_staging_pass(e3_id(), &request()).await),
+                BAD_PROOF
+            );
+        }
+        let error = service
+            .admit_staging_pass(e3_id(), &request())
+            .await
+            .err()
+            .expect("the third verification was started");
+        assert_eq!(throttled_message(&error), Some(SERVER_BUSY));
+        // Not the caller's fault and not a lost pass: no tag is spent, the verifier did not run.
+        assert!(input_rejection_message(&error).is_none());
+        assert_eq!(verdict.1.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_round_cannot_use_the_whole_verification_budget() {
+        let limits = StagingLimits {
+            verify_per_minute: 3,
+            verify_per_round_per_minute: 2,
+            ..StagingLimits::default()
+        };
+        let budget = VerifyBudget::default();
+        let (busy, other) = (U256::from(1), U256::from(2));
+        let t0 = Instant::now();
+
+        budget.take(busy, t0, &limits).unwrap();
+        budget.take(busy, t0, &limits).unwrap();
+        assert_eq!(budget.take(busy, t0, &limits), Err(ROUND_BUSY));
+        // The refusal took nothing from the overall budget: another round still has its share.
+        budget.take(other, t0, &limits).unwrap();
+        assert_eq!(budget.take(other, t0, &limits), Err(SERVER_BUSY));
+        assert_eq!(budget.take(busy, t0, &limits), Err(ROUND_BUSY));
+
+        // A minute later the window has slid past all of it.
+        let later = t0 + VERIFY_WINDOW;
+        budget.take(busy, later, &limits).unwrap();
+        budget.take(other, later, &limits).unwrap();
+    }
+
+    /// STG-1: the census bounds what a round may stage: its registrations, each limited to
+    /// `max_requests` objects of the largest size.
+    #[tokio::test]
+    async fn a_round_may_stage_no_more_than_its_census_could() {
+        let object = e3_data_availability::MAX_OBJECT_BYTES;
+        let chain = Chain::with(vec![census_root()]);
+        let mut service = test_service(1 << 30);
+        service.remote = Some(RemoteInputs::for_test(
+            chain.clone(),
+            StagingPasses::new(
+                Arc::new(Verdict(true, AtomicUsize::new(0))),
+                1,
+                CHAIN_ID,
+                program(),
+            )
+            .with_refresh_interval(Duration::ZERO),
+        ));
+        let passes = Arc::clone(&service.remote.as_ref().unwrap().passes);
+        let hash = |byte: u8| B256::repeat_byte(byte);
+
+        // Before the census is read only the round's share bounds it.
+        service
+            .ensure_remote_capacity(e3_id(), hash(1), object)
+            .unwrap();
+        assert_eq!(passes.census_size(e3_id()), None);
+
+        // One registration, one request: one object.
+        passes
+            .has_root(chain.as_ref(), e3_id(), census_root())
+            .await
+            .unwrap();
+        assert_eq!(passes.census_size(e3_id()), Some(1));
+        service
+            .admit_remote_object(e3_id(), hash(1), &vec![1u8; object], 100)
+            .unwrap();
+        assert!(service
+            .ensure_remote_capacity(e3_id(), hash(2), 1)
+            .unwrap_err()
+            .to_string()
+            .contains("quota"));
+
+        // A second registration doubles it.
+        lock(&chain.roots).push(U256::from(99));
+        passes
+            .has_root(chain.as_ref(), e3_id(), U256::from(99))
+            .await
+            .unwrap();
+        assert_eq!(passes.census_size(e3_id()), Some(2));
+        service
+            .admit_remote_object(e3_id(), hash(2), &vec![2u8; object], 100)
+            .unwrap();
+        assert!(service.ensure_remote_capacity(e3_id(), hash(3), 1).is_err());
+    }
+
+    #[test]
+    fn mock_documents_are_read_from_a_round_of_the_servers_own_program() {
+        use alloy::sol_types::{sol_data, SolType};
+        type Params = (
+            sol_data::Uint<256>,
+            sol_data::Uint<256>,
+            sol_data::Uint<256>,
+            sol_data::Bool,
+            sol_data::Uint<8>,
+            sol_data::Array<sol_data::String>,
+            sol_data::Uint<256>,
+        );
+        let params = |allow: bool| {
+            <Params as SolType>::abi_encode_params(&(
+                U256::from(4),
+                U256::from(10),
+                U256::from(18),
+                allow,
+                0u8,
+                Vec::<String>::new(),
+                U256::ZERO,
+            ))
+        };
+        let passes = StagingPasses::new(
+            Arc::new(Verdict(true, AtomicUsize::new(0))),
+            16,
+            CHAIN_ID,
+            program(),
+        );
+
+        assert!(passes
+            .accepts_mock_documents(program(), &params(true))
+            .unwrap());
+        assert!(!passes
+            .accepts_mock_documents(program(), &params(false))
+            .unwrap());
+        assert!(passes.accepts_mock_documents(program(), &[0u8; 5]).is_err());
+        // The parameters of another program's round are not this layout and not our business.
+        assert!(!passes
+            .accepts_mock_documents(Address::repeat_byte(0x22), &[0u8; 5])
+            .unwrap());
+        // `CRISPAztecVotesProgram` has no documents to mock.
+        let votes = StagingPasses::new(
+            Arc::new(Verdict(true, AtomicUsize::new(0))),
+            16,
+            CHAIN_ID,
+            program(),
+        )
+        .for_votes();
+        assert!(!votes
+            .accepts_mock_documents(program(), &params(true))
+            .unwrap());
     }
 
     /// With no slot free the request is turned away, not queued without bound.

@@ -7,7 +7,7 @@
 //! them. The remote contract then accepts the input only with that attestation. The ingest task
 //! pairs each accepted input with its staged bytes (`remote_input::ingest_round`).
 
-use super::staging_pass::{BbVerifier, StagingPasses};
+use super::staging_pass::{BbVerifier, RoundWindow, StagingLimits, StagingPasses};
 use super::*;
 use crate::server::models::StagingPassSubmission;
 use crate::server::repo::CRISP_KEY_PREFIX;
@@ -21,6 +21,11 @@ pub(super) struct RemoteInputs {
     pub(super) source: Arc<dyn RemoteInputSource>,
     ttl_seconds: u64,
     pub(super) passes: Arc<StagingPasses>,
+    /// The most staged bytes one round may hold, whatever its census (`STAGING_ROUND_SHARE_PERCENT`
+    /// of the allowance).
+    round_max_bytes: u64,
+    /// Whether to stage for rounds that accept mock documents (`STAGING_ALLOW_MOCK_ROUNDS`).
+    allow_mock_rounds: bool,
 }
 
 impl RemoteInputs {
@@ -32,7 +37,33 @@ impl RemoteInputs {
             source,
             ttl_seconds: 900,
             passes: Arc::new(passes),
+            round_max_bytes: u64::MAX,
+            allow_mock_rounds: true,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_round_max_bytes(mut self, bytes: u64) -> Self {
+        self.round_max_bytes = bytes;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn refusing_mock_rounds(mut self) -> Self {
+        self.allow_mock_rounds = false;
+        self
+    }
+
+    /// The most staged bytes the round may hold: a share of the allowance, and no more than every
+    /// registration of its census could stage. The census bound counts the registrations seen so
+    /// far, so it follows a round that grows; it is absent until the census was read once.
+    fn round_quota(&self, e3_id: U256) -> u64 {
+        let census_bound = self.passes.census_size(e3_id).map(|registrations| {
+            registrations
+                .saturating_mul(u64::from(self.passes.max_requests()))
+                .saturating_mul(e3_data_availability::MAX_OBJECT_BYTES as u64)
+        });
+        self.round_max_bytes.min(census_bound.unwrap_or(u64::MAX))
     }
 
     /// `None` for an instance that serves the L1 program.
@@ -81,7 +112,8 @@ impl RemoteInputs {
             config.staging_max_requests_per_slot,
             config.chain_id,
             program,
-        );
+        )
+        .with_limits(StagingLimits::from_config(config));
         Ok(Some(Self {
             attester: AvailabilityAttester::new(signer, config.chain_id, program),
             source: Arc::new(source),
@@ -91,6 +123,14 @@ impl RemoteInputs {
             } else {
                 passes
             }),
+            // At least one object, or a round could stage nothing.
+            round_max_bytes: (u128::from(config.data_availability_max_pending_bytes)
+                * u128::from(config.staging_round_share_percent)
+                / 100)
+                .try_into()
+                .unwrap_or(u64::MAX)
+                .max(e3_data_availability::MAX_OBJECT_BYTES as u64),
+            allow_mock_rounds: config.staging_allows_mock_rounds(),
         }))
     }
 }
@@ -121,12 +161,64 @@ fn check_round_accepts(
     Ok(())
 }
 
+const MOCK_ROUND_REFUSED: &str =
+    "This server does not stage inputs for rounds that accept mock documents";
+
 /// The staging key: the bytes of one round, so a round's objects go together.
 fn staging_key(e3_id: U256, content_hash: B256) -> [u8; 64] {
     let mut key = [0u8; 64];
     key[..32].copy_from_slice(&e3_id.to_be_bytes::<32>());
     key[32..].copy_from_slice(content_hash.as_slice());
     key
+}
+
+/// Marks an object whose attestation no longer matters: the remote chain accepted its input.
+const NEVER_EXPIRES: u64 = u64::MAX;
+
+fn expiry_of(value: &[u8]) -> Option<u64> {
+    <[u8; 8]>::try_from(value).ok().map(u64::from_be_bytes)
+}
+
+/// The bytes held in `remote_objects`, in total and by round. Kept beside the tree and changed
+/// only with it, so a request reads two numbers where it once read every staged object.
+#[derive(Debug, Default)]
+pub(super) struct StagedBytes {
+    total: u64,
+    rounds: HashMap<U256, u64>,
+}
+
+impl StagedBytes {
+    /// Count what `objects` holds. Run once at startup.
+    pub(super) fn load(objects: &Tree) -> sled::Result<Self> {
+        let mut staged = Self::default();
+        for entry in objects.iter() {
+            let (key, value) = entry?;
+            if key.len() == 64 {
+                staged.add(U256::from_be_slice(&key[..32]), value.len() as u64);
+            }
+        }
+        Ok(staged)
+    }
+
+    fn add(&mut self, e3_id: U256, bytes: u64) {
+        self.total = self.total.saturating_add(bytes);
+        let round = self.rounds.entry(e3_id).or_default();
+        *round = round.saturating_add(bytes);
+    }
+
+    fn remove(&mut self, e3_id: U256, bytes: u64) {
+        self.total = self.total.saturating_sub(bytes);
+        if let Some(round) = self.rounds.get_mut(&e3_id) {
+            *round = round.saturating_sub(bytes);
+            if *round == 0 {
+                self.rounds.remove(&e3_id);
+            }
+        }
+    }
+
+    fn round(&self, e3_id: U256) -> u64 {
+        self.rounds.get(&e3_id).copied().unwrap_or(0)
+    }
 }
 
 impl AvailabilityService {
@@ -209,15 +301,16 @@ impl AvailabilityService {
         attested
     }
 
-    /// Refuse a round of another program or whose input window has closed by the local clock,
-    /// before any proof is verified. The program and the deadline of a round never change, so one
-    /// read of Interfold serves every request; the chain clock decides in `attest_staged`.
+    /// Refuse a round of another program, whose input window has closed by the local clock, or that
+    /// accepts mock documents when this server does not stage for those, before any proof is
+    /// verified. The program, the deadline and the documents of a round never change, so one read
+    /// of Interfold serves every request; the chain clock decides in `attest_staged`.
     async fn refuse_closed_window(&self, e3_id: U256) -> anyhow::Result<()> {
         let remote = self
             .remote
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("this instance does not serve a remote program"))?;
-        let (program, input_end) = match remote.passes.cached_window(e3_id) {
+        let window = match remote.passes.cached_window(e3_id) {
             Some(window) => window,
             None => {
                 let e3 = self
@@ -226,20 +319,27 @@ impl AvailabilityService {
                     .get_e3(e3_id)
                     .await
                     .map_err(from_eyre)?;
-                let window = (
-                    e3.e3Program,
-                    duration_u64(e3.inputWindow[1], "input deadline")?,
-                );
-                remote.passes.cache_window(e3_id, window.0, window.1);
+                let window = RoundWindow {
+                    program: e3.e3Program,
+                    input_end: duration_u64(e3.inputWindow[1], "input deadline")?,
+                    mock_documents: remote
+                        .passes
+                        .accepts_mock_documents(e3.e3Program, &e3.customParams)?,
+                };
+                remote.passes.cache_window(e3_id, window);
                 window
             }
         };
-        Ok(check_round_accepts(
-            program,
+        check_round_accepts(
+            window.program,
             self.e3_program_address,
-            input_end,
+            window.input_end,
             wall_clock_seconds(),
-        )?)
+        )?;
+        if window.mock_documents && !remote.allow_mock_rounds {
+            return Err(reject_input(MOCK_ROUND_REFUSED));
+        }
+        Ok(())
     }
 
     /// The part of staging a spent pass pays for: the round's window, the bytes against their
@@ -276,9 +376,6 @@ impl AvailabilityService {
         )
         .await?;
 
-        // The attestation outlives this request, so the bytes are durable before it is signed.
-        self.admit_remote_object(e3_id_value, statement.ciphertext_hash, &request.ciphertext)?;
-
         // The remote chain compares `expiresAt` with its own clock. A chain that has produced no
         // block for a while lags the wall clock, and the next block takes the later time.
         let remote_now = remote.source.latest_timestamp().await.map_err(from_eyre)?;
@@ -286,35 +383,54 @@ impl AvailabilityService {
             .max(wall_clock_seconds())
             .checked_add(remote.ttl_seconds)
             .ok_or_else(|| anyhow::anyhow!("attestation expiry overflows u64"))?;
+
+        // The attestation outlives this request, so the bytes are durable before it is signed.
+        self.admit_remote_object(
+            e3_id_value,
+            statement.ciphertext_hash,
+            &request.ciphertext,
+            expires_at,
+        )?;
         remote
             .attester
             .attest(statement, expires_at)
             .map_err(from_eyre)
     }
 
-    /// Keep the bytes of a staged input until its round is over.
+    /// Keep the bytes of a staged input until its round is over, or, if the remote chain never
+    /// accepts the input, until the attestation `expires_at` signed for them has lapsed
+    /// (`release_expired_remote_objects`).
     ///
     /// The staged bytes are bounded like the pending objects of the L1 path. Unlike that path they
-    /// are not backed by a verified proof, so the bound and the caller limits of the route are all
-    /// that stop unproved bytes from filling the allowance until their round ends.
-    fn admit_remote_object(
+    /// are not backed by a verified proof, so the bound, the round's share of it and the caller
+    /// limits of the route are all that stop unproved bytes from filling the allowance.
+    pub(super) fn admit_remote_object(
         &self,
         e3_id: U256,
         content_hash: B256,
         ciphertext: &[u8],
+        expires_at: u64,
     ) -> anyhow::Result<()> {
         let _storage = lock(&self.storage);
         self.ensure_remote_capacity(e3_id, content_hash, ciphertext.len())?;
         let key = staging_key(e3_id, content_hash);
-        if self.remote_objects.get(key)?.is_none() {
+        if !self.remote_objects.contains_key(key)? {
             self.remote_objects.insert(key, ciphertext)?;
+            lock(&self.staged_bytes).add(e3_id, ciphertext.len() as u64);
             self.remote_objects.flush()?;
         }
+        // A later attestation for the same bytes extends their life; an accepted input keeps them.
+        self.staging_expiry.update_and_fetch(key, |held| {
+            let held = held.and_then(expiry_of).unwrap_or(0);
+            Some(held.max(expires_at).to_be_bytes().to_vec())
+        })?;
+        self.staging_expiry.flush()?;
         Ok(())
     }
 
-    /// Whether `len` more bytes fit the staging allowance. Bytes already staged cost nothing again.
-    fn ensure_remote_capacity(
+    /// Whether `len` more bytes fit the staging allowance, and the share of it that the round may
+    /// use. Bytes already staged cost nothing again. Reads two counters, not the store.
+    pub(super) fn ensure_remote_capacity(
         &self,
         e3_id: U256,
         content_hash: B256,
@@ -322,20 +438,24 @@ impl AvailabilityService {
     ) -> anyhow::Result<()> {
         if self
             .remote_objects
-            .get(staging_key(e3_id, content_hash))?
-            .is_some()
+            .contains_key(staging_key(e3_id, content_hash))?
         {
             return Ok(());
         }
-        let mut required = len as u64;
-        for entry in self.remote_objects.iter() {
-            required = required.saturating_add(entry?.1.len() as u64);
-        }
+        let len = len as u64;
+        let staged = lock(&self.staged_bytes);
         anyhow::ensure!(
-            required <= self.max_pending_bytes,
+            staged.total.saturating_add(len) <= self.max_pending_bytes,
             "staged input storage is full; configured limit is {} bytes",
             self.max_pending_bytes
         );
+        if let Some(remote) = &self.remote {
+            let quota = remote.round_quota(e3_id);
+            anyhow::ensure!(
+                staged.round(e3_id).saturating_add(len) <= quota,
+                "the staged inputs of this round are at its quota of {quota} bytes"
+            );
+        }
         Ok(())
     }
 
@@ -351,20 +471,78 @@ impl AvailabilityService {
             .map(|bytes| bytes.to_vec()))
     }
 
+    /// Keep the staged bytes of an input the remote chain accepted until the round is over,
+    /// whatever became of the attestation that was signed for them.
+    pub fn keep_remote_object(&self, e3_id: U256, content_hash: B256) -> anyhow::Result<()> {
+        let _storage = lock(&self.storage);
+        let key = staging_key(e3_id, content_hash);
+        let kept = self
+            .staging_expiry
+            .get(key)?
+            .and_then(|held| expiry_of(&held))
+            == Some(NEVER_EXPIRES);
+        if !kept && self.remote_objects.contains_key(key)? {
+            self.staging_expiry
+                .insert(key, &NEVER_EXPIRES.to_be_bytes()[..])?;
+            self.staging_expiry.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Drop the staged bytes of a round whose attestation expired before `proven_clock`, the time
+    /// of the newest proven block of the remote chain, and that no accepted input uses.
+    ///
+    /// The remote chain refuses an attestation once its block is stamped after `expiresAt`, so an
+    /// input that used one sits in a block stamped no later than that. The ingest reads exactly the
+    /// proven blocks, so once the proven chain has passed the expiry and the ingest has read it,
+    /// bytes that are not kept (`keep_remote_object`) can never be needed. This is what frees the
+    /// allowance of staged ciphertexts that were never cast, before their round ends.
+    pub fn release_expired_remote_objects(
+        &self,
+        e3_id: U256,
+        proven_clock: u64,
+    ) -> anyhow::Result<usize> {
+        let _storage = lock(&self.storage);
+        let (mut released, mut bytes) = (0, 0u64);
+        for entry in self.staging_expiry.scan_prefix(e3_id.to_be_bytes::<32>()) {
+            let (key, held) = entry?;
+            if !expiry_of(&held).is_some_and(|expires_at| expires_at < proven_clock) {
+                continue;
+            }
+            if let Some(object) = self.remote_objects.remove(&key)? {
+                bytes += object.len() as u64;
+                released += 1;
+            }
+            self.staging_expiry.remove(&key)?;
+        }
+        if released > 0 {
+            lock(&self.staged_bytes).remove(e3_id, bytes);
+            self.remote_objects.flush()?;
+            self.staging_expiry.flush()?;
+        }
+        Ok(released)
+    }
+
     /// Drop everything staged for a round whose inputs are no longer needed: the bytes, and the
     /// tags and census roots of its staging passes.
     pub fn release_remote_objects(&self, e3_id: U256) -> anyhow::Result<usize> {
         let _storage = lock(&self.storage);
         self.release_staging_passes(e3_id)?;
-        let mut released = 0;
+        let (mut released, mut bytes) = (0, 0u64);
         for entry in self.remote_objects.scan_prefix(e3_id.to_be_bytes::<32>()) {
-            let (key, _) = entry?;
+            let (key, object) = entry?;
             self.remote_objects.remove(key)?;
+            bytes += object.len() as u64;
             released += 1;
         }
+        for entry in self.staging_expiry.scan_prefix(e3_id.to_be_bytes::<32>()) {
+            self.staging_expiry.remove(entry?.0)?;
+        }
         if released > 0 {
+            lock(&self.staged_bytes).remove(e3_id, bytes);
             self.remote_objects.flush()?;
         }
+        self.staging_expiry.flush()?;
         Ok(released)
     }
 }
@@ -400,9 +578,9 @@ mod tests {
         let (bytes, other) = (b"ciphertext".as_slice(), b"another".as_slice());
         let hash = keccak256(bytes);
 
-        service.admit_remote_object(one, hash, bytes).unwrap();
+        service.admit_remote_object(one, hash, bytes, 100).unwrap();
         service
-            .admit_remote_object(two, keccak256(other), other)
+            .admit_remote_object(two, keccak256(other), other, 100)
             .unwrap();
 
         assert_eq!(
@@ -430,13 +608,17 @@ mod tests {
         let bytes = b"12345678";
         let hash = keccak256(bytes);
 
-        service.admit_remote_object(round, hash, bytes).unwrap();
+        service
+            .admit_remote_object(round, hash, bytes, 100)
+            .unwrap();
         // The same statement again fits although the store is nearly full.
-        service.admit_remote_object(round, hash, bytes).unwrap();
+        service
+            .admit_remote_object(round, hash, bytes, 100)
+            .unwrap();
         // Other bytes do not.
         let other = b"abcdefgh";
         assert!(service
-            .admit_remote_object(round, keccak256(other), other)
+            .admit_remote_object(round, keccak256(other), other, 100)
             .is_err());
         assert_eq!(
             service.remote_object(round, keccak256(other)).unwrap(),
@@ -456,7 +638,9 @@ mod tests {
             .ensure_remote_capacity(round, hash, bytes.len())
             .unwrap();
         assert_eq!(service.remote_object(round, hash).unwrap(), None);
-        service.admit_remote_object(round, hash, bytes).unwrap();
+        service
+            .admit_remote_object(round, hash, bytes, 100)
+            .unwrap();
 
         service
             .ensure_remote_capacity(round, hash, bytes.len())
@@ -466,49 +650,72 @@ mod tests {
             .is_err());
     }
 
+    /// A source that is never read.
+    struct NoChain;
+
+    #[async_trait::async_trait]
+    impl RemoteInputSource for NoChain {
+        async fn fetch_inputs(
+            &self,
+            _: U256,
+            _: Option<&str>,
+        ) -> eyre::Result<crisp_remote_input::InputPage> {
+            unreachable!()
+        }
+        async fn census_roots(
+            &self,
+            _: U256,
+            _: Option<&str>,
+            _: bool,
+        ) -> eyre::Result<crisp_remote_input::CensusRootPage> {
+            unreachable!()
+        }
+        async fn latest_timestamp(&self) -> eyre::Result<u64> {
+            unreachable!()
+        }
+        async fn proven_timestamp(&self) -> eyre::Result<Option<u64>> {
+            unreachable!()
+        }
+    }
+
+    /// A verifier that is never reached.
+    struct Never;
+
+    #[async_trait::async_trait]
+    impl super::super::staging_pass::PassVerifier for Never {
+        async fn verify(&self, _: &[u8], _: &[u8]) -> anyhow::Result<bool> {
+            unreachable!()
+        }
+    }
+
+    fn remote() -> RemoteInputs {
+        RemoteInputs::for_test(
+            Arc::new(NoChain),
+            StagingPasses::new(Arc::new(Never), 16, 31_337, Address::ZERO),
+        )
+    }
+
+    fn window(program: Address, input_end: u64, mock_documents: bool) -> RoundWindow {
+        RoundWindow {
+            program,
+            input_end,
+            mock_documents,
+        }
+    }
+
     /// The program and deadline of a round are read once; a closed window is refused from them.
     #[tokio::test]
     async fn a_closed_window_is_refused_from_the_cached_round() {
-        use crate::server::data_availability::staging_pass::StagingPasses;
         let mut service = test_service(10);
-        struct NoChain;
-        #[async_trait::async_trait]
-        impl RemoteInputSource for NoChain {
-            async fn fetch_inputs(
-                &self,
-                _: U256,
-                _: Option<&str>,
-            ) -> eyre::Result<crisp_remote_input::InputPage> {
-                unreachable!()
-            }
-            async fn census_roots(
-                &self,
-                _: U256,
-                _: Option<&str>,
-                _: bool,
-            ) -> eyre::Result<crisp_remote_input::CensusRootPage> {
-                unreachable!()
-            }
-            async fn latest_timestamp(&self) -> eyre::Result<u64> {
-                unreachable!()
-            }
-        }
-        struct Never;
-        #[async_trait::async_trait]
-        impl super::super::staging_pass::PassVerifier for Never {
-            async fn verify(&self, _: &[u8], _: &[u8]) -> anyhow::Result<bool> {
-                unreachable!()
-            }
-        }
-        service.remote = Some(RemoteInputs::for_test(
-            Arc::new(NoChain),
-            StagingPasses::new(Arc::new(Never), 16, 31_337, Address::ZERO),
-        ));
+        service.remote = Some(remote());
         let (open, closed, other) = (U256::from(1), U256::from(2), U256::from(3));
         let passes = &service.remote.as_ref().unwrap().passes;
-        passes.cache_window(open, Address::ZERO, wall_clock_seconds() + 3600);
-        passes.cache_window(closed, Address::ZERO, 1);
-        passes.cache_window(other, OTHER, wall_clock_seconds() + 3600);
+        passes.cache_window(
+            open,
+            window(Address::ZERO, wall_clock_seconds() + 3600, false),
+        );
+        passes.cache_window(closed, window(Address::ZERO, 1, false));
+        passes.cache_window(other, window(OTHER, wall_clock_seconds() + 3600, false));
 
         service.refuse_closed_window(open).await.unwrap();
         assert_eq!(
@@ -519,5 +726,223 @@ mod tests {
             input_rejection_message(&service.refuse_closed_window(other).await.unwrap_err()),
             Some("The round belongs to another program")
         );
+    }
+
+    /// STG-1: a round that accepts mock documents has a census anyone can fill for free, so a
+    /// server that was not told otherwise stages nothing for it, before any pass is checked.
+    #[tokio::test]
+    async fn a_mock_document_round_is_refused_unless_the_server_stages_for_them() {
+        let (real, mock) = (U256::from(1), U256::from(2));
+        let open_until = wall_clock_seconds() + 3600;
+        let serve = |remote: RemoteInputs| {
+            let mut service = test_service(10);
+            let passes = &remote.passes;
+            passes.cache_window(real, window(Address::ZERO, open_until, false));
+            passes.cache_window(mock, window(Address::ZERO, open_until, true));
+            service.remote = Some(remote);
+            service
+        };
+
+        let strict = serve(remote().refusing_mock_rounds());
+        strict.refuse_closed_window(real).await.unwrap();
+        assert_eq!(
+            input_rejection_message(&strict.refuse_closed_window(mock).await.unwrap_err()),
+            Some(MOCK_ROUND_REFUSED)
+        );
+
+        let permissive = serve(remote());
+        permissive.refuse_closed_window(real).await.unwrap();
+        permissive.refuse_closed_window(mock).await.unwrap();
+    }
+
+    fn counted(service: &AvailabilityService) -> (u64, Vec<(U256, u64)>) {
+        let staged = lock(&service.staged_bytes);
+        let mut rounds: Vec<_> = staged
+            .rounds
+            .iter()
+            .map(|(round, bytes)| (*round, *bytes))
+            .collect();
+        rounds.sort();
+        (staged.total, rounds)
+    }
+
+    /// STG-3: the counters follow every insert and release, and agree with what the store holds.
+    #[test]
+    fn the_staged_byte_counters_follow_inserts_and_releases() {
+        let service = test_service(1024);
+        let (one, two) = (U256::from(1), U256::from(2));
+        let stage = |round, bytes: &[u8]| {
+            service
+                .admit_remote_object(round, keccak256(bytes), bytes, 100)
+                .unwrap()
+        };
+
+        stage(one, b"12345");
+        stage(one, b"123456");
+        stage(two, b"1234567");
+        // The same bytes again are not counted twice.
+        stage(one, b"12345");
+        assert_eq!(counted(&service), (18, vec![(one, 11), (two, 7)]));
+
+        service.release_remote_objects(one).unwrap();
+        assert_eq!(counted(&service), (7, vec![(two, 7)]));
+
+        // What a scan of the store finds is what the counters say.
+        let scanned = StagedBytes::load(&service.remote_objects).unwrap();
+        assert_eq!(scanned.total, 7);
+        assert_eq!(scanned.round(two), 7);
+        assert_eq!(scanned.round(one), 0);
+    }
+
+    /// The counters of a restarted server are read from the store once.
+    #[test]
+    fn the_counters_survive_a_restart_by_counting_the_store() {
+        use crate::server::data_availability::tests::{
+            default_relay, temporary_db, test_service_on,
+        };
+        let db = temporary_db();
+        let first = test_service_on(&db, 20, default_relay());
+        let round = U256::from(1);
+        first
+            .admit_remote_object(round, keccak256(b"12345678"), b"12345678", 100)
+            .unwrap();
+
+        let restarted = test_service_on(&db, 20, default_relay());
+        assert_eq!(counted(&restarted), (8, vec![(round, 8)]));
+        assert!(restarted
+            .ensure_remote_capacity(round, keccak256(b"abcdefghijklm"), 13)
+            .is_err());
+        restarted
+            .ensure_remote_capacity(round, keccak256(b"abcdefghijkl"), 12)
+            .unwrap();
+    }
+
+    /// STG-1: one round cannot use more than its share of the allowance, and the other rounds keep theirs.
+    #[test]
+    fn a_round_is_held_to_its_share_of_the_allowance() {
+        let mut service = test_service(1000);
+        service.remote = Some(remote().with_round_max_bytes(10));
+        let (greedy, other) = (U256::from(1), U256::from(2));
+
+        service
+            .admit_remote_object(greedy, keccak256(b"12345678"), b"12345678", 100)
+            .unwrap();
+        let error = service
+            .admit_remote_object(greedy, keccak256(b"abcdefgh"), b"abcdefgh", 100)
+            .unwrap_err();
+        assert!(error.to_string().contains("quota"), "{error}");
+        assert_eq!(
+            service
+                .remote_object(greedy, keccak256(b"abcdefgh"))
+                .unwrap(),
+            None
+        );
+        // Bytes already staged cost nothing again, and another round is unaffected.
+        service
+            .admit_remote_object(greedy, keccak256(b"12345678"), b"12345678", 100)
+            .unwrap();
+        service
+            .admit_remote_object(other, keccak256(b"abcdefgh"), b"abcdefgh", 100)
+            .unwrap();
+    }
+
+    /// STG-1: bytes whose attestation expired before the proven chain, and that no input uses, are
+    /// released; the others stay.
+    #[test]
+    fn expired_unused_bytes_are_released_and_kept_ones_are_not() {
+        let service = test_service(1024);
+        let (round, other) = (U256::from(1), U256::from(2));
+        let (expiring, extended, accepted) = (
+            b"expiring".as_slice(),
+            b"extended".as_slice(),
+            b"accepted".as_slice(),
+        );
+        let stage = |round, bytes: &[u8], expires_at| {
+            service
+                .admit_remote_object(round, keccak256(bytes), bytes, expires_at)
+                .unwrap()
+        };
+        stage(round, expiring, 100);
+        stage(round, extended, 100);
+        stage(round, accepted, 100);
+        stage(other, expiring, 100);
+        // A later attestation for the same bytes extends their life.
+        stage(round, extended, 500);
+        // The remote chain accepted an input that uses these.
+        service
+            .keep_remote_object(round, keccak256(accepted))
+            .unwrap();
+        // A repeat staging does not take the keep away.
+        stage(round, accepted, 600);
+
+        // The proven chain is still at the expiry, and a block stamped at it can use the attestation.
+        assert_eq!(
+            service.release_expired_remote_objects(round, 100).unwrap(),
+            0
+        );
+        assert_eq!(
+            service.release_expired_remote_objects(round, 101).unwrap(),
+            1
+        );
+        assert_eq!(
+            service.remote_object(round, keccak256(expiring)).unwrap(),
+            None
+        );
+        assert!(service
+            .remote_object(round, keccak256(extended))
+            .unwrap()
+            .is_some());
+        assert!(service
+            .remote_object(round, keccak256(accepted))
+            .unwrap()
+            .is_some());
+        // Another round's bytes are its own.
+        assert!(service
+            .remote_object(other, keccak256(expiring))
+            .unwrap()
+            .is_some());
+        assert_eq!(counted(&service).0, 8 * 3);
+
+        assert_eq!(
+            service
+                .release_expired_remote_objects(round, 10_000)
+                .unwrap(),
+            1
+        );
+        assert!(service
+            .remote_object(round, keccak256(extended))
+            .unwrap()
+            .is_none());
+        assert!(service
+            .remote_object(round, keccak256(accepted))
+            .unwrap()
+            .is_some());
+        assert_eq!(counted(&service), (16, vec![(round, 8), (other, 8)]));
+
+        // The round's end still takes everything.
+        assert_eq!(service.release_remote_objects(round).unwrap(), 1);
+        assert_eq!(counted(&service), (8, vec![(other, 8)]));
+    }
+
+    /// Bytes that an earlier version staged have no expiry record: they stay until their round ends.
+    #[test]
+    fn bytes_without_an_expiry_record_are_kept() {
+        let service = test_service(1024);
+        let round = U256::from(1);
+        service
+            .remote_objects
+            .insert(staging_key(round, keccak256(b"legacy")), &b"legacy"[..])
+            .unwrap();
+
+        assert_eq!(
+            service
+                .release_expired_remote_objects(round, u64::MAX)
+                .unwrap(),
+            0
+        );
+        assert!(service
+            .remote_object(round, keccak256(b"legacy"))
+            .unwrap()
+            .is_some());
     }
 }

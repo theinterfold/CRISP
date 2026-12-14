@@ -100,4 +100,10 @@ pub trait RemoteInputSource: Send + Sync {
     /// The timestamp of the newest remote block, in the clock the remote contract compares an
     /// attestation's `expiresAt` against.
     async fn latest_timestamp(&self) -> eyre::Result<u64>;
+
+    /// The timestamp of the newest proven remote block, in the same clock, or `None` while nothing
+    /// is proven. `fetch_inputs` reads exactly the proven blocks, so an input committed in a block
+    /// stamped at or before this time is visible to it, and an attestation that expired before this
+    /// time can never be used by a block that is not.
+    async fn proven_timestamp(&self) -> eyre::Result<Option<u64>>;
 }

@@ -303,17 +303,29 @@ impl RemoteInputSource for AztecInputSource {
     }
 
     async fn latest_timestamp(&self) -> Result<u64> {
-        let block = self
-            .node
-            .call("node_getBlockData", json!(["latest"]))
-            .await?;
+        self.block_timestamp(json!("latest")).await
+    }
+
+    async fn proven_timestamp(&self) -> Result<Option<u64>> {
+        let proven = self.proven_block().await?;
+        if proven == 0 {
+            return Ok(None);
+        }
+        self.block_timestamp(json!(proven)).await.map(Some)
+    }
+}
+
+impl AztecInputSource {
+    /// The timestamp of one block, named as the node takes it (`"latest"` or a block number).
+    async fn block_timestamp(&self, block: Value) -> Result<u64> {
+        let block = self.node.call("node_getBlockData", json!([block])).await?;
         let timestamp = &block["header"]["globalVariables"]["timestamp"];
         // The node writes a u64 as a decimal string.
         timestamp
             .as_str()
             .and_then(|text| text.parse().ok())
             .or_else(|| timestamp.as_u64())
-            .ok_or_else(|| eyre!("the latest Aztec block has no timestamp"))
+            .ok_or_else(|| eyre!("the Aztec block has no timestamp"))
     }
 }
 

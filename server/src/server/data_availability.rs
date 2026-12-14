@@ -110,6 +110,24 @@ fn reject_input(message: &'static str) -> anyhow::Error {
     anyhow::Error::new(InputRejected(message))
 }
 
+/// A request that is fine as sent but arrived while the server is rationing the work it costs.
+/// Nothing was spent on it, so the caller can send it again later.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Throttled(&'static str);
+
+pub(crate) fn throttle(message: &'static str) -> anyhow::Error {
+    anyhow::Error::new(Throttled(message))
+}
+
+/// The stable client message of a request the server turned away to ration its work, if it was.
+pub fn throttled_message(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Throttled>())
+        .map(|throttled| throttled.0)
+}
+
 /// A node refused a `publishInput` of the relay because the relay key cannot pay for it.
 #[derive(Debug, thiserror::Error)]
 #[error("the relay key cannot pay for the input commitment: {message}")]
@@ -762,6 +780,13 @@ pub struct AvailabilityService {
     /// Ciphertexts staged for rounds whose inputs live on a remote chain, keyed by round and
     /// content hash (`remote_input`). The L1 path keeps its bytes in `objects` under their jobs.
     remote_objects: Tree,
+    /// When the attestation behind each staged object expires, keyed like `remote_objects`
+    /// (`remote_input`): the Aztec time as eight big-endian bytes, `u64::MAX` once the remote
+    /// chain accepted the input. An object without an entry is kept until its round ends.
+    staging_expiry: Tree,
+    /// The bytes held in `remote_objects`, in total and by round, so admitting an object reads two
+    /// numbers instead of every stored object (`remote_input`). Changed only under `storage`.
+    staged_bytes: Arc<Mutex<remote_input::StagedBytes>>,
     /// The tags of the staging passes used, keyed by round and tag (`staging_pass`).
     staging_tags: Tree,
     /// Set when this instance serves a remote program.
@@ -820,6 +845,7 @@ impl AvailabilityService {
             other => anyhow::bail!("unsupported DATA_AVAILABILITY_MODE '{other}'"),
         };
         let relayed_inputs = db.open_tree("data-availability-relayed-inputs")?;
+        let remote_objects = db.open_tree("data-availability-remote-objects")?;
         let service =
             Self {
                 jobs: db.open_tree("data-availability-jobs")?,
@@ -849,7 +875,11 @@ impl AvailabilityService {
                 e3_program_address: config.e3_program_address.parse().map_err(|error| {
                     anyhow::anyhow!("the E3 program address is invalid: {error}")
                 })?,
-                remote_objects: db.open_tree("data-availability-remote-objects")?,
+                staged_bytes: Arc::new(Mutex::new(remote_input::StagedBytes::load(
+                    &remote_objects,
+                )?)),
+                remote_objects,
+                staging_expiry: db.open_tree("data-availability-staging-expiry")?,
                 staging_tags: db.open_tree("data-availability-staging-tags")?,
                 remote: RemoteInputs::from_config(config)?,
                 input_duration_seconds: config.e3_duration,
@@ -2730,11 +2760,11 @@ mod tests {
 
     const SLOT: Address = Address::repeat_byte(0x77);
 
-    fn temporary_db() -> Db {
+    pub(super) fn temporary_db() -> Db {
         sled::Config::new().temporary(true).open().unwrap()
     }
 
-    fn default_relay() -> RelayPolicy {
+    pub(super) fn default_relay() -> RelayPolicy {
         RelayPolicy::new(31_337, false, 3, None, None)
     }
 
@@ -2744,7 +2774,11 @@ mod tests {
 
     /// A service over `db`. A second service over the same `db` shares only the durable state of
     /// the first, as after a restart.
-    fn test_service_on(db: &Db, max_pending_bytes: u64, relay: RelayPolicy) -> AvailabilityService {
+    pub(super) fn test_service_on(
+        db: &Db,
+        max_pending_bytes: u64,
+        relay: RelayPolicy,
+    ) -> AvailabilityService {
         test_service_started_at(db, max_pending_bytes, relay, wall_clock_seconds())
     }
 
@@ -2756,6 +2790,7 @@ mod tests {
         now: u64,
     ) -> AvailabilityService {
         let relayed_inputs = db.open_tree("relayed-inputs").unwrap();
+        let remote_objects = db.open_tree("remote-objects").unwrap();
         AvailabilityService {
             jobs: db.open_tree("jobs").unwrap(),
             objects: db.open_tree("objects").unwrap(),
@@ -2774,7 +2809,11 @@ mod tests {
             private_key: String::new(),
             interfold_address: Address::ZERO,
             e3_program_address: Address::ZERO,
-            remote_objects: db.open_tree("remote-objects").unwrap(),
+            staged_bytes: Arc::new(Mutex::new(
+                remote_input::StagedBytes::load(&remote_objects).unwrap(),
+            )),
+            remote_objects,
+            staging_expiry: db.open_tree("staging-expiry").unwrap(),
             staging_tags: db.open_tree("staging-tags").unwrap(),
             remote: None,
             input_duration_seconds: 0,
