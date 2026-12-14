@@ -211,6 +211,13 @@ pub struct Config {
     /// registration in one must not stay a valid root for good.
     #[serde(default = "default_staging_unproven_root_ttl_seconds")]
     pub staging_unproven_root_ttl_seconds: u64,
+    /// How long after its attestation expired a staged ciphertext that no accepted input uses is
+    /// kept, counted on the clock of the newest proven Aztec block the ingest read through. The
+    /// clock comes from calls that a load-balanced `AZTEC_NODE_URL` can answer from backends at
+    /// different heights, so a backend that lags on the logs must not be able to hide an accepted
+    /// input behind an expiry: this margin is the lag it takes to be hidden. 0 releases at once.
+    #[serde(default = "default_staging_release_margin_seconds")]
+    pub staging_release_margin_seconds: u64,
     /// Staging passes verified per minute across all rounds. A verification (`bb verify`) takes a
     /// processor for a moment and needs only public data to force, so it is rationed before it runs.
     #[serde(default = "default_staging_verify_per_minute")]
@@ -643,6 +650,10 @@ pub(crate) const fn default_staging_unproven_root_ttl_seconds() -> u64 {
     300
 }
 
+pub(crate) const fn default_staging_release_margin_seconds() -> u64 {
+    3_600
+}
+
 pub(crate) const fn default_staging_verify_per_minute() -> u32 {
     600
 }
@@ -946,6 +957,7 @@ mod tests {
         assert_eq!(defaults.staging_round_share_percent, 10);
         assert_eq!(defaults.staging_root_grace_seconds, 180);
         assert_eq!(defaults.staging_unproven_root_ttl_seconds, 300);
+        assert_eq!(defaults.staging_release_margin_seconds, 3_600);
         assert_eq!(defaults.staging_verify_per_minute, 600);
         assert_eq!(defaults.staging_verify_per_round_per_minute, 240);
 
@@ -958,6 +970,10 @@ mod tests {
         ] {
             assert!(aztec(invalid).validate_program().is_err());
         }
+        // No margin is allowed: staged bytes are then released as soon as the proven chain passes them.
+        assert!(aztec(serde_json::json!({ "staging_release_margin_seconds": 0 }))
+            .validate_program()
+            .is_ok());
         // No grace is allowed: only the newest root then passes.
         assert!(
             aztec(serde_json::json!({ "staging_root_grace_seconds": 0 }))

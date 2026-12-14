@@ -66,6 +66,7 @@ The CRISP server runs Aztec rounds with `PROGRAM_KIND=aztec`. One instance serve
 | `STAGING_ROUND_SHARE_PERCENT`   | The share of `DATA_AVAILABILITY_MAX_PENDING_BYTES` one round may fill with staged bytes, 1 to 100. Default 10. A round is also capped by its registrations times `STAGING_MAX_REQUESTS_PER_SLOT` times 1 MiB. |
 | `STAGING_ROOT_GRACE_SECONDS`    | How long a census root stays acceptable after a newer one was first seen. Default 180; it must cover the time to prove a pass in the slowest client. 0 accepts only the newest root. |
 | `STAGING_UNPROVEN_ROOT_TTL_SECONDS` | How long a root that only an unproven Aztec block shows stays acceptable after the last read that confirmed it. Default 300. |
+| `STAGING_RELEASE_MARGIN_SECONDS` | How long past its attestation's expiry an uncast staged ciphertext is kept, on the clock of the newest proven Aztec block the ingest read through. Default 3600; it is the lag a load-balanced `AZTEC_NODE_URL` backend may have on the logs without an accepted input being released. 0 releases at once. |
 | `STAGING_VERIFY_PER_MINUTE`     | Staging passes verified per minute across all rounds. Default 600. Passes over the limit get 429 and are not spent. |
 | `STAGING_VERIFY_PER_ROUND_PER_MINUTE` | The same for one round, so a flood aimed at one round leaves the others their share. Default 240. |
 | `BB_BINARY_PATH`                | The Barretenberg CLI that verifies passes, `bb` 6.0.0 exactly (checked at startup). Default `bb` on the `PATH`; the Docker image ships it. |
@@ -154,11 +155,14 @@ is built with `INTERFOLD_ADDRESS` and maps each log's 96-bit `round_id` to the f
   server keeps running byte counters, so a request reads two numbers rather than the store. Accounts can still request rounds
   directly on Interfold, and each costs a registration per staged key: the program contracts, not the server, decide who may open
   a round, and a server that does not trust that sets `STAGING_ALLOW_MOCK_ROUNDS=false` (the default off a local chain).
-- **One consistent Aztec node.** The ingest reads the proven tip, the logs up to it and the timestamp of that block from
-  `AZTEC_NODE_URL`, and the release of expired staged bytes trusts that the logs cover the block the timestamp names. A node serves
-  all three from one store, and a node that lacks the block fails the timestamp read, so nothing is released then. A load
-  balancer that spreads these calls over nodes at different heights breaks that: point `AZTEC_NODE_URL` at one node, or make the
-  balancer sticky.
+- **Load-balanced Aztec nodes.** The ingest reads the proven tip, the logs up to it and the timestamp of that block in separate
+  calls, and a load-balanced `AZTEC_NODE_URL` (a public provider) can answer them from backends at different heights. The release of
+  expired staged bytes is therefore built not to trust one call: a page reports the timestamp of the block it read through (a node
+  that lacks that block fails the read and nothing is released); a pass counts as read only through the oldest block any of its pages
+  read; the release clock never goes backward, and a pass whose clock is behind the highest seen releases nothing; and bytes are
+  kept `STAGING_RELEASE_MARGIN_SECONDS` (default an hour) past their expiry, so a backend that lags on the logs by less than that
+  cannot have an accepted input released. A backend further behind than the margin still could; point `AZTEC_NODE_URL` at one node
+  if that is a risk.
 - **One signer.** The attestation key is the server's `PRIVATE_KEY`. Rotating it requires a new Aztec deployment, and two servers
   cannot both serve one Aztec round.
 - **Chain clocks.** `expires_at` is compared with the Aztec block time, which lags the wall clock on an idle chain; the server uses

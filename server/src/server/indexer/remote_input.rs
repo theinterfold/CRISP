@@ -396,10 +396,21 @@ where
         .map_err(|error| eyre!("Could not read the ingest cursor at '{cursor_key}': {error}"))?;
     let mut repo = CrispE3Repository::new(store.clone(), e3_id);
     let mut outcome = Ingested::default();
+    let mut first_page = true;
 
     loop {
         let page = source.fetch_inputs(e3_value, cursor.as_deref()).await?;
-        outcome.read_through = page.proven_timestamp;
+        // A pass has read the chain through the oldest block any of its pages read: a page served by
+        // a backend that lags can end the pass before logs that a later page would have shown.
+        outcome.read_through = if first_page {
+            page.proven_timestamp
+        } else {
+            outcome
+                .read_through
+                .zip(page.proven_timestamp)
+                .map(|(held, page)| held.min(page))
+        };
+        first_page = false;
         let mut last_stored: Option<&str> = None;
         for input in &page.inputs {
             let Some(ciphertext) = staged(input)? else {
@@ -507,6 +518,7 @@ pub(super) async fn run_ingest<S: DataStore>(
     let mut last_compute = HashMap::<String, Instant>::new();
     let mut reported_missing = HashMap::<String, (u64, B256)>::new();
     let mut last_liveness = HashMap::<String, Instant>::new();
+    let mut release_clock = ReleaseClock::default();
     let interfold =
         InterfoldContractFactory::create_read(&CONFIG.http_rpc_url, &CONFIG.interfold_address)
             .await?;
@@ -570,9 +582,16 @@ pub(super) async fn run_ingest<S: DataStore>(
                         info!("[e3_id={e3_id}] Ingested {stored} remote input(s)");
                     }
                     // The inputs are stored up to the block the ingest read through, so bytes whose
-                    // attestation expired before it can never be needed.
-                    if let (None, Some(read_through)) = (&missing, read_through) {
-                        release_expired(&e3_id, read_through, &availability);
+                    // attestation expired (and the release margin) before it can never be needed.
+                    // A read that is behind one already seen came from a lagging backend: skip it.
+                    let clock = read_through.and_then(|read| release_clock.observe(read));
+                    if read_through.is_some() && clock.is_none() {
+                        warn!(
+                            "[e3_id={e3_id}] The proven Aztec clock went backward; not releasing staged inputs on this pass"
+                        );
+                    }
+                    if let (None, Some(clock)) = (&missing, clock) {
+                        release_expired(&e3_id, clock, &availability);
                     }
                     match missing {
                         Some(missing) if reported_missing.get(&e3_id) != Some(&missing) => {
@@ -620,6 +639,29 @@ fn release_staged(e3_id: &str, availability: &AvailabilityService) {
         Ok(0) => {}
         Ok(released) => info!("[e3_id={e3_id}] Released {released} staged input(s)"),
         Err(error) => warn!("[e3_id={e3_id}] Could not release staged inputs: {error:#}"),
+    }
+}
+
+/// The newest proven-block clock the ingest has read through, so that the release of staged bytes
+/// never runs on a clock older than one already seen.
+///
+/// The proven tip and the logs come from separate calls, and a load-balanced node can answer them
+/// from backends at different heights. A page whose clock is below the highest seen shows such a
+/// lagging backend: its logs may be missing inputs the earlier read had, so the sweep skips that pass.
+#[derive(Default)]
+struct ReleaseClock {
+    highest: u64,
+}
+
+impl ReleaseClock {
+    /// Record a clock the ingest read through, and give it back only when it is not behind the
+    /// highest seen: the clock to release against.
+    fn observe(&mut self, clock: u64) -> Option<u64> {
+        if clock < self.highest {
+            return None;
+        }
+        self.highest = clock;
+        Some(clock)
     }
 }
 
@@ -804,8 +846,8 @@ mod tests {
         inputs: Vec<RemoteInput>,
         page_size: usize,
         requested_after: Mutex<Vec<Option<String>>>,
-        /// The clock each page reports, which rises with every page served.
-        clock: Option<u64>,
+        /// The clock each page reports, by the order the pages are served; the last one repeats.
+        clocks: Vec<Option<u64>>,
     }
 
     impl Pages {
@@ -825,7 +867,7 @@ mod tests {
                 inputs,
                 page_size,
                 requested_after: Mutex::new(Vec::new()),
-                clock: None,
+                clocks: Vec::new(),
             }
         }
     }
@@ -854,7 +896,12 @@ mod tests {
                 scanned_to: page.last().map(|input| input.cursor.clone()),
                 more: page.len() == self.page_size,
                 inputs: page,
-                proven_timestamp: self.clock.map(|clock| clock + served),
+                proven_timestamp: self
+                    .clocks
+                    .get(served as usize - 1)
+                    .or(self.clocks.last())
+                    .copied()
+                    .flatten(),
             })
         }
 
@@ -922,21 +969,50 @@ mod tests {
         assert_eq!(source.requested_after.lock().unwrap().len(), 3);
     }
 
-    /// The pass reports the clock of the last page it read, which is the newest block it read
-    /// through; the release of expired staged bytes is judged against it.
+    /// The pass has read the chain through the oldest block any page read: a page from a backend
+    /// that lags can end the pass before logs that a later page would have shown.
     #[tokio::test]
-    async fn the_pass_reports_the_clock_of_the_proven_block_it_read_through() {
-        let store = store();
-        round(&store).await;
-        let mut source = Pages::new(5, 2);
-        source.clock = Some(1_000);
+    async fn the_pass_reports_the_oldest_clock_of_the_pages_it_read() {
+        let pass = |clocks: Vec<Option<u64>>| async {
+            let store = store();
+            round(&store).await;
+            let mut source = Pages::new(5, 2);
+            source.clocks = clocks;
+            ingest_inputs(store.clone(), "1", &bfv(), &source, staged_all)
+                .await
+                .unwrap()
+                .read_through
+        };
 
-        let outcome = ingest_inputs(store.clone(), "1", &bfv(), &source, staged_all)
-            .await
-            .unwrap();
+        // Three pages, each at a newer block.
+        assert_eq!(
+            pass(vec![Some(1_000), Some(1_010), Some(1_020)]).await,
+            Some(1_000)
+        );
+        // The middle page came from a backend that lagged: the pass is only as new as it.
+        assert_eq!(
+            pass(vec![Some(1_000), Some(900), Some(1_020)]).await,
+            Some(900)
+        );
+        // A page that cannot say how far it read leaves the pass without a clock.
+        assert_eq!(pass(vec![Some(1_000), None, Some(1_020)]).await, None);
+        assert_eq!(pass(vec![]).await, None);
+    }
 
-        // Three pages: the clock the last one reported.
-        assert_eq!(outcome.read_through, Some(1_003));
+    /// The release never runs on a clock older than one already seen.
+    #[test]
+    fn the_release_clock_never_goes_backward() {
+        let mut clock = ReleaseClock::default();
+
+        assert_eq!(clock.observe(1_000), Some(1_000));
+        assert_eq!(clock.observe(1_000), Some(1_000));
+        assert_eq!(clock.observe(1_500), Some(1_500));
+        // A read behind the highest seen is a lagging backend: no release on it, and it does not
+        // lower what later reads are held to.
+        assert_eq!(clock.observe(1_200), None);
+        assert_eq!(clock.observe(1_499), None);
+        assert_eq!(clock.observe(1_500), Some(1_500));
+        assert_eq!(clock.observe(2_000), Some(2_000));
     }
 
     #[tokio::test]

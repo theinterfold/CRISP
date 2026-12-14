@@ -26,6 +26,8 @@ pub(super) struct RemoteInputs {
     round_max_bytes: u64,
     /// Whether to stage for rounds that accept mock documents (`STAGING_ALLOW_MOCK_ROUNDS`).
     allow_mock_rounds: bool,
+    /// How long past its expiry a staged object is kept (`STAGING_RELEASE_MARGIN_SECONDS`).
+    release_margin_seconds: u64,
 }
 
 impl RemoteInputs {
@@ -39,7 +41,14 @@ impl RemoteInputs {
             passes: Arc::new(passes),
             round_max_bytes: u64::MAX,
             allow_mock_rounds: true,
+            release_margin_seconds: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_release_margin(mut self, seconds: u64) -> Self {
+        self.release_margin_seconds = seconds;
+        self
     }
 
     #[cfg(test)]
@@ -130,6 +139,7 @@ impl RemoteInputs {
                 .unwrap_or(u64::MAX)
                 .max(e3_data_availability::MAX_OBJECT_BYTES as u64),
             allow_mock_rounds: config.staging_allows_mock_rounds(),
+            release_margin_seconds: config.staging_release_margin_seconds,
         }))
     }
 }
@@ -523,24 +533,35 @@ impl AvailabilityService {
         Ok(())
     }
 
-    /// Drop the staged bytes of a round whose attestation expired before `proven_clock`, the time
-    /// of the newest proven block of the remote chain, and that no accepted input uses.
+    /// Drop the staged bytes of a round whose attestation expired more than the release margin
+    /// before `proven_clock`, the time of the newest proven block of the remote chain, and that no
+    /// accepted input uses.
     ///
     /// The remote chain refuses an attestation once its block is stamped after `expiresAt`, so an
     /// input that used one sits in a block stamped no later than that. The ingest reads exactly the
     /// proven blocks, so once the proven chain has passed the expiry and the ingest has read it,
     /// bytes that are not kept (`keep_remote_object`) can never be needed. This is what frees the
     /// allowance of staged ciphertexts that were never cast, before their round ends.
+    ///
+    /// The clock and the logs come from separate calls, which a load-balanced node can answer from
+    /// backends at different heights. The margin is how far a backend may lag on the logs without
+    /// an accepted input being hidden behind an expiry.
     pub fn release_expired_remote_objects(
         &self,
         e3_id: U256,
         proven_clock: u64,
     ) -> anyhow::Result<usize> {
         let _storage = lock(&self.storage);
+        let margin = self
+            .remote
+            .as_ref()
+            .map_or(0, |remote| remote.release_margin_seconds);
+        // `expires_at + margin < proven_clock`, without the sum overflowing.
+        let released_before = proven_clock.saturating_sub(margin);
         let mut released = 0;
         for entry in self.staging_expiry.scan_prefix(e3_id.to_be_bytes::<32>()) {
             let (key, held) = entry?;
-            if !expiry_of(&held).is_some_and(|expires_at| expires_at < proven_clock) {
+            if !expiry_of(&held).is_some_and(|expires_at| expires_at < released_before) {
                 continue;
             }
             // The counter follows each removal, so a failure later in the loop leaves it exact.
@@ -953,6 +974,45 @@ mod tests {
         // The round's end still takes everything.
         assert_eq!(service.release_remote_objects(round).unwrap(), 1);
         assert_eq!(counted(&service), (8, vec![(other, 8)]));
+    }
+
+    /// The release waits for the margin past the expiry, so a clock that ran ahead of the logs by less
+    /// than the margin cannot release the bytes of an input that was accepted.
+    #[test]
+    fn expired_bytes_are_released_only_after_the_margin() {
+        let mut service = test_service(1024);
+        service.remote = Some(remote().with_release_margin(100));
+        let round = U256::from(1);
+        service
+            .admit_remote_object(round, keccak256(b"expired"), b"expired", 1_000)
+            .unwrap();
+
+        // Expired at 1000: at 1100 the margin has not passed, one second later it has.
+        assert_eq!(
+            service
+                .release_expired_remote_objects(round, 1_100)
+                .unwrap(),
+            0
+        );
+        assert!(service
+            .remote_object(round, keccak256(b"expired"))
+            .unwrap()
+            .is_some());
+        // A clock before the margin cannot underflow into releasing everything.
+        assert_eq!(
+            service.release_expired_remote_objects(round, 50).unwrap(),
+            0
+        );
+        assert_eq!(
+            service
+                .release_expired_remote_objects(round, 1_101)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            service.remote_object(round, keccak256(b"expired")).unwrap(),
+            None
+        );
     }
 
     /// Bytes that an earlier version staged have no expiry record: they stay until their round ends.
