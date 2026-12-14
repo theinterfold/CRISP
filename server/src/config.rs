@@ -971,9 +971,11 @@ mod tests {
             assert!(aztec(invalid).validate_program().is_err());
         }
         // No margin is allowed: staged bytes are then released as soon as the proven chain passes them.
-        assert!(aztec(serde_json::json!({ "staging_release_margin_seconds": 0 }))
-            .validate_program()
-            .is_ok());
+        assert!(
+            aztec(serde_json::json!({ "staging_release_margin_seconds": 0 }))
+                .validate_program()
+                .is_ok()
+        );
         // No grace is allowed: only the newest root then passes.
         assert!(
             aztec(serde_json::json!({ "staging_root_grace_seconds": 0 }))
