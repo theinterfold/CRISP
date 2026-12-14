@@ -1,10 +1,10 @@
 // Cast arguments with availability attestations signed by the test signer (anvil account 0), for round 7 of Interfold
 // 0xdFa59d66c173A00643eBE80e172Af5a8Cf244b30 (e3Id = interfold << 96 | 7, above the BN254 modulus) and the L1 program
-// 0x1111..1111 on chain 31337. The ciphertexts, commitments and slots are the three inputs of
-// `packages/crisp-contracts/tests/fixtures/input-tree-append.json`, except that the third input extends the second (the
-// fixture's third names the first, a stale parent that `CrispAztec` refuses and the tally would drop): its leaf and
-// `APPEND_INPUT_ROOT` come from the SDK's input tree (`inputLeaf`, `inputTreeRoot`, cross-checked against Solidity by the
-// SDK tests). Generated with viem (`hashTypedData`, `encodeAbiParameters`, `sign`).
+// 0x1111..1111 on chain 31337. The first two inputs are the first two of
+// `packages/crisp-contracts/tests/fixtures/input-tree-append.json`; the third reuses that fixture's third ciphertext but
+// extends the second input (the fixture's names the first, a stale parent that `CrispAztec` refuses). The root is
+// `APPEND_INPUT_ROOT` from the SDK's input tree (`inputLeaf`, `inputTreeRoot`; its roots agree with Solidity's in the SDK
+// tests), not from the fixture. Generated with viem (`hashTypedData`, `encodeAbiParameters`, `sign`).
 
 pub struct Cast {
     pub slot: Field,

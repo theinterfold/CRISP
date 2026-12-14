@@ -95,7 +95,7 @@ export class CrispAztecContract extends ContractBase {
   }
   
 
-  public static get storage(): ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'input_ids' | 'slot_heads'> {
+  public static get storage(): ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'slot_heads'> {
       return {
         config: {
       slot: new Fr(1n),
@@ -130,13 +130,10 @@ input_frontier: {
 inputs: {
       slot: new Fr(28n),
     },
-input_ids: {
-      slot: new Fr(29n),
-    },
 slot_heads: {
-      slot: new Fr(30n),
+      slot: new Fr(29n),
     }
-      } as ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'input_ids' | 'slot_heads'>;
+      } as ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'slot_heads'>;
     }
     
 

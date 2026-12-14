@@ -47,7 +47,7 @@ export type ResolveSlotHeadInputs = {
 /**
  * The entry that holds `slot`: the end of its chain of committed inputs, read from the contract's public logs (which show an
  * input the moment its block exists, hours before the server's proven view), with its bytes from `cache` or, failing that, from
- * the server. `undefined` for an empty slot. A new input has to name this entry as its parent or the tally drops it, so a head
+ * the server. `undefined` for an empty slot. A new input has to name this entry as its parent (`CrispAztec` reverts otherwise; `CrispAztecVotes` drops it from the tally), so a head
  * whose bytes cannot be found is an error, never an empty slot. Pass the result as `buildCast`'s `head`.
  */
 export const resolveSlotHead = async (inputs: ResolveSlotHeadInputs): Promise<SlotHead | undefined> => {

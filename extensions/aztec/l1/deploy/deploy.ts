@@ -22,6 +22,7 @@ const SEPOLIA_REMOTE_FINALITY_WINDOW = 10_800n
 const SEPOLIA_OUTPUT_PIPELINE_BUDGET = 3_600n
 /** `BfvProtocol` param set indices of Interfold: insecure-64 is the dev preset, secure-8192 the production one. */
 const INSECURE_64_PARAM_SET = 4
+const SECURE_8192_PARAM_SET = 3
 const interfoldAbi = [
   'function owner() view returns (address)',
   'function e3Programs(address) view returns (bool)',
@@ -174,15 +175,19 @@ export async function deploy(): Promise<void> {
   const allowMockDocuments = mainnet ? false : process.env.CRISP_ALLOW_MOCK_DOCUMENTS !== 'false'
   let expectedParamsHash = ''
   if (kind === 'zkpassport') {
-    if (process.env.CRISP_E3_PARAMS_HASH) {
-      expectedParamsHash = process.env.CRISP_E3_PARAMS_HASH
-    } else {
-      const paramSet = process.env.CRISP_E3_PARAM_SET ? Number(process.env.CRISP_E3_PARAM_SET) : mainnet ? undefined : INSECURE_64_PARAM_SET
-      if (paramSet === undefined) throw new Error('CRISP_E3_PARAM_SET (3 = secure-8192) is required on mainnet')
-      const encoded: string = await interfold.paramSetRegistry(paramSet)
-      if (encoded === '0x') throw new Error(`Interfold ${interfoldAddress} has no parameters registered for param set ${paramSet}`)
-      expectedParamsHash = ethers.keccak256(encoded)
+    const paramSet = process.env.CRISP_E3_PARAM_SET ? Number(process.env.CRISP_E3_PARAM_SET) : mainnet ? undefined : INSECURE_64_PARAM_SET
+    if (mainnet && paramSet !== SECURE_8192_PARAM_SET) {
+      throw new Error(`CRISP_E3_PARAM_SET must be ${SECURE_8192_PARAM_SET} (secure-8192) on mainnet, got ${paramSet}`)
     }
+    const encoded: string = await interfold.paramSetRegistry(paramSet!)
+    if (encoded === '0x') throw new Error(`Interfold ${interfoldAddress} has no parameters registered for param set ${paramSet}`)
+    const registered = ethers.keccak256(encoded)
+    const given = process.env.CRISP_E3_PARAMS_HASH
+    // On mainnet a given hash is only a cross-check of what Interfold holds for secure-8192, never a way to pin another set.
+    if (given && mainnet && given.toLowerCase() !== registered.toLowerCase()) {
+      throw new Error(`CRISP_E3_PARAMS_HASH ${given} is not the hash ${registered} Interfold holds for param set ${paramSet}`)
+    }
+    expectedParamsHash = given ?? registered
   }
 
   const recorded = readDeployment(chain, contractName)

@@ -21,7 +21,7 @@ pub contract CrispAztec {
             MAX_LEAVES, MAX_VALIDITY_PERIOD, NATIONALITY_NONE, NATIONALITY_OUT,
         },
         hashing::{
-            availability_digest, ballot_digest, bytes_to_field, from_halves, full_e3_id, input_id, input_leaf,
+            availability_digest, ballot_digest, from_halves, full_e3_id, input_id, input_leaf,
             key_content, root_content, to_halves,
         },
         nodes::PublicNodes,
@@ -54,12 +54,11 @@ pub contract CrispAztec {
         census_roots: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
         registered_slots: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
         // Input tree (LazyIMT): leaf count, frontier by level, the (slot, commitment) of each input for the parent
-        // rule, the head of each slot's chain (index + 1 of its latest input, 0 for none), and the ids of the inputs
-        // already committed.
+        // rule, and the head of each slot's chain (index + 1 of its latest input, 0 for none). A replayed input names
+        // a parent that is no longer the head, so no separate replay set is needed.
         input_count: Map<Field, PublicMutable<u32, Context>, Context>,
         input_frontier: Map<Field, Map<u32, PublicMutable<Field, Context>, Context>, Context>,
         inputs: Map<Field, Map<u32, PublicMutable<InputEntry, Context>, Context>, Context>,
-        input_ids: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
         slot_heads: Map<Field, Map<Field, PublicMutable<u32, Context>, Context>, Context>,
     }
 
@@ -388,11 +387,6 @@ pub contract CrispAztec {
             "invalid availability attestation",
         );
 
-        // The id as a field, to mark it used. 31 bytes keep it below the modulus.
-        let mut id_prefix = [0; 31];
-        for i in 0..31 {
-            id_prefix[i] = id[i];
-        }
         let vote_hash = to_halves(encrypted_vote_hash);
         self.enqueue_self._append_input(
             round_id,
@@ -402,7 +396,6 @@ pub contract CrispAztec {
             census_root,
             parent_index_plus_one,
             input_leaf(encrypted_vote_hash, ct_commitment, slot, parent_index_plus_one),
-            bytes_to_field(id_prefix),
             expires_at,
             vote_hash[0],
             vote_hash[1],
@@ -419,7 +412,6 @@ pub contract CrispAztec {
         census_root: Field,
         parent_index_plus_one: u32,
         leaf: Field,
-        input_key: Field,
         expires_at: u64,
         vote_hash_hi: Field,
         vote_hash_lo: Field,
@@ -448,10 +440,6 @@ pub contract CrispAztec {
                 "parent does not match",
             );
         }
-
-        let used = self.storage.input_ids.at(round_id).at(input_key);
-        assert(!used.read(), "input already committed");
-        used.write(true);
 
         self.storage.inputs.at(round_id).at(index).write(InputEntry { slot, commitment: ct_commitment });
         head.write(index + 1);

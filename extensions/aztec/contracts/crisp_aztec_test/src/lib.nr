@@ -727,7 +727,7 @@ unconstrained fn a_slot_registers_once() {
     register(env, crisp, second, SLOT_1, 2);
 }
 
-#[test(should_fail)]
+#[test(should_fail_with = "call to assert_max_bit_size")]
 unconstrained fn register_rejects_a_slot_that_is_not_an_address() {
     let (mut env, crisp) = open(LIMIT);
     let user = env.create_light_account();
@@ -743,6 +743,20 @@ unconstrained fn the_census_limit_is_enforced() {
     let second = env.create_light_account();
     register(env, crisp, first, SLOT_1, 1);
     register(env, crisp, second, SLOT_2, 2);
+}
+
+#[test]
+unconstrained fn a_census_limit_below_the_input_count_does_not_cap_inputs() {
+    // One registration is all the round takes, yet its slot may vote and update past that number: inputs are bounded by the tree.
+    let (mut env, crisp) = open(1);
+    let voter = env.create_light_account();
+    register(env, crisp, voter, SLOT_1, 1);
+    env.mine_block_at(INPUT_START);
+    let census_root = hash_2([SLOT_1, CREDITS]);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    cast(env, crisp, voter, REVOTE, census_root);
+    cast(env, crisp, voter, SECOND_REVOTE, census_root);
+    assert_eq(env.execute_utility(CrispAztec::at(crisp).get_input_count(ROUND_ID)), 3);
 }
 
 #[test(should_fail_with = "registration closed")]
@@ -945,7 +959,7 @@ unconstrained fn casts_build_the_input_tree_the_l1_program_builds() {
     assert_eq(entry.slot, SLOT_1);
     assert_eq(entry.commitment, REVOTE.ct_commitment);
 
-    // The same three inputs, in the same order, gave this root in the real CRISPProgram.
+    // The same input chain gives this root in the SDK's input tree, which is checked against the real CRISPProgram's.
     env.mine_block_at(INPUT_END);
     let root = env.call_public(voter, CrispAztec::at(crisp).close_round(ROUND_ID));
     assert_eq(root, APPEND_INPUT_ROOT);
