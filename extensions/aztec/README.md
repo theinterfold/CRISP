@@ -66,7 +66,8 @@ The CRISP server runs Aztec rounds with `PROGRAM_KIND=aztec`. One instance serve
 | `STAGING_ROUND_SHARE_PERCENT`   | The share of `DATA_AVAILABILITY_MAX_PENDING_BYTES` one round may fill with staged bytes, 1 to 100. Default 10. A round is also capped by its registrations times `STAGING_MAX_REQUESTS_PER_SLOT` times 1 MiB. |
 | `STAGING_ROOT_GRACE_SECONDS`    | How long a census root stays acceptable after a newer one was first seen. Default 180; it must cover the time to prove a pass in the slowest client. 0 accepts only the newest root. |
 | `STAGING_UNPROVEN_ROOT_TTL_SECONDS` | How long a root that only an unproven Aztec block shows stays acceptable after the last read that confirmed it. Default 300. |
-| `STAGING_RELEASE_MARGIN_SECONDS` | How long past its attestation's expiry an uncast staged ciphertext is kept, on the clock of the newest proven Aztec block the ingest read through. Default 3600; it is the lag a load-balanced `AZTEC_NODE_URL` backend may have on the logs without an accepted input being released. 0 releases at once. |
+| `STAGING_RELEASE_EXPIRED`       | Release uncast staged ciphertexts once their attestation expired, before their round ends. Default `false`: they stay until round cleanup, and the per-round quota bounds one round. Turn it on only with `AZTEC_NODE_URL` naming one node you operate (see Risks). |
+| `STAGING_RELEASE_MARGIN_SECONDS` | With `STAGING_RELEASE_EXPIRED`: how long past its attestation's expiry an uncast staged ciphertext is kept, on the clock of the newest proven Aztec block the ingest read through. Default 3600. 0 releases at once. |
 | `STAGING_VERIFY_PER_MINUTE`     | Staging passes verified per minute across all rounds. Default 600. Passes over the limit get 429 and are not spent. |
 | `STAGING_VERIFY_PER_ROUND_PER_MINUTE` | The same for one round, so a flood aimed at one round leaves the others their share. Default 240. |
 | `BB_BINARY_PATH`                | The Barretenberg CLI that verifies passes, `bb` 6.0.0 exactly (checked at startup). Default `bb` on the `PATH`; the Docker image ships it. |
@@ -149,20 +150,22 @@ is built with `INTERFOLD_ADDRESS` and maps each log's 96-bit `round_id` to the f
 ### Risks to know
 
 - **Staged bytes are not ballot-backed**: a registered slot can stage up to `STAGING_MAX_REQUESTS_PER_SLOT` ciphertexts that are
-  never cast. They are bounded three ways: `DATA_AVAILABILITY_MAX_PENDING_BYTES` overall, `STAGING_ROUND_SHARE_PERCENT` of it per
-  round (and no more than the round's registrations could stage), and time. Bytes whose attestation expired before the newest
-  proven Aztec block, and that no accepted input uses, are released by the ingest loop; the rest stay until the round ends. The
+  never cast. They are bounded by `DATA_AVAILABILITY_MAX_PENDING_BYTES` overall and `STAGING_ROUND_SHARE_PERCENT` of it per
+  round (and no more than the round's registrations could stage), and with `STAGING_RELEASE_EXPIRED` on also by time: bytes whose
+  attestation expired before the newest proven Aztec block, and that no accepted input uses, are released by the ingest loop; the
+  rest, and all of them by default, stay until the round ends. The
   server keeps running byte counters, so a request reads two numbers rather than the store. Accounts can still request rounds
   directly on Interfold, and each costs a registration per staged key: the program contracts, not the server, decide who may open
   a round, and a server that does not trust that sets `STAGING_ALLOW_MOCK_ROUNDS=false` (the default off a local chain).
-- **Load-balanced Aztec nodes.** The ingest reads the proven tip, the logs up to it and the timestamp of that block in separate
-  calls, and a load-balanced `AZTEC_NODE_URL` (a public provider) can answer them from backends at different heights. The release of
-  expired staged bytes is therefore built not to trust one call: a page reports the timestamp of the block it read through (a node
-  that lacks that block fails the read and nothing is released); a pass counts as read only through the oldest block any of its pages
-  read; the release clock never goes backward, and a pass whose clock is behind the highest seen releases nothing; and bytes are
-  kept `STAGING_RELEASE_MARGIN_SECONDS` (default an hour) past their expiry, so a backend that lags on the logs by less than that
-  cannot have an accepted input released. A backend further behind than the margin still could; point `AZTEC_NODE_URL` at one node
-  if that is a risk.
+- **Releasing expired staged bytes is opt-in** (`STAGING_RELEASE_EXPIRED`, default off). The release deletes bytes on the strength
+  of the timestamp of the newest proven Aztec block, and is safe only if the logs the ingest read cover that block. The ingest reads
+  the proven tip, the logs and that timestamp in separate calls, and a load-balanced `AZTEC_NODE_URL` (a public provider) can answer
+  them from backends at different heights, so coverage is not guaranteed there. The sweep has defences (the clock of a page is for
+  the block its logs were asked up to, a pass counts as read only through the oldest page, the clock never goes backward, and bytes
+  stay `STAGING_RELEASE_MARGIN_SECONDS` past their expiry), but none of them proves coverage. Turn it on only with `AZTEC_NODE_URL`
+  naming one node you operate, or sticky routing to one, and after checking on it that `node_getPublicLogsByTags` with
+  `toBlock = proven + 1` returns the logs through the proven tip (`node_getChainTips`), also while the node syncs. Off, staged bytes
+  stay until their round ends and `STAGING_ROUND_SHARE_PERCENT` bounds what one round can hold.
 - **One signer.** The attestation key is the server's `PRIVATE_KEY`. Rotating it requires a new Aztec deployment, and two servers
   cannot both serve one Aztec round.
 - **Chain clocks.** `expires_at` is compared with the Aztec block time, which lags the wall clock on an idle chain; the server uses

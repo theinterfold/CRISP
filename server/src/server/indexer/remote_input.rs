@@ -584,8 +584,11 @@ pub(super) async fn run_ingest<S: DataStore>(
                     // The inputs are stored up to the block the ingest read through, so bytes whose
                     // attestation expired (and the release margin) before it can never be needed.
                     // A read that is behind one already seen came from a lagging backend: skip it.
-                    let clock = read_through.and_then(|read| release_clock.observe(read));
-                    if read_through.is_some() && clock.is_none() {
+                    let clock = read_through
+                        .filter(|_| availability.releases_expired())
+                        .and_then(|read| release_clock.observe(read));
+                    if read_through.is_some() && availability.releases_expired() && clock.is_none()
+                    {
                         warn!(
                             "[e3_id={e3_id}] The proven Aztec clock went backward; not releasing staged inputs on this pass"
                         );

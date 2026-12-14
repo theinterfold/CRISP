@@ -211,7 +211,16 @@ pub struct Config {
     /// registration in one must not stay a valid root for good.
     #[serde(default = "default_staging_unproven_root_ttl_seconds")]
     pub staging_unproven_root_ttl_seconds: u64,
-    /// How long after its attestation expired a staged ciphertext that no accepted input uses is
+    /// Release staged ciphertexts that no accepted input uses once their attestation has expired,
+    /// instead of keeping them until their round ends. Off by default. The release trusts that the
+    /// logs the ingest read cover the proven block whose timestamp it compares with the expiry,
+    /// which holds for `AZTEC_NODE_URL` naming ONE node you operate (or sticky routing to one), and
+    /// is not verified for a load-balanced public provider. Before turning it on, check on that node
+    /// that `node_getPublicLogsByTags` with `toBlock = proven + 1` covers the proven tip, also while
+    /// the node syncs. Off, the per-round quota is what bounds the bytes of one round.
+    #[serde(default)]
+    pub staging_release_expired: bool,
+    /// With `STAGING_RELEASE_EXPIRED`: how long after its attestation expired a staged ciphertext that no accepted input uses is
     /// kept, counted on the clock of the newest proven Aztec block the ingest read through. The
     /// clock comes from calls that a load-balanced `AZTEC_NODE_URL` can answer from backends at
     /// different heights, so a backend that lags on the logs must not be able to hide an accepted
@@ -958,6 +967,11 @@ mod tests {
         assert_eq!(defaults.staging_root_grace_seconds, 180);
         assert_eq!(defaults.staging_unproven_root_ttl_seconds, 300);
         assert_eq!(defaults.staging_release_margin_seconds, 3_600);
+        // Expired staged bytes are kept until their round ends unless the operator asks otherwise.
+        assert!(!defaults.staging_release_expired);
+        assert!(
+            aztec(serde_json::json!({ "staging_release_expired": true })).staging_release_expired
+        );
         assert_eq!(defaults.staging_verify_per_minute, 600);
         assert_eq!(defaults.staging_verify_per_round_per_minute, 240);
 
