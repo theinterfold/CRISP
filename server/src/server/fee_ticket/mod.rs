@@ -97,6 +97,9 @@ const MIN_TTL_SECONDS: u64 = 900;
 const NEGATIVE_ROUND_TTL: Duration = Duration::from_secs(60);
 /// The most refusals remembered. Past it the memory is cleared: an attacker cannot grow it.
 const NEGATIVE_ROUND_CAPACITY: usize = 4_096;
+/// Consecutive background passes that must see a disagreement of the count slots before the issuance
+/// is suspended.
+const SELF_CHECK_STREAK: u32 = 2;
 /// The least `FEE_INDEX_SLACK` the server starts with.
 const MIN_INDEX_SLACK: u32 = 8;
 const WEI_PER_FJ: u128 = 1_000_000_000_000_000_000;
@@ -1229,12 +1232,20 @@ impl FeeTicketService {
     }
 
     /// The check of the count slots in the background, against `FEE_SELFCHECK_E3_ID` when set, else
-    /// against the newest of `round_ids`, retried while the server's index fills and after a failed
-    /// read. Each tree is verified by the first round that has more than `FEE_INDEX_SLACK` leaves in it
-    /// (the census and the inputs may be verified by different rounds); the check ends when both are,
-    /// and says in the log which tree was verified, by which round, and which could not be. Only a
-    /// disagreement of the two counts is logged as an ALERT and suspends the issuance (until the
-    /// server is restarted); a read that fails is retried and suspends nothing.
+    /// against the newest of `round_ids`, in passes thirty seconds apart, retried while the server's index
+    /// fills and after a failed read. Each tree is verified by the first round that has more than
+    /// `FEE_INDEX_SLACK` leaves in it (the census and the inputs may be verified by different rounds); the
+    /// check ends when both are, and says in the log which tree was verified, by which round, and which
+    /// could not be.
+    ///
+    /// A disagreement of the two counts is logged as an ALERT and suspends the issuance (until the
+    /// server is restarted) only when **two consecutive passes** both see one: the census index is read
+    /// through a cache of a few seconds and the chain moves, so a pass can catch a burst that the next
+    /// one does not. A pass that sees no disagreement and compared something (it agreed, even on a tree
+    /// too small to verify) resets the streak. A pass that could only not read (`Unread`) neither counts
+    /// nor resets: disagreement, unread, disagreement is two consecutive disagreements, because nothing
+    /// was learned between them. A read that fails is retried and suspends nothing. The per-request
+    /// check (`index_of`) is not affected: it still answers 503 for any ticket whose own round disagrees.
     pub async fn run_self_check(self: Arc<Self>, round_ids: Vec<String>) {
         let mut candidates: Vec<U256> = round_ids
             .iter()
@@ -1247,10 +1258,14 @@ impl FeeTicketService {
         }
         let round = |e3_id: &U256| e3_id & ((U256::from(1) << 96usize) - U256::from(1));
         let mut verified = Verified::default();
+        let mut streak = 0u32;
         for _ in 0..40 {
+            let mut disagreement: Option<(U256, String)> = None;
+            let mut agreed = false;
             for e3_id in &candidates {
                 match self.check_slots(*e3_id).await {
                     Ok(found) => {
+                        agreed = true;
                         for (tree, newly) in [
                             ("census", found.census && !verified.census),
                             ("inputs", found.inputs && !verified.inputs),
@@ -1264,9 +1279,6 @@ impl FeeTicketService {
                         }
                         verified.census |= found.census;
                         verified.inputs |= found.inputs;
-                        if verified.both() {
-                            return;
-                        }
                     }
                     Err(SlotCheck::Unread(error)) => {
                         log::warn!(
@@ -1275,14 +1287,29 @@ impl FeeTicketService {
                         );
                     }
                     Err(SlotCheck::Disagree(message)) => {
-                        log::error!(
-                            "ALERT fee tickets: the count slots do not match the server's index of round {}: {message}; \
-                             tickets are suspended, check FEE_CENSUS_COUNT_SLOT and FEE_INPUT_COUNT_SLOT",
-                            round(e3_id)
-                        );
-                        self.degraded.store(true, Ordering::Relaxed);
-                        return;
+                        disagreement.get_or_insert((*e3_id, message));
                     }
+                }
+            }
+            if let Some((e3_id, message)) = disagreement {
+                streak += 1;
+                if streak >= SELF_CHECK_STREAK {
+                    log::error!(
+                        "ALERT fee tickets: the count slots do not match the server's index of round {}: {message}, on {streak} passes in a row; \
+                         tickets are suspended, check FEE_CENSUS_COUNT_SLOT and FEE_INPUT_COUNT_SLOT",
+                        round(&e3_id)
+                    );
+                    self.degraded.store(true, Ordering::Relaxed);
+                    return;
+                }
+                log::warn!(
+                    "Fee tickets: the count slots do not match the server's index of round {}: {message}; checking again before suspending the tickets",
+                    round(&e3_id)
+                );
+            } else if agreed {
+                streak = 0;
+                if verified.both() {
+                    return;
                 }
             }
             tokio::time::sleep(Duration::from_secs(30)).await;

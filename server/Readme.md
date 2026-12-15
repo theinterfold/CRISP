@@ -169,7 +169,7 @@ which tree was verified and which could not be (`the count slot of the inputs co
 background check takes the newest stored rounds and verifies each tree on the first round that has enough leaves
 in it (the census and the inputs may be verified by different rounds), logging each tree it verified and, if it
 ends (after twenty minutes) with one unverified, which; it logs an `ALERT` and
-suspends the issuance until the server is restarted on a *disagreement* only: a read that fails (the node, the
+suspends the issuance until the server is restarted on a *disagreement* only, and only when **two passes in a row** (thirty seconds apart) see one: the census index is read through a short cache and the chain moves, so a burst can show in one pass and not the next. A pass without a disagreement that compared something resets the count; a pass that could only not read neither counts nor resets, so disagreement, unread, disagreement is two in a row. (The per-ticket check is unchanged: a ticket whose round disagrees is a 503 at once.) Also: a read that fails (the node, the
 index) is retried and suspends nothing, and a census that was never read is unread, not empty. Set the slots right
 (`FEE_CENSUS_COUNT_SLOT`, `FEE_INPUT_COUNT_SLOT`) after every redeploy of `CrispAztec`.
 
