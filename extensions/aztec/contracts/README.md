@@ -146,7 +146,23 @@ inputs; its public-key commitment equals the round's committee key. That both ci
   they are private arguments of `cast`, hidden inside the zero-knowledge transaction proof. A verifier that publishes them needs
   the ZK flavour or the fold.
 - **One preset per deployment.** The two key hashes are fixed by the BFV preset (`insecure-64`, `secure-8192`);
-  `pnpm base-vk-hashes <preset>` in `../sdk` prints them.
+  `pnpm base-vk-hashes <preset>` in `../sdk` prints them. The command compiles the circuits for that preset and rewrites the tracked `circuits/lib/src/preset.nr`; restore it afterwards (`scripts/compile_circuits.sh insecure-64`, or `git restore circuits/lib/src/preset.nr`) so a later direct `compile:crisp` does not build the other preset. A round's preset is its `paramSet` on Interfold (`insecure-64` is set 4,
+  `secure-8192` set 3), so a deployment serves the rounds of one set: constructing the contract with the other preset's hashes makes
+  `cast` reject every ballot, after the voter has proved it. The hashes of the circuits published in `@crisp-e3/sdk` 0.29.0
+  (`noir-recursive-no-zk`; bb.js in Chrome and WebKit, bb.js in Node and the native Barretenberg of the mobile app all agree):
+
+  | Preset | `encryptionVkHash` | `crispVkHash` |
+  | --- | --- | --- |
+  | `insecure-64` | `0x0e3125146d5c11b54cd466942d48661d73cf3e4b987ab5c5c6cd8d736747805b` | `0x1bfc0bf296db462aa99f853566cadea70e63856f800d156616d1c52539a92a51` |
+  | `secure-8192` | `0x2d3310e93b6dbb75dce12dea382f47cac8b552cd26fe060390495c173bfeb28a` | `0x057ee1af2d57713a105f42ae78b645861ee996ff505fbfea8671407b4dce11d7` |
+
+  The L1 program pins the same set through `expectedParamsHash` = `keccak256(paramSetRegistry(paramSet))`: `0x4f4025982214c2149028270dccc0ad45c24c2441a3496cdf1a29f5d1e1b908c3` for set 3 (the same on the Ethereum mainnet Interfold and on Sepolia), `0x2898f8a9fbc317e2812695161febb2c738bf0548327f4805d0329c6f6bb3a844` for Sepolia's set 4.
+
+  Only the two base circuits depend on the preset. The proofs and keys have the same shape in both (115-field key, 410-field
+  proof, 3 and 10 public inputs), so `cast` is the same circuit; the staging pass (`core/circuits/staging_pass`) and the masks'
+  and votes' transactions do not depend on it either. What grows is the ciphertext the voter stages with the server: 1,316 bytes
+  for `insecure-64`, 368,666 bytes for `secure-8192`, under the server's 1 MiB cap on a staged object. Proving the two base
+  proofs takes about 30 s and 4 GiB natively (mobile app) and 25 to 40 s and 6 to 8 GB in a desktop browser.
 
 ## Deployment
 
