@@ -34,6 +34,17 @@ pub(in crate::server) struct Directory {
     pub indexed: Mutex<(Option<u32>, Option<u32>)>,
     /// How many reads of the index fail before they work.
     pub failing_reads: AtomicUsize,
+    /// What each background pass finds, one step per pass (the census is the first tree read): the
+    /// census index agrees with the node, disagrees with it, or cannot be read. Agrees once spent.
+    pub passes: Mutex<std::collections::VecDeque<Pass>>,
+}
+
+/// What one pass of the background check finds.
+#[derive(Clone, Copy)]
+pub enum Pass {
+    Agree,
+    Disagree,
+    Unread,
 }
 
 impl Directory {
@@ -45,6 +56,7 @@ impl Directory {
             tags: Mutex::default(),
             indexed: Mutex::default(),
             failing_reads: AtomicUsize::new(0),
+            passes: Mutex::default(),
         };
         directory.add(tag);
         directory
@@ -92,6 +104,14 @@ impl RoundDirectory for Directory {
                 self.failing_reads.store(failing - 1, Ordering::Relaxed);
             }
             eyre::bail!("the index is not readable");
+        }
+        if tree == Tree::Census {
+            let step = self.passes.lock().unwrap().pop_front();
+            match step {
+                Some(Pass::Disagree) => return Ok(Some(0)),
+                Some(Pass::Unread) => return Err(eyre::eyre!("the index is not readable")),
+                Some(Pass::Agree) | None => {}
+            }
         }
         let indexed = self.indexed.lock().unwrap();
         Ok(match tree {
@@ -1168,7 +1188,7 @@ async fn a_count_slot_that_disagrees_with_the_index_suspends_the_issuance() {
         .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_self_check_suspends_the_issuance_when_the_slots_do_not_match() {
     let directory = Arc::new(Directory::accepting(tag()));
     *directory.indexed.lock().unwrap() = (Some(40), Some(40));
@@ -1573,4 +1593,56 @@ async fn the_self_check_looks_on_for_a_tree_it_could_not_verify() {
         .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
         .await
         .unwrap();
+}
+
+/// The background check suspends the issuance only when two passes in a row see a disagreement: a burst
+/// that one pass catches (the census cache, the chain moving) must not latch it.
+#[tokio::test(start_paused = true)]
+async fn the_self_check_latches_only_on_two_disagreements_in_a_row() {
+    use Pass::{Agree, Disagree, Unread};
+    // The node says 40 leaves in both trees. A pass that `Agree`s finds the server's index at 40 too (and
+    // verifies both trees, which ends the check); `Disagree` finds the census index at 0.
+    let run = |script: Vec<Pass>| async move {
+        let directory = Arc::new(Directory::accepting(tag()));
+        *directory.indexed.lock().unwrap() = (Some(40), Some(40));
+        directory.passes.lock().unwrap().extend(script);
+        let mut service = shared(directory, None, 40, 40);
+        service.settings.index_slack = 8;
+        let service = Arc::new(service);
+        service
+            .clone()
+            .run_self_check(vec![ROUND.to_string()])
+            .await;
+        service.degraded.load(Ordering::Relaxed)
+    };
+    // One disagreement, then agreement: not latched.
+    assert!(!run(vec![Disagree, Agree]).await);
+    // Two in a row: latched.
+    assert!(run(vec![Disagree, Disagree]).await);
+    // An agreeing pass between two disagreements resets the streak.
+    assert!(!run(vec![Disagree, Agree, Disagree, Agree]).await);
+    // Disagreement, unread, disagreement: the unread pass learned nothing, so the two disagreements are
+    // consecutive, and latch.
+    assert!(run(vec![Disagree, Unread, Disagree]).await);
+    // An unread pass does not reset the streak either way: disagreement, unread, agreement, disagreement.
+    assert!(!run(vec![Disagree, Unread, Agree, Disagree, Agree]).await);
+    // An unread pass alone never latches.
+    assert!(!run(vec![Unread, Unread, Agree]).await);
+    // A disagreement on the very first pass is only a warning while the next pass agrees; with nothing
+    // else to learn, a persistent one latches on the second.
+    assert!(run(vec![Disagree, Disagree, Agree]).await);
+
+    // The per-request check is unchanged: a ticket whose own round disagrees is a 503 at once, with
+    // nothing latched.
+    let directory = Arc::new(Directory::accepting(tag()));
+    *directory.indexed.lock().unwrap() = (None, Some(50));
+    let mut service = shared(directory, None, 0, 0);
+    service.settings.index_slack = 8;
+    let refused = failure(
+        service
+            .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
+            .await,
+    );
+    assert!(refused.starts_with("503:"), "{refused}");
+    assert!(!service.degraded.load(Ordering::Relaxed));
 }
