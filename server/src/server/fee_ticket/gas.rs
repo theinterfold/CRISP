@@ -15,7 +15,9 @@
 //! - `cast`: `794 684 + 275 580` for the first hash and `270 834` for each further one, `h` the
 //!   trailing one bits of the input index (`lazy_insert`).
 //!
-//! Both are bounded above by `800 000 + 276 000·h`, which is then given a 20 % margin. At the worst
+//! Both are bounded above by `800 000 + 276 000·h`, which is then given a 20 % margin. A registration
+//! adds `33 140` for each zero bit of its index below the tree's depth: those are the `lean_insert`
+//! SSTOREs that write a new node, and the fit above is silent about them. At the worst
 //! index (`h = 16`) that is 6.26 M, under the policy's 6.5 M. The DA gas is 832 (register) or 928
 //! (cast) at index zero, `+64` for each zero bit of a register index below the tree's depth, and
 //! `+64` for the ticket's nullifier.
@@ -31,6 +33,8 @@ use super::chain::{Policy, Tree};
 const DEPTH: u32 = 16;
 const FIXED_L2: u64 = 800_000;
 const PER_HASH_L2: u64 = 276_000;
+/// L2 gas of a registration for each zero bit of the census index below the depth (an SSTORE of a new node).
+const PER_ZERO_BIT_L2: u64 = 33_140;
 /// The model's margin, in percent.
 const MARGIN_PERCENT: u64 = 20;
 const FIXED_DA: u64 = 1_200;
@@ -53,17 +57,30 @@ fn zero_bits(index: u32) -> u32 {
     DEPTH - (index & 0xffff).count_ones()
 }
 
+/// The L2 gas of an action that adds a leaf at `index`, before the margin.
+fn l2_model(tree: Tree, index: u32) -> u64 {
+    let hashes = u64::from(hashes(tree, index));
+    let stores = match tree {
+        Tree::Census => PER_ZERO_BIT_L2 * u64::from(zero_bits(index)),
+        Tree::Inputs => 0,
+    };
+    FIXED_L2 + PER_HASH_L2 * hashes + stores
+}
+
 /// The limits of an action that adds a leaf at `index` or at any of the next `slack` indices,
 /// within the policy.
 pub fn limits(tree: Tree, index: u32, slack: u32, policy: &Policy) -> Limits {
     let window = index..=index.saturating_add(slack).min((1 << DEPTH) - 1).max(index);
-    let hashes = window
+    // The hashes and the stores move together in a registration, so the dearest index is the one with
+    // the dearest total, not the maximum of each.
+    let l2 = window
         .clone()
-        .map(|index| hashes(tree, index))
+        .map(|index| l2_model(tree, index))
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        * (100 + MARGIN_PERCENT)
+        / 100;
     let zeros = window.map(zero_bits).max().unwrap_or(0);
-    let l2 = (FIXED_L2 + PER_HASH_L2 * u64::from(hashes)) * (100 + MARGIN_PERCENT) / 100;
     let da = match tree {
         Tree::Census => FIXED_DA + PER_ZERO_BIT_DA * u64::from(zeros),
         Tree::Inputs => FIXED_DA,
@@ -96,7 +113,7 @@ mod tests {
             );
         }
         // A cheap action asks for little, the worst for the model's maximum under the policy.
-        assert_eq!(limits(Tree::Census, 0, 0, &policy).l2_gas, 960_000);
+        assert_eq!(limits(Tree::Census, 0, 0, &policy).l2_gas, 1_596_288);
         assert_eq!(limits(Tree::Census, 65_535, 0, &policy).l2_gas, 6_259_200);
         assert_eq!(limits(Tree::Inputs, 0, 0, &policy).l2_gas, 960_000);
     }
@@ -114,6 +131,64 @@ mod tests {
         assert_eq!(limits(Tree::Census, 65_535, 0, &wide).da_gas, 1_200);
         assert_eq!(limits(Tree::Census, 0, 0, &wide).da_gas, 1_200 + 16 * 64);
         assert_eq!(limits(Tree::Inputs, 7, 0, &wide).da_gas, 1_200);
+    }
+
+    /// A registration pays for its hashes and for the nodes it stores: the model at the indices around
+    /// the middle of the tree, where both change at once, and at the full one.
+    #[test]
+    fn a_registration_is_priced_by_its_hashes_and_its_stores() {
+        let policy = policy();
+        let census = |index| limits(Tree::Census, index, 0, &policy).l2_gas;
+        // (index, bits set, bits clear below the depth)
+        for (index, set, clear) in [
+            (32_768u32, 1u64, 15u64),
+            (32_767, 15, 1),
+            (32_769, 2, 14),
+            (32_771, 3, 13),
+            (65_535, 16, 0),
+        ] {
+            let model = 800_000 + 276_000 * set + 33_140 * clear;
+            assert_eq!(census(index), model * 12 / 10, "index {index}");
+        }
+        // 32 768 sets one bit and stores fifteen nodes: dearer than its hashes alone.
+        assert_eq!(census(32_768), (800_000 + 276_000 + 15 * 33_140) * 12 / 10);
+        assert!(census(32_768) > (800_000 + 276_000) * 12 / 10);
+        // The neighbours below and above, and the full tree, in the order of what they cost.
+        assert!(census(32_767) > census(32_771) && census(32_771) > census(32_769));
+        assert!(census(65_535) > census(32_767));
+        // None of them goes past the policy.
+        for index in [0u32, 1, 32_767, 32_768, 65_535] {
+            assert!(census(index) <= policy.max_l2_gas);
+        }
+        // The DA gas follows the clear bits.
+        assert_eq!(
+            limits(Tree::Census, 32_768, 0, &policy).da_gas,
+            1_200 + 15 * 64
+        );
+        assert_eq!(limits(Tree::Census, 32_767, 0, &policy).da_gas, 1_200 + 64);
+    }
+
+    /// A cast hashes up the carries of its index: priced by its trailing ones, extremes included.
+    #[test]
+    fn a_cast_is_priced_by_its_trailing_ones() {
+        let policy = policy();
+        let cast = |index| limits(Tree::Inputs, index, 0, &policy).l2_gas;
+        for (index, ones) in [
+            (0u32, 0u64),
+            (1, 1),
+            (2, 0),
+            (3, 2),
+            (32_767, 15),
+            (32_768, 0),
+            (65_535, 16),
+        ] {
+            assert_eq!(
+                cast(index),
+                (800_000 + 276_000 * ones) * 12 / 10,
+                "index {index}"
+            );
+        }
+        assert_eq!(limits(Tree::Inputs, 65_535, 0, &policy).da_gas, 1_200);
     }
 
     /// An index near a carry costs more a few leaves on: the limits cover the leaves added meanwhile.

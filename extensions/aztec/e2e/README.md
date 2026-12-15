@@ -31,7 +31,7 @@ and the result of the round (tally, every transaction hash) in `.work/report.jso
 ## `CrispFpc` tools
 
 - `pnpm fpc <command>`: operate a `CrispFpc` on a live network (testnet): deploy, fund, policy, admin handover, `prove`, `costs`
-  (`src/fpc.ts`; the runbook is `../contracts/crisp_fpc/README.md`). The ticket key and the admin key live in **separate** state files.
+  (`src/fpc.ts`; the runbook is `../contracts/crisp_fpc/README.md`). The admin key lives in its own state file, apart from the ops state. The ops state's ticket key is a **testnet-only** key for the ops proofs (`prove`, `ticket`) and the testnet policy: on a mainnet node `fpc init` makes none, every command refuses a state file that holds one, and `ticket` / `prove` / `deploy` / `set-policy` sign and send nothing there. The mainnet ticket key lives only on the CRISP server.
 - `pnpm fpc:local`: the ticket rules end to end on a local network (`aztec start --local-network`): a valid ticket sponsors a transaction
   and the FPC is debited the receipt's fee; the same ticket, an expired one, a foreign signature, a teardown allowance and gas above the
   cap are refused; a transaction whose app call reverts in public is included, paid by the FPC, and spends its ticket. It deploys its own

@@ -36,6 +36,7 @@ use super::{
 };
 use alloy::primitives::{B256, U256};
 use async_trait::async_trait;
+use sha2::Digest;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -200,12 +201,23 @@ impl Capsule {
         self.tail(4)
     }
     /// The unique identifier of the document, scoped to the domain and the round.
-    fn scoped_nullifier(&self) -> U256 {
+    pub(super) fn scoped_nullifier(&self) -> U256 {
         self.tail(3)
     }
     fn verification_method(&self) -> U256 {
         self.tail(1)
     }
+}
+
+/// What `emit_uniqueness_nullifier` pushes for a document, siloed by `CrispAztec`: the nullifier
+/// that its registration puts in the tree (`Poseidon2(UNIQUENESS_NULLIFIER_DOMAIN, identifier)`).
+/// A document whose nullifier is there has registered in the round, and the contract refuses it again.
+pub fn registration_nullifier(crisp: U256, identifier: U256) -> U256 {
+    // `sha256_to_field("ZKPASSPORT::AZTEC::UNIQUENESS_NULLIFIER")`: SHA-256 without its last byte.
+    let domain = U256::from_be_slice(&sha2::Sha256::digest(
+        b"ZKPASSPORT::AZTEC::UNIQUENESS_NULLIFIER",
+    )) >> 8;
+    super::ticket::siloed_nullifier(crisp, poseidon2::hash(&[domain, identifier]))
 }
 
 /// The commitment of the age rule: `Poseidon2([PROOF_TYPE_AGE, 2, min, max])`.
@@ -658,6 +670,15 @@ pub(super) mod tests {
             "{found:?}"
         );
         assert!(found.contains(&age_commitment(18)), "{found:?}");
+    }
+
+    #[test]
+    fn a_documents_registration_nullifier_is_the_contracts() {
+        // From `poseidon2Hash` / `poseidon2HashWithSeparator` of `@aztec-labs/foundation`.
+        assert_eq!(
+            registration_nullifier(U256::from(0xc415), U256::from(0x77)),
+            uint!(0x27e0445a1af2a17784471fdff17d78db41c0c8b2a113ec7acaa307a926caddbd_U256)
+        );
     }
 
     #[test]

@@ -91,6 +91,16 @@ impl ChainView {
         }
     }
 
+    /// `CrispAztec`, whose nullifiers a registration pushes.
+    pub fn crisp(&self) -> U256 {
+        self.crisp
+    }
+
+    /// Whether a siloed nullifier is in the nullifier tree.
+    pub async fn nullifier_exists(&self, nullifier: U256) -> eyre::Result<bool> {
+        self.storage.nullifier_exists(nullifier).await
+    }
+
     /// The leaves a round's tree holds: the index the next action adds at.
     pub async fn next_index(&self, tree: Tree, round_id: U256) -> eyre::Result<u32> {
         let base = match tree {
@@ -284,5 +294,21 @@ pub(super) mod tests {
             .await
             .unwrap();
         println!("round {round}: census {census}, inputs {inputs}");
+    }
+
+    /// The node's nullifier tree against a nullifier of a real transaction (`FEE_TEST_NULLIFIER`, siloed:
+    /// one a ticket spent) and one that is not there.
+    #[tokio::test]
+    #[ignore = "reads the Aztec testnet"]
+    async fn the_node_knows_a_spent_nullifier() {
+        use crate::server::fee_ticket::registry::NodeStorage;
+        let url =
+            std::env::var("AZTEC_NODE_URL").expect("AZTEC_NODE_URL names an Aztec testnet node");
+        let spent = std::env::var("FEE_TEST_NULLIFIER")
+            .expect("FEE_TEST_NULLIFIER is a siloed nullifier on chain");
+        let node = NodeStorage::new(url).unwrap();
+        let spent = U256::from_str_radix(spent.trim_start_matches("0x"), 16).unwrap();
+        assert!(node.nullifier_exists(spent).await.unwrap());
+        assert!(!node.nullifier_exists(spent + U256::from(1)).await.unwrap());
     }
 }

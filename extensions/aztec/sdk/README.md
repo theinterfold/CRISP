@@ -56,7 +56,7 @@ contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` 
 - **`CrispFpc` tickets.** `connectAztec(url, { fpc: { address, getTicket } })` pays through a `CrispFpc`; `getTicket(account)` returns a
   single-use ticket **for that account** and is called once per transaction: the payment method caches it for the simulation and the send
   (`CrispFpcFeePaymentMethod`), and `RoundClient` drops it after every send (`session.ticketSpent()`; a send spends the ticket even when the
-  transaction reverts). Apps do not sign tickets: the CRISP server issues them against a credential (`requestFeeTicket(serverUrl, request)`:
+  transaction reverts). Apps do not sign tickets, and neither does any tool of this repo on mainnet (the ticket key lives only on the CRISP server; `pnpm fpc` holds a testnet-only key): the CRISP server issues them against a credential (`requestFeeTicket(serverUrl, request)`:
   `{ kind: 'cast', e3Id, tag, account }` with the staging-pass tag of an accepted staging, or `{ kind: 'register', e3Id, proof, account }` with the
   ZKPassport proof the registration carries). Use a **fresh throwaway account for every sponsored transaction** (`connectAztec` without `account`):
   the ticket binds the account, and one account across transactions links them. `roundedExpiry(now, ttl)` is the 10-minute-rounded expiry the

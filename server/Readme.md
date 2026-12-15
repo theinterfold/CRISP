@@ -140,18 +140,35 @@ fee payer's policy (`CrispFpc`'s `policy`, read through the node and kept for fi
 measured on the live testnet (`../extensions/aztec/contracts/crisp_fpc/README.md`, "Sizing"): a registration
 costs `787 793 + 271 251·h` L2 gas with `h` the one bits of the census index, a cast `794 684 + 275 580 +
 270 834·(h − 1)` with `h` the trailing ones of the input index. The server signs `(800 000 + 276 000·h) × 1.2`,
-which bounds both, for the dearest index among the next `FEE_INDEX_SLACK` (default 32) leaves, because
-others add leaves between the issue and the inclusion and a transaction that finds more hashes than the limit
-covers runs out of gas in its public part (it is still paid for, and its ticket is spent). DA gas is `1 200 +
-64` per zero bit of the census index for a registration, `1 200` for a cast. An empty tree costs 0.96 M L2 gas, the
-last leaf of a 65 536-voter round 6.26 M.
+which bounds both, and a registration adds `33 140` L2 gas for each zero bit of its census index below the
+tree's depth (the `lean_insert` stores of new nodes). The limit covers the dearest *total* among the next
+`FEE_INDEX_SLACK` leaves (default 32, at least 8: the server refuses to start with less), because others add
+leaves between the issue and the inclusion and a transaction that finds more than the limit covers runs out of gas
+in its public part (it is still paid for, and its ticket is spent). DA gas is `1 200 + 64` per zero bit of the
+census index for a registration, `1 200` for a cast. An empty input tree costs 0.96 M L2 gas, an empty census
+1.6 M, the last leaf of a 65 536-voter round 6.26 M. A test pins the model at census indices 32 767, 32 768, 32 769,
+32 771 and 65 535 and at the extremes of a cast.
+
+**The counts are checked twice.** The index a ticket is sized by is the larger of two counts: the node's
+(`census_count` / `input_count` read at their storage slots) and the server's own (the census from the
+`MEMBER_REGISTERED` logs, read with their unproven tail, and the inputs the ingest has paired, which follow the
+proven blocks). The slots belong to the deployed contract version and can move with a new one, in which case a
+slot reads too little and tickets would be sized too small, so: a request is refused with a 503, and an
+`ALERT fee tickets: round <id>` line is logged (the round only, no credential), when the two disagree by more than
+the slack: the census either way, the inputs when the index is *ahead* of the node (the index may lag a whole
+epoch behind it, which is not a disagreement). At startup the server also compares them on a known round: with
+`FEE_SELFCHECK_E3_ID` set the round must have leaves and **the start is refused** if the counts disagree; without
+it a background check takes the newest stored round that has leaves once the index has it (it retries for twenty
+minutes), logs an `ALERT` on a disagreement and suspends the issuance until the server is restarted. Set the
+slots right (`FEE_CENSUS_COUNT_SLOT`, `FEE_INPUT_COUNT_SLOT`) after every redeploy of `CrispAztec`.
 
 **`kind: cast`** (a vote, a re-vote or a mask). The `tag` is the one-time tag of a staging pass this
 server accepted for the round (`POST /voting/remote-input`: the proof verified and the tag was taken). A
 pass proves, without revealing the slot, that its sender holds the key of some registered slot, and a slot key
 has `STAGING_MAX_REQUESTS_PER_SLOT` passes a round, so a tag is a credential that costs a registration. A tag
-gets **one ticket**, and another only when the last one has **expired** and the input it staged is **not
-committed** (`FEE_REISSUES_PER_PASS`, default 2, at most). "Committed" is what the server's ingest has read:
+gets **one ticket**, and another only when the last one has **expired**, was **not used** (its nullifier, which the
+ledger keeps, is not in the node's nullifier tree) and the input it staged is **not committed**
+(`FEE_REISSUES_PER_PASS`, default 2, at most). "Committed" is what the server's ingest has read:
 it follows the proven blocks of the node, so it lags a cast by an epoch. The round must still take inputs, and
 a round that accepts mock documents gets cast tickets only with `FEE_ALLOW_MOCK_DOCUMENTS=true` and never on
 Ethereum mainnet (the census of such a round is free, so its passes prove nothing about a person).
@@ -194,9 +211,11 @@ first, and refuses the first failure with a 403 (a malformed capsule is a 400):
 The registry is read through `AZTEC_NODE_URL` (`node_getPublicStorageAt`) from the newest block: its
 values are `DelayedPublicMutable`s, read as the contract reads them (`pre` before the change's timestamp,
 `post` from it), and cached for a minute (at most 1 024 values: a caller naming roots that do not exist cannot
-grow it). A document gets **one ticket** a round, and one more once it expired (`FEE_REISSUES_PER_IDENTIFIER`,
-default 1), counted under its scoped nullifier, which is the document's identifier for this round and reveals
-nothing across rounds. The cap is the document's, not the account's: a throwaway account does not renew it.
+grow it). A document gets **one ticket** a round, and one more once it expired and was not used
+(`FEE_REISSUES_PER_IDENTIFIER`, default 1), and not when its uniqueness nullifier (`Poseidon2(UNIQUENESS_NULLIFIER_DOMAIN,
+identifier)` silo'd by `CrispAztec`) is already on chain: the document registered, the contract would refuse it
+and the ticket would pay for nothing. The ticket is counted under the document's scoped nullifier, which is its
+identifier for this round and reveals nothing across rounds. The cap is the document's, not the account's: a throwaway account does not renew it.
 
 *What this does not verify.* The contract's minimum circuits release (`zkpassport_version`; the
 registry's enabled releases decide which keys exist); whether the document's nullifier is already
@@ -218,13 +237,19 @@ can count at the prices it expects rather than at the cap. `FEE_ROUND_BUDGET_FJ`
 round's tickets and `FEE_DAILY_BUDGET_FJ` those of one UTC day across rounds, each a decimal number of whole
 Fee Juice (`300`, `12.5`) and both required; at the limit the route answers 429. The server **refuses to
 start** if either cannot cover one ticket at the policy's ceiling. A share of each round's budget,
-`FEE_RESERVED_SHARE_PERCENT` (default 30), is kept for registrations and first ballots (a first ballot is the
-first input of its slot, which the staging pass records): masks and re-votes stop at the rest, so they cannot
-starve the people who still have to join and vote. The budget is the operator's cap on what the FPC can lose to
+`FEE_RESERVED_SHARE_PERCENT` (default 30), is kept for **registrations alone**: every cast stops at the rest. It
+is not for first ballots, because a mask looks like one (the slot is public, the sender is not), so a mask could
+claim it; what the reserve protects is the people who still have to join. The budget is the operator's cap on what the FPC can lose to
 this issuer. Size it from the round, in Fee Juice: roughly `registrations × the cost of a registration + voters
 × the cost of a cast`, plus margin for masks and re-issues, at most; a ticket counts what it *can* cost, not what
 the transaction does cost, so the real spend is lower. The counters live in the server database (`fee-ticket-*`
-trees) and survive restarts. A spent budget is logged at `warn` once per round and day (`Fee ticket budget
+trees) and survive restarts. For a credential the ledger keeps how many tickets it has had, when the last
+expires and **the nullifier that last ticket spends** (Poseidon2 of the ticket id, silo'd by the fee payer): a
+hash of the id, which is all that is needed to ask the chain whether it was used, and not the id itself. The
+issuer can therefore see, for a pass tag or a document, whether and when its ticket was spent. The staging
+request already tells it the slot and the ciphertext hash, and the registration proof the document's
+identifier, so it learns no new pair from this, but it is one more thing in the database: protect it like the
+staging tags. A spent budget is logged at `warn` once per round and day (`Fee ticket budget
 spent`): alert on it. The counters of a round are dropped with its staging tags, and day counters after 30 days.
 
 **Single instance.** The staging tags, the ticket counters and the budgets are sled trees in one process's
@@ -264,12 +289,13 @@ bodies that fit it.
 | `FEE_FPC_ADDRESS` | the `CrispFpc`, a 32-byte Aztec address |
 | `FEE_L1_CHAIN_ID`, `FEE_ROLLUP_VERSION` | the L1 chain the network settles on and its rollup version (`node.getChainId()`, `node.getVersion()`): 11155111 and 679261766 on the Aztec testnet. A mismatch makes every ticket invalid |
 | `FEE_ROUND_BUDGET_FJ`, `FEE_DAILY_BUDGET_FJ` | the hard budgets, in whole Fee Juice (`300`, `12.5`). Required; each must cover one ticket at the policy's ceiling |
-| `FEE_RESERVED_SHARE_PERCENT` | the part of a round budget kept for registrations and first ballots, default `30` (1 to 90) |
+| `FEE_RESERVED_SHARE_PERCENT` | the part of a round budget kept for registrations alone, default `30` (1 to 90) |
 | `FEE_MAX_FEE_PER_L2_GAS`, `FEE_MAX_FEE_PER_DA_GAS` | wei per unit of gas to count a ticket at; default: the fee payer's policy's caps |
 | `FEE_REISSUES_PER_PASS` | tickets a pass tag may have after its first, default `2` |
 | `FEE_REISSUES_PER_IDENTIFIER` | tickets a document may have after its first, default `1` |
 | `FEE_CENSUS_COUNT_SLOT`, `FEE_INPUT_COUNT_SLOT` | the storage slots of `CrispAztec`'s `census_count` and `input_count`, which the issuer reads to size a ticket. They follow the layout of the **deployed** version (`STORAGE_LAYOUT_CrispAztec` in its compiled artifact, `contracts/target/crisp_aztec-CrispAztec.json`); defaults `22` and `26`, those of the contract as it stands. A deployment from an older version has others (the Aztec testnet one of December: `21` and `25`): check them against a round with leaves before issuing |
-| `FEE_INDEX_SLACK` | leaves a tree may gain between a ticket's issue and its use, which its gas limits cover, default `32`. Larger is safer for a busy round and dearer |
+| `FEE_INDEX_SLACK` | leaves a tree may gain between a ticket's issue and its use, which its gas limits cover, default `32`, at least `8`. Larger is safer for a busy round and dearer; it is also the tolerance when the node's count and the server's index are compared |
+| `FEE_SELFCHECK_E3_ID` | a round (decimal) with leaves in its trees to check the count slots against at startup; the start is refused if they disagree. Optional, see above |
 | `FEE_VERIFY_SLOTS` | registration proofs verified at once, default `4` (a bucket holds at most half) |
 | `FEE_TICKET_TTL_SECONDS` | default `1500`; between 900 and 21600 |
 | `FEE_ZKPASSPORT_DOMAIN` | the deployment's ZKPassport domain: a hostname (`example.com`) or the `0x` hash `CrispAztec` holds. Without it, no registration tickets. `PROGRAM_KIND=aztec` only |

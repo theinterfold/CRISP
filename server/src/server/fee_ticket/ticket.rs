@@ -14,7 +14,7 @@
 //! verifies a bare secp256k1 signature, so the signature is `r ‖ s` with `s` in the lower half of
 //! the curve order and no recovery byte.
 
-use super::poseidon2::FIELD_MODULUS;
+use super::poseidon2::{self, FIELD_MODULUS};
 use alloy::{
     primitives::{uint, B256, U256},
     signers::{local::PrivateKeySigner, SignerSync},
@@ -23,6 +23,23 @@ use sha2::{Digest, Sha256};
 
 /// `"crisp-fpc-ticket-v2"` as a big-endian integer: the first word of the preimage.
 pub const TICKET_TAG: U256 = uint!(0x63726973702d6670632d7469636b65742d7632_U256);
+
+/// Domain of the nullifier that marks a ticket spent (`TICKET_NULLIFIER_DOMAIN` of `ticket.nr`).
+const TICKET_NULLIFIER_DOMAIN: U256 = uint!(0x63726973702d6670632d6e756c6c_U256);
+/// `DOM_SEP__SILOED_NULLIFIER` of the Aztec protocol circuits.
+const SILOED_NULLIFIER_SEPARATOR: u32 = 57_496_191;
+
+/// What the kernel makes of a nullifier a contract pushes: it is siloed by the contract's address,
+/// and the siloed value is what the nullifier tree holds.
+pub fn siloed_nullifier(contract: U256, nullifier: U256) -> U256 {
+    poseidon2::hash_with_separator(&[contract, nullifier], SILOED_NULLIFIER_SEPARATOR)
+}
+
+/// The nullifier in the tree of the transaction that spends ticket `ticket_id` at the fee payer `fpc`
+/// (`ticket_nullifier` of `ticket.nr`, siloed): the issuer checks it to learn whether a ticket was used.
+pub fn spent_ticket_nullifier(fpc: U256, ticket_id: U256) -> U256 {
+    siloed_nullifier(fpc, poseidon2::hash(&[TICKET_NULLIFIER_DOMAIN, ticket_id]))
+}
 
 /// Tickets expire on these boundaries, in seconds: a precise `expires_at` would single out one
 /// transaction among the others of the pool.
@@ -193,6 +210,20 @@ mod tests {
         assert_eq!(
             pinned().digest(),
             b256!("0xa606952396760cd99485ffd5c3d2b3c2451b404377283c6b4126738ab7c9b6a2")
+        );
+    }
+
+    /// Values of `poseidon2Hash` / `poseidon2HashWithSeparator` of `@aztec-labs/foundation` for ticket
+    /// id 0x33 at the fee payer 0x1111.
+    #[test]
+    fn the_spent_ticket_nullifier_is_what_the_contract_pushes() {
+        assert_eq!(
+            spent_ticket_nullifier(U256::from(0x1111), U256::from(0x33)),
+            uint!(0x0552878ccd5078b7994ce55039849075cd510740b24aee7be6a32cb5772d33fe_U256)
+        );
+        assert_ne!(
+            spent_ticket_nullifier(U256::from(0x1112), U256::from(0x33)),
+            spent_ticket_nullifier(U256::from(0x1111), U256::from(0x33))
         );
     }
 

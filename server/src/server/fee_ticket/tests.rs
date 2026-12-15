@@ -5,9 +5,11 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
 use super::{
-    chain::tests::{chain, policy as chain_policy, ROUND_ID},
+    chain::tests::{chain, policy as chain_policy, CRISP, ROUND_ID},
     passport::{
-        tests::{gate, policy, terms, FIXTURE, FIXTURE_ACCOUNT, FIXTURE_DATE, FIXTURE_ROLLUP},
+        tests::{
+            fixture, gate, policy, terms, FIXTURE, FIXTURE_ACCOUNT, FIXTURE_DATE, FIXTURE_ROLLUP,
+        },
         Verdict,
     },
     *,
@@ -27,6 +29,8 @@ pub(in crate::server) struct Directory {
     pub open: bool,
     pub allow_mock_documents: bool,
     pub tags: Mutex<HashMap<(U256, B256), TagFacts>>,
+    /// What the server's own index holds: the census size and the next input index.
+    pub indexed: Mutex<(Option<u32>, Option<u32>)>,
 }
 
 impl Directory {
@@ -36,19 +40,17 @@ impl Directory {
             open: true,
             allow_mock_documents: false,
             tags: Mutex::default(),
+            indexed: Mutex::default(),
         };
-        directory.add(tag, true);
+        directory.add(tag);
         directory
     }
 
-    pub fn add(&self, tag: B256, first_ballot: bool) {
-        self.tags.lock().unwrap().insert(
-            (U256::from(ROUND), tag),
-            TagFacts {
-                first_ballot,
-                committed: false,
-            },
-        );
+    pub fn add(&self, tag: B256) {
+        self.tags
+            .lock()
+            .unwrap()
+            .insert((U256::from(ROUND), tag), TagFacts { committed: false });
     }
 
     pub fn commit(&self, tag: B256) {
@@ -78,6 +80,14 @@ impl RoundDirectory for Directory {
     async fn staging_tag(&self, e3_id: U256, tag: B256) -> eyre::Result<Option<TagFacts>> {
         Ok(self.tags.lock().unwrap().get(&(e3_id, tag)).copied())
     }
+
+    async fn indexed_count(&self, tree: Tree, _: U256) -> eyre::Result<Option<u32>> {
+        let indexed = self.indexed.lock().unwrap();
+        Ok(match tree {
+            Tree::Census => indexed.0,
+            Tree::Inputs => indexed.1,
+        })
+    }
 }
 
 /// The settings of the tests: a round budget of 30 Fee Juice, a day of 300, a third kept back, no slack.
@@ -93,6 +103,7 @@ pub(in crate::server) fn settings() -> FeeSettings {
         reissues_per_pass: 2,
         reissues_per_identifier: 1,
         index_slack: 0,
+        selfcheck: None,
         verify_slots: 4,
         count_slots: (22, 26),
         fee_override: (None, None),
@@ -126,14 +137,26 @@ fn shared(
     census: u32,
     inputs: u32,
 ) -> FeeTicketService {
-    FeeTicketService::new(
+    built(directory, passport, census, inputs).0
+}
+
+/// A service, and the node storage it reads, for a test that puts nullifiers on chain.
+fn built(
+    directory: Arc<Directory>,
+    passport: Option<PassportGate>,
+    census: u32,
+    inputs: u32,
+) -> (FeeTicketService, Arc<registry::tests::MemoryStorage>) {
+    let (storage, chain) = chain(chain_policy(), census, inputs, (None, None));
+    let service = FeeTicketService::new(
         settings(),
         TicketSigner::new(PrivateKeySigner::random()),
         ledger(),
         directory,
-        chain(chain_policy(), census, inputs, (None, None)).1,
+        chain,
         passport,
-    )
+    );
+    (service, storage)
 }
 
 /// A service whose round accepts the pass `tag()`, for the tests of other modules.
@@ -290,9 +313,10 @@ async fn a_registration_is_sized_by_the_census() {
         .issue_at(FIXTURE_DATE + 100, CALLER, &register_body(FIXTURE_ACCOUNT))
         .await
         .unwrap();
+    // Three bits set, thirteen clear: the hashes and the stores of the lean insert.
     assert_eq!(
         ticket.max_l2_gas,
-        ((800_000 + 3 * 276_000) * 12 / 10).to_string()
+        ((800_000 + 3 * 276_000 + 13 * 33_140) * 12 / 10).to_string()
     );
     assert_eq!(ticket.max_da_gas, (1_200 + 13 * 64).to_string());
 }
@@ -380,7 +404,7 @@ async fn a_pass_gets_one_ticket_and_another_only_after_it_expired_unused() {
 
     // A pass whose input was committed needs none, expired ticket or not.
     let other = B256::repeat_byte(9);
-    directory.add(other, true);
+    directory.add(other);
     let body = cast_body(other, &account());
     service.issue_at(NOW, CALLER, &body).await.unwrap();
     directory.commit(other);
@@ -423,9 +447,10 @@ async fn the_round_and_the_day_have_hard_budgets_in_fee_juice() {
     // 30 of them fit 10 tickets of the priority class.
     let directory = Arc::new(Directory::accepting(tag()));
     for byte in 1..=11u8 {
-        directory.add(B256::repeat_byte(byte), true);
+        directory.add(B256::repeat_byte(byte));
     }
-    let service = shared(directory, None, 0, 0);
+    let mut service = shared(directory, None, 0, 0);
+    service.settings.reserved_percent = 1;
     for byte in 1..=10u8 {
         service
             .issue_at(NOW, CALLER, &cast_body(B256::repeat_byte(byte), &account()))
@@ -444,7 +469,7 @@ async fn the_round_and_the_day_have_hard_budgets_in_fee_juice() {
 
     // The day: every round shares it, and it renews at midnight UTC.
     let directory = Arc::new(Directory::accepting(tag()));
-    directory.add(B256::repeat_byte(3), true);
+    directory.add(B256::repeat_byte(3));
     let mut service = shared(directory, None, 0, 0);
     service.settings.daily_budget = 3 * FJ;
     service
@@ -458,26 +483,31 @@ async fn the_round_and_the_day_have_hard_budgets_in_fee_juice() {
     service.issue_at(tomorrow, CALLER, &other).await.unwrap();
 }
 
-/// Masks and re-votes cannot spend what is kept for registrations and first ballots.
+/// What is kept back of a round's budget is for registrations alone: a mask looks like a first
+/// ballot, so no cast can use it, whatever the slot.
 #[tokio::test]
-async fn masks_cannot_use_the_share_kept_for_registrations_and_first_ballots() {
-    let directory = Arc::new(Directory::accepting(tag()));
+async fn only_registrations_can_use_the_share_kept_back() {
+    let directory = Arc::new(Directory {
+        terms: Some(terms()),
+        ..Directory::accepting(tag())
+    });
     for byte in 1..=12u8 {
-        directory.add(B256::repeat_byte(byte), false);
+        directory.add(B256::repeat_byte(byte));
     }
-    for byte in 13..=14u8 {
-        directory.add(B256::repeat_byte(byte), true);
-    }
-    let service = shared(directory, None, 0, 0);
+    let service = shared(directory, Some(gate(Verdict::Valid, policy())), 0, 0);
     let ask = |byte: u8| {
         let service = &service;
         async move {
             service
-                .issue_at(NOW, CALLER, &cast_body(B256::repeat_byte(byte), &account()))
+                .issue_at(
+                    FIXTURE_DATE + 100,
+                    CALLER,
+                    &cast_body(B256::repeat_byte(byte), &account()),
+                )
                 .await
         }
     };
-    // 70 % of 30 Fee Juice is 21: seven tickets of 2.88.
+    // 70 % of 30 Fee Juice is 21: seven casts of 2.88.
     for byte in 1..=7 {
         ask(byte).await.unwrap();
     }
@@ -489,13 +519,15 @@ async fn masks_cannot_use_the_share_kept_for_registrations_and_first_ballots() {
     assert_eq!(
         service
             .ledger
-            .issued(U256::from(ROUND), Credential::Pass(B256::repeat_byte(8)))
+            .last(U256::from(ROUND), Credential::Pass(B256::repeat_byte(8)))
             .unwrap(),
         None
     );
-    // The rest is for first ballots: three more fit before the round is full.
-    ask(13).await.unwrap();
-    ask(14).await.unwrap();
+    // The rest is for a registration, which costs 4.79 Fee Juice and still fits.
+    service
+        .issue_at(FIXTURE_DATE + 100, CALLER, &register_body(FIXTURE_ACCOUNT))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -687,7 +719,7 @@ async fn a_registration_proof_is_checked_before_a_ticket_is_signed() {
 async fn a_spent_budget_stops_registrations_before_the_proof_is_checked() {
     let mut service = registering(Verdict::Valid);
     // One registration costs 2.88 Fee Juice at the first leaf (the census is empty: 1200 + 16 · 64 DA gas).
-    service.settings.round_budget = 3 * FJ;
+    service.settings.round_budget = 5 * FJ;
     let at = FIXTURE_DATE + 100;
     service
         .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
@@ -1003,4 +1035,280 @@ fn a_refused_round_is_remembered_for_a_short_time_in_bounded_memory() {
     }
     assert_eq!(cache.held.len(), 1);
     assert_eq!(cache.get(U256::from(7), start), Some("closed"));
+}
+
+/// A slot that holds less than the server has indexed (a layout that moved) sizes tickets too small.
+#[tokio::test]
+async fn tickets_are_sized_by_the_larger_of_the_node_and_the_index() {
+    let directory = Arc::new(Directory::accepting(tag()));
+    // The node says 2 inputs; the server has indexed 7: the cast is sized for index 7 (the window of the slack, 7 to 15, reaches four trailing ones).
+    directory.indexed.lock().unwrap().1 = Some(7);
+    let mut service = shared(directory, None, 0, 2);
+    service.settings.index_slack = 8;
+    let ticket = service
+        .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ticket.max_l2_gas,
+        ((800_000 + 4 * 276_000) * 12 / 10).to_string()
+    );
+    // And the other way round: the node ahead of an index that lags (the inputs follow proven blocks).
+    let directory = Arc::new(Directory::accepting(tag()));
+    directory.indexed.lock().unwrap().1 = Some(0);
+    let service = shared(directory, None, 0, 7);
+    let ticket = service
+        .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ticket.max_l2_gas,
+        ((800_000 + 3 * 276_000) * 12 / 10).to_string()
+    );
+}
+
+/// A count slot that reads too little, or something else, suspends the issuance (503), and the server's
+/// index is what shows it.
+#[tokio::test]
+async fn a_count_slot_that_disagrees_with_the_index_suspends_the_issuance() {
+    let service_with = |census: u32, inputs: u32, indexed: (Option<u32>, Option<u32>)| {
+        let directory = Arc::new(Directory {
+            terms: Some(terms()),
+            ..Directory::accepting(tag())
+        });
+        *directory.indexed.lock().unwrap() = indexed;
+        let mut service = shared(
+            directory,
+            Some(gate(Verdict::Valid, policy())),
+            census,
+            inputs,
+        );
+        service.settings.index_slack = 8;
+        service
+    };
+    let at = FIXTURE_DATE + 100;
+    // Inputs: the storage reads 0 where the server has indexed 100 (the slot moved).
+    let service = service_with(0, 0, (None, Some(100)));
+    let refused = failure(
+        service
+            .issue_at(at, CALLER, &cast_body(tag(), &account()))
+            .await,
+    );
+    assert!(refused.starts_with("503:"), "{refused}");
+    // Within the slack it is the same tree, and the larger count is used.
+    let service = service_with(0, 0, (None, Some(5)));
+    service
+        .issue_at(at, CALLER, &cast_body(tag(), &account()))
+        .await
+        .unwrap();
+    // Census: either way beyond the slack is a disagreement; within it, the larger count.
+    for (raw, indexed) in [(0, 100), (100, 0)] {
+        let service = service_with(raw, 0, (Some(indexed), None));
+        let refused = failure(
+            service
+                .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
+                .await,
+        );
+        assert!(refused.starts_with("503:"), "{raw} {indexed}: {refused}");
+    }
+    let service = service_with(3, 0, (Some(4), None));
+    service
+        .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
+        .await
+        .unwrap();
+
+    // The startup check finds the same, on a round that has leaves.
+    let mismatch = service_with(0, 0, (Some(50), Some(50)));
+    assert!(mismatch.check_slots(U256::from(ROUND)).await.is_err());
+    let matching = service_with(50, 50, (Some(50), Some(50)));
+    assert_eq!(matching.check_slots(U256::from(ROUND)).await, Ok(true));
+    // A round with nothing in it gives nothing to compare.
+    let empty = service_with(0, 0, (Some(0), Some(0)));
+    assert_eq!(empty.check_slots(U256::from(ROUND)).await, Ok(false));
+    // The operator's round is demanded to have leaves; a mismatch refuses the start.
+    let mut named = service_with(0, 0, (Some(50), Some(50)));
+    named.settings.selfcheck = Some(U256::from(ROUND));
+    assert!(named.require_slots_match().await.is_err());
+    named = service_with(50, 50, (Some(50), Some(50)));
+    named.settings.selfcheck = Some(U256::from(ROUND));
+    named.require_slots_match().await.unwrap();
+    named = service_with(0, 0, (Some(0), Some(0)));
+    named.settings.selfcheck = Some(U256::from(ROUND));
+    assert!(named.require_slots_match().await.is_err());
+    // Without a named round there is nothing to demand.
+    service_with(0, 0, (None, None))
+        .require_slots_match()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_self_check_suspends_the_issuance_when_the_slots_do_not_match() {
+    let directory = Arc::new(Directory::accepting(tag()));
+    *directory.indexed.lock().unwrap() = (Some(40), Some(40));
+    // The node reads nothing where the server has indexed forty leaves of each tree.
+    let service = Arc::new(shared(directory, None, 0, 0));
+    service
+        .clone()
+        .run_self_check(vec![ROUND.to_string()])
+        .await;
+    assert!(service.degraded.load(Ordering::Relaxed));
+    let refused = failure(
+        service
+            .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
+            .await,
+    );
+    assert!(
+        refused.starts_with("503:") && refused.contains("suspended"),
+        "{refused}"
+    );
+    // The same round, read right, leaves the issuance on.
+    let directory = Arc::new(Directory::accepting(tag()));
+    *directory.indexed.lock().unwrap() = (Some(40), Some(40));
+    let service = Arc::new(shared(directory, None, 40, 40));
+    service
+        .clone()
+        .run_self_check(vec![ROUND.to_string()])
+        .await;
+    assert!(!service.degraded.load(Ordering::Relaxed));
+    service
+        .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
+        .await
+        .unwrap();
+}
+
+/// A second ticket is for a transaction that did not happen.
+#[tokio::test]
+async fn a_cast_ticket_that_was_used_is_not_issued_again() {
+    let directory = Arc::new(Directory::accepting(tag()));
+    let (service, node) = built(directory, None, 0, 0);
+    let body = cast_body(tag(), &account());
+    let first = service.issue_at(NOW, CALLER, &body).await.unwrap();
+    let expiry: u64 = first.expires_at.parse().unwrap();
+
+    // Expired and not used: another.
+    let second = service.issue_at(expiry, CALLER, &body).await.unwrap();
+    // The second is used: its nullifier is in the tree.
+    let spent = ticket::spent_ticket_nullifier(
+        service.settings.fpc,
+        U256::from_str_radix(&second.ticket_id, 10).unwrap(),
+    );
+    node.nullifiers.lock().unwrap().insert(spent);
+    let later: u64 = second.expires_at.parse().unwrap();
+    let refused = failure(service.issue_at(later, CALLER, &body).await);
+    assert!(
+        refused.starts_with("403:") && refused.contains("was used"),
+        "{refused}"
+    );
+    // What the server kept of a ticket is a nullifier, not its id, and the first ticket's is not the second's.
+    let last = service
+        .ledger
+        .last(U256::from(ROUND), Credential::Pass(tag()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.nullifier, spent);
+    assert_ne!(
+        last.nullifier,
+        ticket::spent_ticket_nullifier(
+            service.settings.fpc,
+            U256::from_str_radix(&first.ticket_id, 10).unwrap()
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_registration_is_not_ticketed_again_once_its_ticket_or_its_document_is_on_chain() {
+    let at = FIXTURE_DATE + 100;
+    let ticketed = || {
+        let directory = Arc::new(Directory {
+            terms: Some(terms()),
+            ..Directory::accepting(tag())
+        });
+        built(directory, Some(gate(Verdict::Valid, policy())), 0, 0)
+    };
+    // The ticket was used.
+    let (service, node) = ticketed();
+    let first = service
+        .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
+        .await
+        .unwrap();
+    node.nullifiers
+        .lock()
+        .unwrap()
+        .insert(ticket::spent_ticket_nullifier(
+            service.settings.fpc,
+            U256::from_str_radix(&first.ticket_id, 10).unwrap(),
+        ));
+    let later = first.expires_at.parse::<u64>().unwrap();
+    let refused = failure(
+        service
+            .issue_at(later, CALLER, &register_body(FIXTURE_ACCOUNT))
+            .await,
+    );
+    assert!(
+        refused.starts_with("403:") && refused.contains("was used"),
+        "{refused}"
+    );
+
+    // The document registered, with another ticket or none of ours: the contract would refuse it.
+    let (service, node) = ticketed();
+    let first = service
+        .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
+        .await
+        .unwrap();
+    node.nullifiers
+        .lock()
+        .unwrap()
+        .insert(passport::registration_nullifier(
+            CRISP,
+            fixture().scoped_nullifier(),
+        ));
+    let later = first.expires_at.parse::<u64>().unwrap();
+    let refused = failure(
+        service
+            .issue_at(later, CALLER, &register_body(FIXTURE_ACCOUNT))
+            .await,
+    );
+    assert!(
+        refused.starts_with("403:") && refused.contains("registered"),
+        "{refused}"
+    );
+
+    // Neither on chain: the second ticket is issued.
+    let (service, _) = ticketed();
+    let first = service
+        .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
+        .await
+        .unwrap();
+    service
+        .issue_at(
+            first.expires_at.parse::<u64>().unwrap(),
+            CALLER,
+            &register_body(FIXTURE_ACCOUNT),
+        )
+        .await
+        .unwrap();
+}
+
+#[test]
+fn the_slack_has_a_floor() {
+    for slack in [0, 7] {
+        let refusal = refused(serde_json::json!({ "fee_index_slack": slack }));
+        assert!(refusal.contains("FEE_INDEX_SLACK"), "{refusal}");
+    }
+    assert!(
+        FeeSettings::from_config(&config(serde_json::json!({ "fee_index_slack": 8 })))
+            .unwrap()
+            .is_some()
+    );
+    // The round named for the startup check is a decimal id.
+    assert!(
+        refused(serde_json::json!({ "fee_selfcheck_e3_id": "five" }))
+            .contains("FEE_SELFCHECK_E3_ID")
+    );
+    let named =
+        FeeSettings::from_config(&config(serde_json::json!({ "fee_selfcheck_e3_id": "5" })))
+            .unwrap()
+            .unwrap();
+    assert_eq!(named.selfcheck, Some(U256::from(5)));
 }

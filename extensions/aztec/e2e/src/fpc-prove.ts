@@ -169,7 +169,7 @@ export const prove = async (deps: Deps) => {
   }
 
   // 3. Refusals.
-  const operator = state.operatorKey
+  const operator = state.operatorKey!
   const ticketFor = (key: Hex, who?: AztecAddress, expiresAt?: bigint, gas: { l2: number; da: number } = { l2: FPC_POLICY_CAPS.l2Gas, da: FPC_POLICY_CAPS.daGas }) => async (account: AztecAddress) =>
     signFeeTicket(key, {
       fpc,

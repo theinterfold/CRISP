@@ -265,7 +265,7 @@ pub struct Config {
     #[serde(default)]
     pub fee_daily_budget_fj: Option<String>,
     /// The share of a round's budget that masks and re-votes may not use: it is kept for
-    /// registrations and first ballots.
+    /// registrations alone.
     #[serde(default = "default_fee_reserved_share_percent")]
     pub fee_reserved_share_percent: u8,
     /// Prices (wei per unit of gas) to count a ticket at, instead of the fee payer's policy's caps.
@@ -294,6 +294,11 @@ pub struct Config {
     pub fee_census_count_slot: u64,
     #[serde(default = "default_fee_input_count_slot")]
     pub fee_input_count_slot: u64,
+    /// A round to check the count slots against at startup: it must have leaves in its trees, and the
+    /// server refuses to start if the node's counts and its own index of it disagree. Unset, the newest
+    /// round with leaves is used once the index has it, and a disagreement suspends the issuance.
+    #[serde(default)]
+    pub fee_selfcheck_e3_id: Option<String>,
     /// Registration proofs verified at once.
     #[serde(default = "default_fee_verify_slots")]
     pub fee_verify_slots: usize,

@@ -13,8 +13,8 @@
 //! - the tickets of one credential in one round: a staging pass tag (cast), or a unique identifier
 //!   of a ZKPassport proof (register). A credential gets one ticket; it gets another only when the
 //!   last one has expired (the caller did not use it), and at most `reissues` more;
-//! - the budget of the round, in wei of Fee Juice. A share of it is kept for registrations and first
-//!   ballots (`priority`): the other tickets (masks, re-votes) are counted against the rest only;
+//! - the budget of the round, in wei of Fee Juice. A share of it is kept for registrations
+//!   (`priority`): the other tickets (masks, re-votes) are counted against the rest only;
 //! - the budget of the UTC day.
 //!
 //! The ledger holds counts and credentials, never an account, a ticket id or a caller address.
@@ -71,12 +71,27 @@ pub struct Claim {
     /// The part of the round budget that tickets which are not `priority` may use.
     pub ordinary_round_budget: u128,
     pub daily_budget: u128,
-    /// A registration or a first ballot: it may use the whole round budget.
+    /// A registration: it may use the whole round budget, the part kept for registrations included.
     pub priority: bool,
     /// Unix seconds now: its UTC day is the day the ticket is counted in.
     pub now: u64,
     /// When the ticket expires.
     pub expires_at: u64,
+    /// The nullifier (siloed) that the ticket puts in the tree when it is used. Kept, with nothing else
+    /// of the ticket, so that the issuer can ask the chain whether the last ticket was used before it
+    /// issues another.
+    pub nullifier: U256,
+}
+
+/// What the ledger holds of a credential's last ticket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Last {
+    /// Tickets issued to the credential.
+    pub issued: u32,
+    /// When the last one expires.
+    pub expires_at: u64,
+    /// What the last one spends.
+    pub nullifier: U256,
 }
 
 /// Why a ticket was not counted. Each is a 429.
@@ -88,7 +103,7 @@ pub enum Refusal {
     Outstanding,
     /// The round's budget is spent.
     RoundBudget,
-    /// What is left of the round's budget is kept for registrations and first ballots.
+    /// What is left of the round's budget is kept for registrations.
     ReservedBudget,
     /// The day's budget is spent.
     DailyBudget,
@@ -96,7 +111,8 @@ pub enum Refusal {
 
 #[derive(Clone)]
 pub struct FeeLedger {
-    /// `issued (u32) ‖ expires_at of the last (u64)` per credential, keyed by round, kind and credential.
+    /// `issued (u32) ‖ expires_at of the last (u64) ‖ its nullifier (32)` per credential, keyed by round,
+    /// kind and credential.
     credentials: Tree,
     /// Wei per round, as 16 big-endian bytes, keyed by round.
     rounds: Tree,
@@ -110,22 +126,19 @@ fn amount(value: Option<&[u8]>) -> u128 {
         .map_or(0, u128::from_be_bytes)
 }
 
-/// `(issued, expires_at of the last)`.
-fn record(value: Option<&[u8]>) -> (u32, u64) {
-    value
-        .filter(|bytes| bytes.len() == 12)
-        .map_or((0, 0), |bytes| {
-            (
-                u32::from_be_bytes(bytes[..4].try_into().expect("four bytes")),
-                u64::from_be_bytes(bytes[4..].try_into().expect("eight bytes")),
-            )
-        })
+fn record(value: Option<&[u8]>) -> Option<Last> {
+    value.filter(|bytes| bytes.len() == 44).map(|bytes| Last {
+        issued: u32::from_be_bytes(bytes[..4].try_into().expect("four bytes")),
+        expires_at: u64::from_be_bytes(bytes[4..12].try_into().expect("eight bytes")),
+        nullifier: U256::from_be_slice(&bytes[12..]),
+    })
 }
 
-fn encode(issued: u32, expires_at: u64) -> [u8; 12] {
-    let mut value = [0u8; 12];
-    value[..4].copy_from_slice(&issued.to_be_bytes());
-    value[4..].copy_from_slice(&expires_at.to_be_bytes());
+fn encode(last: Last) -> [u8; 44] {
+    let mut value = [0u8; 44];
+    value[..4].copy_from_slice(&last.issued.to_be_bytes());
+    value[4..12].copy_from_slice(&last.expires_at.to_be_bytes());
+    value[12..].copy_from_slice(&last.nullifier.to_be_bytes::<32>());
     value
 }
 
@@ -138,13 +151,11 @@ impl FeeLedger {
         })
     }
 
-    /// `(tickets issued, when the last one expires)` of a credential, `None` before its first.
-    #[cfg(test)]
-    pub fn issued(&self, e3_id: U256, credential: Credential) -> sled::Result<Option<(u32, u64)>> {
-        Ok(self
-            .credentials
-            .get(credential.key(e3_id))?
-            .map(|value| record(Some(&value))))
+    /// What the ledger holds of a credential's last ticket, `None` before its first.
+    pub fn last(&self, e3_id: U256, credential: Credential) -> sled::Result<Option<Last>> {
+        Ok(record(
+            self.credentials.get(credential.key(e3_id))?.as_deref(),
+        ))
     }
 
     /// Whether a ticket of `cost` fits the budgets of the round and the day. A read, for refusing
@@ -180,12 +191,13 @@ impl FeeLedger {
         let day = claim.now / SECONDS_PER_DAY;
         let outcome = (&self.credentials, &self.rounds, &self.days).transaction(
             |(credentials, rounds, days)| {
-                let (issued, last_expiry) = record(credentials.get(credential_key)?.as_deref());
-                if issued > 0 {
-                    if issued > claim.reissues {
+                let held = record(credentials.get(credential_key)?.as_deref());
+                let issued = held.map_or(0, |last| last.issued);
+                if let Some(last) = held {
+                    if last.issued > claim.reissues {
                         return Ok(Err(Refusal::CredentialLimit));
                     }
-                    if claim.now < last_expiry {
+                    if claim.now < last.expires_at {
                         return Ok(Err(Refusal::Outstanding));
                     }
                 }
@@ -194,7 +206,14 @@ impl FeeLedger {
                 if let Err(refusal) = Self::budgets(&claim, round, today) {
                     return Ok(Err(refusal));
                 }
-                credentials.insert(&credential_key[..], &encode(issued + 1, claim.expires_at))?;
+                credentials.insert(
+                    &credential_key[..],
+                    &encode(Last {
+                        issued: issued + 1,
+                        expires_at: claim.expires_at,
+                        nullifier: claim.nullifier,
+                    })[..],
+                )?;
                 rounds.insert(
                     &round_key[..],
                     &round.saturating_add(claim.cost).to_be_bytes(),
@@ -264,6 +283,7 @@ mod tests {
             priority: true,
             now: NOW,
             expires_at: NOW + LIFE,
+            nullifier: U256::from(0x99),
         }
     }
 
@@ -282,8 +302,12 @@ mod tests {
         };
         assert_eq!(ledger.take(soon).unwrap(), Err(Refusal::Outstanding));
         assert_eq!(
-            ledger.issued(ROUND, pass(1)).unwrap(),
-            Some((1, NOW + LIFE))
+            ledger.last(ROUND, pass(1)).unwrap(),
+            Some(Last {
+                issued: 1,
+                expires_at: NOW + LIFE,
+                nullifier: U256::from(0x99)
+            })
         );
         // Expired, so unused: a second, and a third, and then no more.
         for round in 1..=2u64 {
@@ -299,7 +323,7 @@ mod tests {
             ..claim(pass(1))
         };
         assert_eq!(ledger.take(last).unwrap(), Err(Refusal::CredentialLimit));
-        assert_eq!(ledger.issued(ROUND, pass(1)).unwrap().unwrap().0, 3);
+        assert_eq!(ledger.last(ROUND, pass(1)).unwrap().unwrap().issued, 3);
         // Another credential is not touched by it; a tag and an identifier of the same bytes are two.
         assert_eq!(ledger.take(claim(pass(2))).unwrap(), Ok(()));
         let identifier = Credential::Identifier(B256::repeat_byte(1));
@@ -324,7 +348,7 @@ mod tests {
         assert_eq!(ledger.take(tight(2)).unwrap(), Ok(()));
         // The round is at 6 of 6: the third refuses on the budget, not on the credential's limit.
         assert_eq!(ledger.take(tight(3)).unwrap(), Err(Refusal::RoundBudget));
-        assert_eq!(ledger.issued(ROUND, pass(3)).unwrap(), None);
+        assert_eq!(ledger.last(ROUND, pass(3)).unwrap(), None);
         // The refusal did not use the day's units either.
         let other = |daily_budget| Claim {
             e3_id: ROUND + U256::from(1),
@@ -360,10 +384,10 @@ mod tests {
         assert_eq!(ledger.take(other).unwrap(), Ok(()));
     }
 
-    /// Masks and re-votes stop at the ordinary part of the budget; registrations and first ballots
+    /// Masks and re-votes stop at the ordinary part of the budget; registrations
     /// go on to the whole of it.
     #[test]
-    fn a_share_of_the_round_budget_is_kept_for_registrations_and_first_ballots() {
+    fn a_share_of_the_round_budget_is_kept_for_registrations() {
         let ledger = ledger();
         let ordinary = |byte: u8| Claim {
             priority: false,
@@ -418,8 +442,12 @@ mod tests {
         }
         let ledger = FeeLedger::open(&sled::open(&dir).unwrap()).unwrap();
         assert_eq!(
-            ledger.issued(ROUND, pass(1)).unwrap(),
-            Some((1, NOW + LIFE))
+            ledger.last(ROUND, pass(1)).unwrap(),
+            Some(Last {
+                issued: 1,
+                expires_at: NOW + LIFE,
+                nullifier: U256::from(0x99)
+            })
         );
         let again = Claim {
             now: NOW + 1,
@@ -447,7 +475,7 @@ mod tests {
         };
         assert_eq!(ledger.take(old).unwrap(), Ok(()));
         ledger.forget_round(ROUND, NOW).unwrap();
-        assert_eq!(ledger.issued(ROUND, pass(1)).unwrap(), None);
+        assert_eq!(ledger.last(ROUND, pass(1)).unwrap(), None);
         let probe = |daily_budget: u128, now: u64| Claim {
             round_budget: 3,
             ordinary_round_budget: 3,

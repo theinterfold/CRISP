@@ -64,9 +64,13 @@ const CACHE_TTL: Duration = Duration::from_secs(60);
 pub trait PublicStorage: Send + Sync {
     /// The values at `slots` of `contract`, at the node's newest block, in order.
     async fn read(&self, contract: U256, slots: &[U256]) -> eyre::Result<Vec<U256>>;
+
+    /// Whether `nullifier` (already siloed by its contract) is in the nullifier tree at the node's
+    /// newest block: the transaction that pushed it is included.
+    async fn nullifier_exists(&self, nullifier: U256) -> eyre::Result<bool>;
 }
 
-/// `node_getPublicStorageAt` of an Aztec node.
+/// `node_getPublicStorageAt` and `node_getNullifierMembershipWitness` of an Aztec node.
 pub struct NodeStorage {
     http: reqwest::Client,
     url: String,
@@ -129,6 +133,30 @@ impl PublicStorage for NodeStorage {
             values[index] = value?;
         }
         Ok(values)
+    }
+
+    async fn nullifier_exists(&self, nullifier: U256) -> eyre::Result<bool> {
+        let response: Value = self
+            .http
+            .post(&self.url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "node_getNullifierMembershipWitness",
+                "params": ["latest", format!("{nullifier:#066x}")],
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(error) = response.get("error") {
+            eyre::bail!("the Aztec node rejected node_getNullifierMembershipWitness: {error}");
+        }
+        // A witness when the nullifier is in the tree, `null` when it is not.
+        Ok(response
+            .get("result")
+            .is_some_and(|result| !result.is_null()))
     }
 }
 
@@ -350,6 +378,8 @@ pub(super) mod tests {
     pub struct MemoryStorage {
         pub slots: Mutex<HashMap<U256, U256>>,
         pub reads: Mutex<usize>,
+        /// The nullifiers on chain, siloed.
+        pub nullifiers: Mutex<std::collections::HashSet<U256>>,
     }
 
     #[async_trait]
@@ -361,6 +391,10 @@ pub(super) mod tests {
                 .iter()
                 .map(|slot| held.get(slot).copied().unwrap_or(U256::ZERO))
                 .collect())
+        }
+
+        async fn nullifier_exists(&self, nullifier: U256) -> eyre::Result<bool> {
+            Ok(self.nullifiers.lock().unwrap().contains(&nullifier))
         }
     }
 

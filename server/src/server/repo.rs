@@ -999,6 +999,19 @@ impl<S: DataStore> CrispE3Repository<S> {
     ///
     /// Takes parsed slot bytes so address validation stays with the route, where a malformed
     /// address is a client error and not a storage failure.
+    /// The index the next input of the round gets, as far as the ingest has read the inputs: one past
+    /// the highest it holds.
+    pub async fn next_input_index(&self) -> Result<u32> {
+        let e3_crisp = self.get_crisp().await?;
+        let next = e3_crisp
+            .input_slots
+            .iter()
+            .map(|(index, _)| index + 1)
+            .max()
+            .unwrap_or(0);
+        Ok(u32::try_from(next).unwrap_or(u32::MAX))
+    }
+
     pub async fn slot_has_activity(&self, slot: [u8; 20]) -> Result<bool> {
         let e3_crisp = self.get_crisp().await?;
         Ok(e3_crisp.input_slots.iter().any(|(_, s)| *s == slot))

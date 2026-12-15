@@ -6,7 +6,8 @@
 
 // Operate a `CrispFpc` (extensions/aztec/contracts/crisp_fpc) on a live Aztec network. See `contracts/crisp_fpc/README.md`.
 //
-//   pnpm fpc init                      keys for the operations account and the ticket signer (state file, gitignored)
+//   pnpm fpc init                      keys for the operations account and a TESTNET-ONLY ticket key (state file, gitignored). On a mainnet node it
+//                                      makes no ticket key, and every command refuses a state file that has one: the mainnet ticket key lives only on the CRISP server
 //   pnpm fpc init-admin                keys for the ADMIN account, in a state file of its own (CRISP_FPC_ADMIN_STATE): run it on the machine
 //                                      that holds the admin (offline, or the signer of a multisig) and copy only the printed address
 //   pnpm fpc deploy                    deploy CrispFpc: admin = ADMIN_ADDRESS (or the admin state file's), ticket signer = the operator key. The SponsoredFPC pays;
@@ -70,7 +71,8 @@ export type Keys = { secret: string; salt: string; signingKey: string }
 /** The ticket key and the operations account (a hot account: pays and sends the proofs). It does NOT hold the admin keys. */
 export type State = {
   account: Keys
-  operatorKey: Hex
+  /** A TESTNET-ONLY key for the ops proofs (`prove`, `ticket`) and the testnet policy's signer. Absent on mainnet: the mainnet ticket key lives only on the CRISP server. */
+  operatorKey?: Hex
   fpc?: string
   claim?: { amount: string; secret: string; leafIndex: string; messageHash: string }
 }
@@ -101,7 +103,19 @@ const loadAdminState = async (): Promise<AdminState> => {
 const loadState = async (): Promise<State> => {
   const path = await statePath()
   if (!existsSync(path)) throw new Error(`No state at ${path}: run \`pnpm fpc init\` first`)
-  return JSON.parse(readFileSync(path, 'utf8'))
+  const state = JSON.parse(readFileSync(path, 'utf8')) as State
+  // Never hold or accept a ticket key for the mainnet: its key lives only on the CRISP server.
+  if (state.operatorKey && (await nodeInfo()).info.l1ChainId === 1) {
+    throw new Error(`${path} holds a ticket key and this node is the Aztec mainnet: the mainnet ticket key lives only on the CRISP server. Use a state file without one.`)
+  }
+  return state
+}
+
+/** The state's testnet ops key; refused on mainnet and when the state has none. */
+const opsKey = async (state: State): Promise<Hex> => {
+  if ((await nodeInfo()).info.l1ChainId === 1) throw new Error('The ops tool signs no tickets on the Aztec mainnet: the ticket key lives only on the CRISP server.')
+  if (!state.operatorKey) throw new Error('This state has no (testnet) ticket key')
+  return state.operatorKey
 }
 const saveState = async (state: State) => {
   const path = await statePath()
@@ -122,7 +136,7 @@ const connect = async (state: { account: Keys }): Promise<AztecSession> => conne
 const connectWithFpc = async (state: State, ticket?: (account: AztecAddress) => Promise<FeeTicket>) => {
   const { info } = await nodeInfo()
   const fpc = AztecAddress.fromStringUnsafe(state.fpc!)
-  const signer = state.operatorKey
+  const signer = await opsKey(state)
   return connectAztec(NODE_URL, {
     account: accountKeys(state.account),
     fpc: {
@@ -155,7 +169,7 @@ const policyFromEnv = async (state: State) => {
   const fees = await node.getCurrentMinFees()
   const env = (name: string, fallback: bigint) => (process.env[name] ? BigInt(process.env[name]!) : fallback)
   return {
-    ...policySignerHalves(privateKeyToAccount(state.operatorKey).publicKey),
+    ...policySignerHalves(privateKeyToAccount(await opsKey(state)).publicKey),
     max_l2_gas: Number(env('MAX_L2_GAS', BigInt(FPC_POLICY_CAPS.l2Gas))),
     max_da_gas: Number(env('MAX_DA_GAS', BigInt(FPC_POLICY_CAPS.daGas))),
     max_fee_per_l2_gas: env('MAX_FEE_PER_L2_GAS', BigInt(fees.feePerL2Gas) * 3n),
@@ -215,15 +229,17 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
   async init() {
     const path = await statePath()
     if (existsSync(path)) throw new Error(`${path} exists`)
+    const mainnet = (await nodeInfo()).info.l1ChainId === 1
     const state: State = {
       account: { secret: Fr.random().toString(), salt: Fr.random().toString(), signingKey: Fq.random().toString() },
-      operatorKey: generatePrivateKey(),
+      // A testnet ops key only: on the mainnet the state holds none.
+      ...(!mainnet && { operatorKey: generatePrivateKey() }),
     }
     await saveState(state)
     const session = await connect(state)
     console.log(`state: ${path}`)
     console.log(`deployer / admin account: ${session.address.toString()}`)
-    console.log(`ticket signer public key: ${privateKeyToAccount(state.operatorKey).publicKey}`)
+    if (state.operatorKey) console.log(`testnet ops ticket signer public key: ${privateKeyToAccount(state.operatorKey).publicKey}`)
     await session.stop()
   },
 
@@ -394,7 +410,7 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
   async ticket([account]) {
     const state = await loadState()
     const { info } = await nodeInfo()
-    const ticket = await signFeeTicket(state.operatorKey, {
+    const ticket = await signFeeTicket(await opsKey(state), {
       fpc: state.fpc!,
       chainId: info.l1ChainId,
       version: info.rollupVersion,
