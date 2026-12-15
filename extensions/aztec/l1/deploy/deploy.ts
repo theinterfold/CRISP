@@ -76,7 +76,7 @@ function required(name: string): string {
  *   nobody can change either (default: true on mainnet, false elsewhere).
  * - `REDEPLOY=true`: deploy a new program even if one is recorded for this network.
  *
- * `--network mainnet` never reads the CRISP deploy record and never falls back to a mock: every address below is required, so
+ * `--network mainnet` never selects an address from the CRISP deploy record (it only uses it to refuse a recorded mock) and never falls back to a mock: every address below is required, so
  * a mock verifier cannot be picked by name. It needs `INTERFOLD_ADDRESS`, `OPENVM_RECEIPT_VERIFIER`, `OPENVM_IMAGE_ID` (must
  * equal `imageId()` of that verifier, which pins the compute guest), `DATA_AVAILABILITY_VERIFIER`, `AZTEC_INBOX`, `AZTEC_OUTBOX`,
  * `AZTEC_ROLLUP_VERSION`, `CRISP_E3_PARAM_SET`, `MIN_VOTING_DURATION`, `CRISP_REMOTE_FINALITY_WINDOW`,
@@ -97,6 +97,10 @@ export async function deploy(): Promise<void> {
   }
   if (chain === 'sepolia' && chainId !== 11155111n) throw new Error(`Network sepolia is chain ${chainId}, expected 11155111`)
   if (chain === 'mainnet' && chainId !== 1n) throw new Error(`Network mainnet is chain ${chainId}, expected 1`)
+  // Without these the config falls back to the public test mnemonic, whose address anyone can spend from.
+  if (chain === 'mainnet' && !process.env.PRIVATE_KEY?.trim() && !process.env.MNEMONIC?.trim()) {
+    throw new Error('PRIVATE_KEY or MNEMONIC is required on mainnet')
+  }
   const mainnet = chain === 'mainnet'
 
   const bridge: AztecBridge = mainnet
@@ -195,6 +199,42 @@ export async function deploy(): Promise<void> {
   if (recorded && process.env.REDEPLOY !== 'true' && (await ethers.provider.getCode(recorded.address)) !== '0x') {
     programAddress = recorded.address
     console.log(`Reusing ${contractName} ${programAddress}`)
+    // A recorded program keeps the immutables it was deployed with: refuse to wire or report it as the requested configuration
+    // when they differ (redeploy with REDEPLOY=true instead).
+    const reused = new ethers.Contract(
+      programAddress,
+      [
+        'function openVmVerifier() view returns (address)',
+        'function imageId() view returns (bytes32)',
+        'function dataAvailabilityVerifier() view returns (address)',
+        'function minVotingDuration() view returns (uint256)',
+        'function remoteFinalityWindow() view returns (uint256)',
+        'function outputPipelineBudget() view returns (uint256)',
+        'function allowMockDocuments() view returns (bool)',
+        'function expectedParamsHash() view returns (bytes32)',
+      ],
+      deployer,
+    )
+    const mismatches: string[] = []
+    const differs = (what: string, onChain: unknown, requested: unknown) => {
+      if (String(onChain).toLowerCase() !== String(requested).toLowerCase())
+        mismatches.push(`${what}: on-chain ${onChain}, requested ${requested}`)
+    }
+    differs('openVmVerifier', await reused.openVmVerifier(), verifier)
+    differs('imageId', await reused.imageId(), imageId)
+    differs('dataAvailabilityVerifier', await reused.dataAvailabilityVerifier(), dataAvailability)
+    differs('minVotingDuration', await reused.minVotingDuration(), minVotingDuration)
+    differs('remoteFinalityWindow', await reused.remoteFinalityWindow(), remoteFinalityWindow)
+    differs('outputPipelineBudget', await reused.outputPipelineBudget(), outputPipelineBudget)
+    if (kind === 'zkpassport') {
+      differs('allowMockDocuments', await reused.allowMockDocuments(), allowMockDocuments)
+      differs('expectedParamsHash', await reused.expectedParamsHash(), expectedParamsHash)
+    }
+    if (mismatches.length > 0) {
+      throw new Error(
+        `The recorded ${contractName} ${programAddress} was deployed with other settings (set REDEPLOY=true to deploy a new one):\n  ${mismatches.join('\n  ')}`,
+      )
+    }
   } else {
     const common = [
       initialOwner,

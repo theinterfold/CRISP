@@ -81,7 +81,7 @@ pnpm test               # unit tests: real Aztec Inbox and Outbox bytecode (v6.0
 pnpm check:network      # needs `aztec start --local-network`: sends ROUND and KEY through the live Inbox
 pnpm deploy:localhost   # CRISPAztecProgram (CRISP_AZTEC_KIND=votes: CRISPAztecVotesProgram) next to the Interfold + CRISP stack already on the local anvil
 pnpm deploy:sepolia     # Aztec testnet bridge, Interfold + CRISP from packages/crisp-contracts/deployed_contracts.json
-pnpm deploy:mainnet     # needs explicit verifier addresses and pins; never reads the CRISP deploy record or a mock (see the header of deploy/deploy.ts)
+pnpm deploy:mainnet     # needs explicit verifier addresses and pins; never selects addresses from the CRISP deploy record or falls back to a mock (see the header of deploy/deploy.ts)
 ```
 
 ### Deploy

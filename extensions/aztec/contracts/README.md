@@ -83,7 +83,7 @@ root after an insert is kept, so a ballot proved against an earlier census still
 | `register`, `register_with_age`, `register_with_nationality`, `register_with_age_and_nationality` | private | Verify a ZKPassport proof bound to the caller, the network and the round scope, spend the uniqueness nullifier, enqueue `_add_member`. One entry point per rule combination because a ZKPassport query's size is a compile-time constant. A slot of 2^160 or more (not an address, so it could never cast) is refused. |
 | `_add_member`           | public, `#[only_self]`  | Registration window, slot uniqueness, census limit, LeanIMT insert, new root, log.                                                           |
 | `cast`                  | private                 | Verifies the two base proofs, their verification-key hashes, the links between them and the availability attestation (ECDSA); enqueues `_append_input`. |
-| `_append_input`         | public, `#[only_self]`  | Window, attestation expiry, known census root, tree capacity, slot head (the parent must be the slot's current head), parent commitment, replay (`inputId`), LazyIMT insert. |
+| `_append_input`         | public, `#[only_self]`  | Window, attestation expiry, known census root, tree capacity, slot head (the parent must be the slot's current head, which also rejects a replay), parent commitment, LazyIMT insert. |
 | `close_round`           | public                  | After `input_end`, once: folds the root, sends `(roundId, inputRoot, numInputs)` to L1.                                                      |
 | views                   | utility                 | `get_config`, `get_round`, `get_committee_key`, `is_closed`, `get_input_count`, `get_census_*`, `is_slot_registered`, `get_input`. |
 
@@ -106,8 +106,8 @@ Non-obvious points:
   rule). The availability service attests only ciphertexts that re-commit to `ct_commitment`, so every committed input is
   usable and the on-chain head is always the tally's head.
 - **Limits**: `census_limit` (`min(65536, (t - 1) / credits)`, from L1) caps registrations, so one selected input per slot can never
-  push an option total to `t`; inputs (votes, updates, masks) are bounded only by the tree (65536), so a few slots cannot
-  fill a round with updates.
+  push an option total to `t`. Inputs (votes, updates, masks) are bounded only by the tree (65536) and there is no per-slot quota: a
+  few slots can consume the tree's capacity with successive updates, after which nobody can cast.
 - **Nationality.** `nationality_mode` 0 is no rule, 1 in the list, 2 not in it. The list itself is not on Aztec: ROUND carries
   `nationality_commitment` (`nationalityCommitment` in the SDK; exclusion lists are sorted first) and the nationality
   `register*` functions require the proof's subproof to carry exactly that commitment. `open_round` and L1 both refuse an
