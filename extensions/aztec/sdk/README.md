@@ -8,7 +8,7 @@ import { connectAztec, buildCast } from '@crisp-e3/aztec'
 import { CrispAztec } from '@crisp-e3/aztec/passport'
 
 const session = await connectAztec('http://localhost:8080') // a fresh account, fees paid by the SponsoredFPC
-// Mainnet has no SponsoredFPC: pass `{ fpc: { address, getTicket } }` (a `CrispFpc` and the operator's ticket service)
+// Mainnet has no SponsoredFPC: pass `{ fpc: { address, getTicket } }` (a `CrispFpc`, and a function that asks the CRISP server for a ticket)
 const crisp = await CrispAztec.connect(session, contractAddress)
 
 await crisp.register({ e3Id, slot, proof: zkPassportResult }) // ZKPassport `compressed` result, bound to session.address
@@ -53,10 +53,16 @@ contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` 
 - **Sessions must prove client-side.** `connectAztec(url, { prove })` defaults to `true`. The embedded wallet's simulation skips
   the `verify_honk_proof` recursion, so unproven transactions are not checked against the ZKPassport or ballot proofs; a public
   network rejects them, a local network accepts them.
-- **`CrispFpc` tickets.** `connectAztec(url, { fpc: { address, getTicket } })` pays through a `CrispFpc`; `getTicket(account)` is called for every
-  payment the wallet builds (a simulation and the send each build one) and must return a fresh ticket (`signFeeTicket` on the issuer's side,
-  `feeTicketDigest` for the bytes). The session then fixes the gas limits (`fpc.gasLimits`, default the node's per-transaction maximum): the
-  wallet would simulate with estimation limits far above the FPC's policy, which the FPC refuses. `connectAztec(url, { feeFromAccount: true, account })`
+- **`CrispFpc` tickets.** `connectAztec(url, { fpc: { address, getTicket } })` pays through a `CrispFpc`; `getTicket(account)` returns a
+  single-use ticket **for that account** and is called once per transaction: the payment method caches it for the simulation and the send
+  (`CrispFpcFeePaymentMethod`), and `RoundClient` drops it after every send (`session.ticketSpent()`; a send spends the ticket even when the
+  transaction reverts). Apps do not sign tickets: the CRISP server issues them against a credential (`requestFeeTicket(serverUrl, request)`:
+  `{ kind: 'cast', e3Id, tag, account }` with the staging-pass tag of an accepted staging, or `{ kind: 'register', e3Id, proof, account }` with the
+  ZKPassport proof the registration carries). Use a **fresh throwaway account for every sponsored transaction** (`connectAztec` without `account`):
+  the ticket binds the account, and one account across transactions links them. `roundedExpiry(now, ttl)` is the 10-minute-rounded expiry the
+  server uses; `getFeeTicketConfig(serverUrl)` reads which FPC, L1 chain and rollup the server issues for. The session fixes the gas limits
+  (`fpc.gasLimits`, default `FPC_DEFAULT_GAS_LIMITS`: the policy's caps, 5M L2 gas and 8,192 DA gas) and zero teardown limits: the wallet would
+  simulate with estimation limits far above the FPC's policy, which the FPC refuses. `connectAztec(url, { feeFromAccount: true, account })`
   pays from the account's own Fee Juice instead (a keeper on mainnet). `feeJuiceBalance(session, address)` reads any address's balance.
 - **The SponsoredFPC is not visible through `getContract`**, so the session does not check for it; a transaction fails if the
   network has none.

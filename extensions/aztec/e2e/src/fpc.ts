@@ -6,8 +6,10 @@
 
 // Operate a `CrispFpc` (extensions/aztec/contracts/crisp_fpc) on a live Aztec network. See `contracts/crisp_fpc/README.md`.
 //
-//   pnpm fpc init                      keys for the deployer account and the ticket signer (state file, gitignored)
-//   pnpm fpc deploy                    deploy CrispFpc: admin = the account, ticket signer = the operator key. The SponsoredFPC pays;
+//   pnpm fpc init                      keys for the operations account and the ticket signer (state file, gitignored)
+//   pnpm fpc init-admin                keys for the ADMIN account, in a state file of its own (CRISP_FPC_ADMIN_STATE): run it on the machine
+//                                      that holds the admin (offline, or the signer of a multisig) and copy only the printed address
+//   pnpm fpc deploy                    deploy CrispFpc: admin = ADMIN_ADDRESS (or the admin state file's), ticket signer = the operator key. The SponsoredFPC pays;
 //                                      PAY=claim: the account pays with Fee Juice it bridged to itself (`bridge --to account`), the
 //                                      mainnet way (there is no SponsoredFPC there)
 //   pnpm fpc bridge [amount] [--to account]   bridge Fee Juice from L1 to the FPC, or to the deployer account (testnet: mints it first; one mint is 1000 FJ)
@@ -15,13 +17,17 @@
 //   pnpm fpc claim-self                claim what `bridge --to account` sent, onto the deployer account (e.g. to run a keeper from it)
 //   pnpm fpc balance [address]         Fee Juice balance (default: the FPC)
 //   pnpm fpc policy                    the policy in effect and the one scheduled
-//   pnpm fpc set-policy                schedule a new policy (takes effect after one hour)
-//   pnpm fpc prove                     the proof: a sponsored transaction, and the transactions the FPC refuses
+//   pnpm fpc set-policy                schedule a new policy (admin; takes effect after one hour)
+//   pnpm fpc propose-admin <address>   first step of an admin handover (admin state file of the CURRENT admin)
+//   pnpm fpc accept-admin              second step (admin state file of the PROPOSED admin)
+//   pnpm fpc prove                     the proof: a sponsored transaction, and the transactions the FPC refuses. It signs its own tickets with the
+//                                      operator key: it is an ops proof, not the issuer (the CRISP server issues tickets to voters)
 //   pnpm fpc costs <CrispAztec>        what registrations and ballots of a deployed CrispAztec cost in Fee Juice
-//   pnpm fpc ticket <account>          print a ticket for an account (to try a client by hand)
+//   pnpm fpc ticket <account>          print a ticket for an account, signed with the state file's key (to try a FPC by hand; never an issuer)
 //
 // Environment: AZTEC_NODE_URL (default: the Aztec testnet), L1_RPC_URL and PRIVATE_KEY (the L1 key that pays for `bridge`),
-// CRISP_FPC_STATE (the state file; default `.work/fpc-<l1 chain>-<rollup version>.json`). The deployer account pays for
+// CRISP_FPC_STATE (the ticket-key / operations state file; default `.work/fpc-<l1 chain>-<rollup version>.json`), CRISP_FPC_ADMIN_STATE
+// (the admin's; default `.work/fpc-admin-<l1 chain>-<rollup version>.json`), ADMIN_ADDRESS (deploy: the admin's address when its keys are elsewhere). The deployer account pays for
 // `deploy` and `claim` through the network's SponsoredFPC, which the testnet has. Anything that sends refuses to run on
 // Ethereum mainnet's Aztec network: the mainnet deployment is made by its owners (see the README).
 //
@@ -46,8 +52,8 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { sepolia } from 'viem/chains'
 
 import { CrispFpcContract, CrispFpcContractArtifact } from '../../sdk/src/bindings/CrispFpc'
-import { CrispFpcFeePaymentMethod } from '../../sdk/src/fpc'
-import { type FeeTicket, policySignerHalves, randomTicketId, signFeeTicket } from '../../sdk/src/fpc-ticket'
+import { FPC_DEFAULT_GAS_LIMITS } from '../../sdk/src/fpc'
+import { type FeeTicket, policySignerHalves, randomTicketId, roundedExpiry, signFeeTicket } from '../../sdk/src/fpc-ticket'
 import { connectAztec, type AztecSession } from '../../sdk/src/session'
 import { E2E_DIR } from './config'
 import { costs } from './fpc-costs'
@@ -55,10 +61,15 @@ import { prove } from './fpc-prove'
 
 const NODE_URL = process.env.AZTEC_NODE_URL ?? 'https://aztec-testnet.drpc.org'
 const FJ = 10n ** 18n
+/** An ops ticket's lifetime before rounding down to a 10-minute boundary: at least 10 minutes plus proving time (the CRISP server's default is the same). */
+const TICKET_TTL_SECONDS = 25 * 60
 const fj = (value: bigint) => `${formatUnits(value, 18)} FJ`
 
+export type Keys = { secret: string; salt: string; signingKey: string }
+
+/** The ticket key and the operations account (a hot account: pays and sends the proofs). It does NOT hold the admin keys. */
 export type State = {
-  account: { secret: string; salt: string; signingKey: string }
+  account: Keys
   operatorKey: Hex
   fpc?: string
   claim?: { amount: string; secret: string; leafIndex: string; messageHash: string }
@@ -72,6 +83,19 @@ const nodeInfo = async () => {
 const statePath = async () => {
   const { info } = await nodeInfo()
   return process.env.CRISP_FPC_STATE ?? join(E2E_DIR, '.work', `fpc-${info.l1ChainId}-${info.rollupVersion}.json`)
+}
+
+/** The admin's keys, in a file of their own so that the machine that signs tickets never holds them. */
+export type AdminState = { account: Keys }
+
+const adminStatePath = async () => {
+  const { info } = await nodeInfo()
+  return process.env.CRISP_FPC_ADMIN_STATE ?? join(E2E_DIR, '.work', `fpc-admin-${info.l1ChainId}-${info.rollupVersion}.json`)
+}
+const loadAdminState = async (): Promise<AdminState> => {
+  const path = await adminStatePath()
+  if (!existsSync(path)) throw new Error(`No admin state at ${path}: \`pnpm fpc init-admin\` creates it (on the machine that holds the admin)`)
+  return JSON.parse(readFileSync(path, 'utf8'))
 }
 
 const loadState = async (): Promise<State> => {
@@ -90,10 +114,9 @@ const refuseMainnet = async () => {
   if (info.l1ChainId === 1) throw new Error('This tool does not send anything to the Aztec mainnet; see contracts/crisp_fpc/README.md for its deployment.')
 }
 
-const connect = async (state: State): Promise<AztecSession> =>
-  connectAztec(NODE_URL, {
-    account: { secret: Fr.fromHexString(state.account.secret), salt: Fr.fromHexString(state.account.salt), signingKey: Fq.fromHexString(state.account.signingKey) },
-  })
+const accountKeys = (keys: Keys) => ({ secret: Fr.fromHexString(keys.secret), salt: Fr.fromHexString(keys.salt), signingKey: Fq.fromHexString(keys.signingKey) })
+
+const connect = async (state: { account: Keys }): Promise<AztecSession> => connectAztec(NODE_URL, { account: accountKeys(state.account) })
 
 /** A session whose fees the FPC under test pays, with tickets from the operator key. */
 const connectWithFpc = async (state: State, ticket?: (account: AztecAddress) => Promise<FeeTicket>) => {
@@ -101,7 +124,7 @@ const connectWithFpc = async (state: State, ticket?: (account: AztecAddress) => 
   const fpc = AztecAddress.fromStringUnsafe(state.fpc!)
   const signer = state.operatorKey
   return connectAztec(NODE_URL, {
-    account: { secret: Fr.fromHexString(state.account.secret), salt: Fr.fromHexString(state.account.salt), signingKey: Fq.fromHexString(state.account.signingKey) },
+    account: accountKeys(state.account),
     fpc: {
       address: fpc,
       getTicket:
@@ -113,26 +136,40 @@ const connectWithFpc = async (state: State, ticket?: (account: AztecAddress) => 
             version: info.rollupVersion,
             account,
             ticketId: randomTicketId(),
-            expiresAt: BigInt(Math.floor(Date.now() / 1000) + 30 * 60),
+            expiresAt: roundedExpiry(Math.floor(Date.now() / 1000), TICKET_TTL_SECONDS),
           })),
     },
   })
 }
 
+/**
+ * The policy `deploy` and `set-policy` schedule. Gas: measured (README "Sizing"): the worst `register*` / `cast` is ~4.5M L2 gas (the
+ * last census leaf of a 65,536-voter round), real ones 0.8-1.1M, DA ~2.5k; the caps leave headroom and are the SDK's session defaults
+ * (`FPC_DEFAULT_GAS_LIMITS`). Fees: three times the current price (a wallet bids the price plus 50%): a base fee above cap / 1.5
+ * makes the FPC refuse sponsored transactions, so alert on it and raise the cap (one hour's delay) before it happens.
+ */
 const policyFromEnv = async (state: State) => {
   const { node } = await nodeInfo()
   const fees = await node.getCurrentMinFees()
   const env = (name: string, fallback: bigint) => (process.env[name] ? BigInt(process.env[name]!) : fallback)
   return {
     ...policySignerHalves(privateKeyToAccount(state.operatorKey).publicKey),
-    max_l2_gas: Number(env('MAX_L2_GAS', 6_540_000n)),
-    max_da_gas: Number(env('MAX_DA_GAS', 117_624n)),
-    // Fifty times the current price: wallets bid the worst predicted price plus padding, and a policy change takes an hour.
-    max_fee_per_l2_gas: env('MAX_FEE_PER_L2_GAS', BigInt(fees.feePerL2Gas) * 50n),
-    max_fee_per_da_gas: env('MAX_FEE_PER_DA_GAS', BigInt(fees.feePerDaGas) * 50n + 1_000_000_000n),
+    max_l2_gas: Number(env('MAX_L2_GAS', BigInt(FPC_DEFAULT_GAS_LIMITS.l2Gas))),
+    max_da_gas: Number(env('MAX_DA_GAS', BigInt(FPC_DEFAULT_GAS_LIMITS.daGas))),
+    max_fee_per_l2_gas: env('MAX_FEE_PER_L2_GAS', BigInt(fees.feePerL2Gas) * 3n),
+    // DA gas is free on the testnet today: leave room for it to become a price.
+    max_fee_per_da_gas: env('MAX_FEE_PER_DA_GAS', BigInt(fees.feePerDaGas) * 3n + 1_000_000_000n),
     max_priority_fee_per_l2_gas: env('MAX_PRIORITY_FEE_PER_L2_GAS', 0n),
     max_priority_fee_per_da_gas: env('MAX_PRIORITY_FEE_PER_DA_GAS', 0n),
   }
+}
+
+/** The admin of a new FPC: `ADMIN_ADDRESS`, or the address of the admin state file. Never the operations account. */
+const adminAddress = async (): Promise<AztecAddress> => {
+  if (process.env.ADMIN_ADDRESS) return AztecAddress.fromStringUnsafe(process.env.ADMIN_ADDRESS)
+  const session = await connect(await loadAdminState())
+  await session.stop()
+  return session.address
 }
 
 const sponsored = async () => {
@@ -159,6 +196,19 @@ const retryUntilMessageSeen = async <T>(send: () => Promise<T>): Promise<T> => {
   }
 }
 
+/** Runs `body` with the FPC's contract, sent from the admin account (the admin state file's keys). */
+const asAdmin = async (body: (contract: CrispFpcContract, session: AztecSession) => Promise<void>) => {
+  const state = await loadState()
+  const session = await connect(await loadAdminState())
+  try {
+    const contract = CrispFpcContract.at(AztecAddress.fromStringUnsafe(state.fpc!), session.wallet)
+    await session.wallet.registerContract((await session.node.getContract(contract.address))!, CrispFpcContractArtifact)
+    await body(contract, session)
+  } finally {
+    await session.stop()
+  }
+}
+
 const commands: Record<string, (args: string[]) => Promise<void>> = {
   async init() {
     const path = await statePath()
@@ -175,11 +225,25 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
     await session.stop()
   },
 
+  async 'init-admin'() {
+    const path = await adminStatePath()
+    if (existsSync(path)) throw new Error(`${path} exists`)
+    const admin: AdminState = { account: { secret: Fr.random().toString(), salt: Fr.random().toString(), signingKey: Fq.random().toString() } }
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, JSON.stringify(admin, null, 2), { mode: 0o600 })
+    const session = await connect(admin)
+    console.log(`admin state: ${path}`)
+    console.log(`admin account: ${session.address.toString()}`)
+    console.log('Keep that file off the machine that signs tickets (offline, or the signer of a multisig); `deploy` needs only the address (ADMIN_ADDRESS).')
+    await session.stop()
+  },
+
   async deploy() {
     await refuseMainnet()
     const state = await loadState()
     const session = await connect(state)
     try {
+      const admin = await adminAddress()
       const policy = await policyFromEnv(state)
       console.log('policy', JSON.stringify(policy, (_, v) => (typeof v === 'bigint' ? v.toString() : v)))
       let paymentMethod: SponsoredFeePaymentMethod | FeeJuicePaymentMethodWithClaim
@@ -194,11 +258,12 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
       } else {
         paymentMethod = await sponsored()
       }
-      const { contract } = await retryUntilMessageSeen(() => CrispFpcContract.deploy(session.wallet, session.address, policy).send({ from: session.address, fee: { paymentMethod } }))
+      const { contract } = await retryUntilMessageSeen(() => CrispFpcContract.deploy(session.wallet, admin, policy).send({ from: session.address, fee: { paymentMethod } }))
       delete state.claim
+      delete (state as State & { crisp?: string }).crisp // the proof's throwaway CrispAztec belongs to the FPC under test
       state.fpc = contract.address.toString()
       await saveState(state)
-      console.log(`CrispFpc deployed at ${state.fpc}`)
+      console.log(`CrispFpc deployed at ${state.fpc}, admin ${admin.toString()}`)
       console.log('Its policy takes effect one hour after the deployment block; nothing is sponsored before.')
     } finally {
       await session.stop()
@@ -290,6 +355,7 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
       await session.wallet.registerContract((await session.node.getContract(contract.address))!, CrispFpcContractArtifact)
       const show = (v: unknown) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? x.toString() : x))
       console.log('admin ', (await contract.methods.get_admin().simulate({ from: session.address })).result.toString())
+      console.log('pending admin', (await contract.methods.get_pending_admin().simulate({ from: session.address })).result.toString())
       console.log('policy', show((await contract.methods.get_policy().simulate({ from: session.address })).result))
     } finally {
       await session.stop()
@@ -299,15 +365,28 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
   async 'set-policy'() {
     await refuseMainnet()
     const state = await loadState()
-    const session = await connect(state)
-    try {
-      const contract = CrispFpcContract.at(AztecAddress.fromStringUnsafe(state.fpc!), session.wallet)
-      await session.wallet.registerContract((await session.node.getContract(contract.address))!, CrispFpcContractArtifact)
+    await asAdmin(async (contract, session) => {
       await contract.methods.set_policy(await policyFromEnv(state)).send({ from: session.address, fee: { paymentMethod: await sponsored() } })
       console.log('scheduled; it takes effect after the policy delay (one hour)')
-    } finally {
-      await session.stop()
-    }
+    })
+  },
+
+  async 'propose-admin'([address]) {
+    await refuseMainnet()
+    if (!address) throw new Error('usage: pnpm fpc propose-admin <address>')
+    const proposed = AztecAddress.fromStringUnsafe(address)
+    await asAdmin(async (contract, session) => {
+      await contract.methods.propose_admin(proposed).send({ from: session.address, fee: { paymentMethod: await sponsored() } })
+      console.log(`proposed ${proposed.toString()}; it becomes the admin when it runs \`pnpm fpc accept-admin\` (with its own admin state file)`)
+    })
+  },
+
+  async 'accept-admin'() {
+    await refuseMainnet()
+    await asAdmin(async (contract, session) => {
+      await contract.methods.accept_admin().send({ from: session.address, fee: { paymentMethod: await sponsored() } })
+      console.log(`${session.address.toString()} is now the admin`)
+    })
   },
 
   async ticket([account]) {
@@ -319,7 +398,7 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
       version: info.rollupVersion,
       account,
       ticketId: randomTicketId(),
-      expiresAt: BigInt(Math.floor(Date.now() / 1000) + 30 * 60),
+      expiresAt: roundedExpiry(Math.floor(Date.now() / 1000), TICKET_TTL_SECONDS),
     })
     console.log(JSON.stringify(ticket, (_, v) => (typeof v === 'bigint' ? v.toString() : v)))
   },

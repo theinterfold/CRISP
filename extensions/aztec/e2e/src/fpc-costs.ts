@@ -13,6 +13,7 @@ import { createAztecNodeClient } from '@aztec-labs/aztec.js/node'
 import { Fr } from '@aztec-labs/foundation/curves/bn254'
 import { queryAllPublicLogsByTags, Tag } from '@aztec-labs/stdlib/logs'
 import { formatUnits } from 'viem'
+import { DA_BYTES_PER_FIELD, DA_GAS_PER_BYTE, TX_DA_GAS_OVERHEAD } from '@aztec-labs/constants'
 
 const KINDS = { registration: 2, ballot: 1 } as const
 
@@ -21,19 +22,24 @@ export const costs = async (nodeUrl: string, contract: string, count = 8) => {
   for (const [kind, tag] of Object.entries(KINDS)) {
     const [logs] = await queryAllPublicLogsByTags(node, { contractAddress: AztecAddress.fromStringUnsafe(contract), tags: [new Tag(new Fr(BigInt(tag)))] })
     const latest = logs.slice(-count)
-    const rows: { fee: bigint; price: bigint; block: number }[] = []
+    const rows: { fee: bigint; price: bigint; daPrice: bigint; block: number; daGas: bigint }[] = []
     for (const log of latest) {
       const receipt = await node.getTxReceipt(log.txHash)
       const block = await node.getBlock(log.blockNumber)
       if (receipt.transactionFee === undefined || !block) continue
-      rows.push({ fee: receipt.transactionFee, price: block.header.globalVariables.gasFees.feePerL2Gas, block: Number(log.blockNumber) })
+      const effect = await node.getTxEffect(log.txHash)
+      // DA gas is what the tx effect occupies in the blob, plus a fixed overhead.
+      const daGas = effect ? BigInt(effect.data.toBlobFields().length * DA_BYTES_PER_FIELD * DA_GAS_PER_BYTE + TX_DA_GAS_OVERHEAD) : 0n
+      const { feePerL2Gas, feePerDaGas } = block.header.globalVariables.gasFees
+      rows.push({ fee: receipt.transactionFee, price: feePerL2Gas, daPrice: feePerDaGas, block: Number(log.blockNumber), daGas })
     }
     if (rows.length === 0) {
       console.log(`${kind}: no logs`)
       continue
     }
     for (const row of rows) {
-      console.log(`${kind}: block ${row.block} fee ${formatUnits(row.fee, 18)} FJ at ${row.price} per L2 gas (~${row.fee / row.price} L2 gas)`)
+      const l2Gas = (row.fee - row.daGas * row.daPrice) / row.price
+      console.log(`${kind}: block ${row.block} fee ${formatUnits(row.fee, 18)} FJ at ${row.price} per L2 gas: ~${l2Gas} L2 gas, ${row.daGas} DA gas`)
     }
   }
 }

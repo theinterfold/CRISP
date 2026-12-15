@@ -95,26 +95,35 @@ export class CrispFpcContract extends ContractBase {
   }
   
 
-  public static get storage(): ContractStorageLayout<'admin' | 'policy'> {
+  public static get storage(): ContractStorageLayout<'admin' | 'pending_admin' | 'policy'> {
       return {
         admin: {
       slot: new Fr(1n),
     },
-policy: {
+pending_admin: {
       slot: new Fr(2n),
+    },
+policy: {
+      slot: new Fr(3n),
     }
-      } as ContractStorageLayout<'admin' | 'policy'>;
+      } as ContractStorageLayout<'admin' | 'pending_admin' | 'policy'>;
     }
     
 
   /** Type-safe wrappers for the public methods exposed by the contract. */
   public declare methods: {
     
+    /** accept_admin() */
+    accept_admin: (() => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
+
     /** constructor(admin: struct, policy: struct) */
     constructor: ((admin: AztecAddressLike, policy: { signer_x: FieldLike[], signer_y: FieldLike[], max_l2_gas: (bigint | number), max_da_gas: (bigint | number), max_fee_per_l2_gas: (bigint | number), max_fee_per_da_gas: (bigint | number), max_priority_fee_per_l2_gas: (bigint | number), max_priority_fee_per_da_gas: (bigint | number) }) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
 
     /** get_admin() */
     get_admin: (() => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
+
+    /** get_pending_admin() */
+    get_pending_admin: (() => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
 
     /** get_policy() */
     get_policy: (() => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
@@ -122,11 +131,11 @@ policy: {
     /** offchain_receive(messages: struct) */
     offchain_receive: ((messages: { ciphertext: FieldLike[], recipient: AztecAddressLike, tx_hash: OptionLike<FieldLike>, anchor_block_timestamp: (bigint | number) }[]) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
 
+    /** propose_admin(new_admin: struct) */
+    propose_admin: ((new_admin: AztecAddressLike) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
+
     /** public_dispatch(selector: field) */
     public_dispatch: ((selector: FieldLike) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
-
-    /** set_admin(admin: struct) */
-    set_admin: ((admin: AztecAddressLike) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
 
     /** set_policy(policy: struct) */
     set_policy: ((policy: { signer_x: FieldLike[], signer_y: FieldLike[], max_l2_gas: (bigint | number), max_da_gas: (bigint | number), max_fee_per_l2_gas: (bigint | number), max_fee_per_da_gas: (bigint | number), max_priority_fee_per_l2_gas: (bigint | number), max_priority_fee_per_da_gas: (bigint | number) }) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;

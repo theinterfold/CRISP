@@ -182,7 +182,7 @@ unconstrained fn gas_at_the_caps_reaches_the_election() {
         setup,
         gas(
             Gas::new(MAX_DA_GAS, MAX_L2_GAS),
-            Gas::new(MAX_DA_GAS, MAX_L2_GAS),
+            Gas::new(0, 0),
             GasFees::new(MAX_FEE, MAX_FEE),
             GasFees::new(0, 0),
         ),
@@ -201,22 +201,16 @@ unconstrained fn da_gas_above_the_cap_is_refused() {
     sponsor_with_gas(setup, limits(0, MAX_DA_GAS + 1));
 }
 
-#[test(should_fail_with = "l2 teardown gas limit above the policy")]
-unconstrained fn l2_teardown_gas_above_the_cap_is_refused() {
+#[test(should_fail_with = "teardown gas limits must be zero")]
+unconstrained fn an_l2_teardown_gas_limit_is_refused() {
     let setup = deploy();
-    sponsor_with_gas(
-        setup,
-        gas(Gas::new(0, 0), Gas::new(0, MAX_L2_GAS + 1), GasFees::new(0, 0), GasFees::new(0, 0)),
-    );
+    sponsor_with_gas(setup, gas(Gas::new(0, 0), Gas::new(0, 1), GasFees::new(0, 0), GasFees::new(0, 0)));
 }
 
-#[test(should_fail_with = "da teardown gas limit above the policy")]
-unconstrained fn da_teardown_gas_above_the_cap_is_refused() {
+#[test(should_fail_with = "teardown gas limits must be zero")]
+unconstrained fn a_da_teardown_gas_limit_is_refused() {
     let setup = deploy();
-    sponsor_with_gas(
-        setup,
-        gas(Gas::new(0, 0), Gas::new(MAX_DA_GAS + 1, 0), GasFees::new(0, 0), GasFees::new(0, 0)),
-    );
+    sponsor_with_gas(setup, gas(Gas::new(0, 0), Gas::new(1, 0), GasFees::new(0, 0), GasFees::new(0, 0)));
 }
 
 #[test(should_fail_with = "l2 gas fee above the policy")]
@@ -262,9 +256,9 @@ unconstrained fn only_the_admin_sets_the_policy() {
 }
 
 #[test(should_fail_with = "caller is not the admin")]
-unconstrained fn only_the_admin_names_an_admin() {
+unconstrained fn only_the_admin_proposes_an_admin() {
     let setup = deploy();
-    let _ = setup.env.call_public(setup.user, CrispFpc::at(setup.fpc).set_admin(setup.user));
+    let _ = setup.env.call_public(setup.user, CrispFpc::at(setup.fpc).propose_admin(setup.user));
 }
 
 #[test(should_fail_with = "fee payer must be elected")]
@@ -300,16 +294,64 @@ unconstrained fn a_new_signer_is_not_accepted_before_the_delay() {
 }
 
 #[test]
-unconstrained fn the_admin_can_hand_over() {
+unconstrained fn a_proposal_changes_nothing_until_accepted() {
     let setup = deploy();
-    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).set_admin(setup.user));
+    assert_eq(setup.env.execute_utility(CrispFpc::at(setup.fpc).get_pending_admin()), AztecAddress::zero());
+    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).propose_admin(setup.user));
+    assert_eq(setup.env.execute_utility(CrispFpc::at(setup.fpc).get_pending_admin()), setup.user);
+    assert_eq(setup.env.execute_utility(CrispFpc::at(setup.fpc).get_admin()), setup.admin);
+    // The proposer still administers.
+    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).set_policy(policy(SIGNER_B_X, SIGNER_B_Y)));
+}
+
+#[test]
+unconstrained fn the_proposed_admin_accepts() {
+    let setup = deploy();
+    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).propose_admin(setup.user));
+    let _ = setup.env.call_public(setup.user, CrispFpc::at(setup.fpc).accept_admin());
     assert_eq(setup.env.execute_utility(CrispFpc::at(setup.fpc).get_admin()), setup.user);
+    assert_eq(setup.env.execute_utility(CrispFpc::at(setup.fpc).get_pending_admin()), AztecAddress::zero());
     let _ = setup.env.call_public(setup.user, CrispFpc::at(setup.fpc).set_policy(policy(SIGNER_B_X, SIGNER_B_Y)));
+}
+
+#[test(should_fail_with = "caller is not the proposed admin")]
+unconstrained fn another_account_cannot_accept() {
+    let setup = deploy();
+    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).propose_admin(setup.user));
+    let _ = setup.env.call_public(setup.user2, CrispFpc::at(setup.fpc).accept_admin());
+}
+
+#[test(should_fail_with = "caller is not the proposed admin")]
+unconstrained fn the_proposer_cannot_accept_for_the_proposed() {
+    let setup = deploy();
+    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).propose_admin(setup.user));
+    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).accept_admin());
+}
+
+#[test(should_fail_with = "no admin is proposed")]
+unconstrained fn nothing_to_accept_without_a_proposal() {
+    let setup = deploy();
+    let _ = setup.env.call_public(setup.user, CrispFpc::at(setup.fpc).accept_admin());
+}
+
+#[test(should_fail_with = "the new admin cannot be the zero address")]
+unconstrained fn the_zero_address_is_refused() {
+    let setup = deploy();
+    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).propose_admin(AztecAddress::zero()));
 }
 
 #[test(should_fail_with = "caller is not the admin")]
 unconstrained fn the_old_admin_loses_power() {
     let setup = deploy();
-    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).set_admin(setup.user));
+    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).propose_admin(setup.user));
+    let _ = setup.env.call_public(setup.user, CrispFpc::at(setup.fpc).accept_admin());
     let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).set_policy(policy(SIGNER_B_X, SIGNER_B_Y)));
+}
+
+#[test(should_fail_with = "caller is not the proposed admin")]
+unconstrained fn a_new_proposal_replaces_the_old() {
+    let setup = deploy();
+    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).propose_admin(setup.user));
+    let _ = setup.env.call_public(setup.admin, CrispFpc::at(setup.fpc).propose_admin(setup.user2));
+    let _ = setup.env.call_public(setup.user, CrispFpc::at(setup.fpc).accept_admin());
 }

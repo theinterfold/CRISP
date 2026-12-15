@@ -28,6 +28,16 @@ and the result of the round (tally, every transaction hash) in `.work/report.jso
 - Network access on first use (interfold release assets, `bb`, `circuits2.zkpassport.id`), free ports `4000`, `13151`, `13415`,
   `8090`, and several GB of disk.
 
+## `CrispFpc` tools
+
+- `pnpm fpc <command>`: operate a `CrispFpc` on a live network (testnet): deploy, fund, policy, admin handover, `prove`, `costs`
+  (`src/fpc.ts`; the runbook is `../contracts/crisp_fpc/README.md`). The ticket key and the admin key live in **separate** state files.
+- `pnpm fpc:local`: the ticket rules end to end on a local network (`aztec start --local-network`): a valid ticket sponsors a transaction
+  and the FPC is debited the receipt's fee; the same ticket, an expired one, a foreign signature, a teardown allowance and gas above the
+  cap are refused; a transaction whose app call reverts in public is included, paid by the FPC, and spends its ticket. It deploys its own
+  FPC, bridges Fee Juice from the local anvil (account 9 of the mnemonic below) and warps the clock past the policy's one-hour delay.
+  It is **not in CI**: no workflow starts a local network, and neither does `pnpm e2e` (which needs one already running).
+
 ## Accounts
 
 The local network's sequencer publishes to L1 from the default anvil mnemonic's index 0, so the harness never sends from it (a second

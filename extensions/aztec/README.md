@@ -1,7 +1,7 @@
 # CRISP on Aztec
 
 Voters register with ZKPassport and cast CRISP ballots on Aztec v6; Interfold, the committee and the compute stay on Ethereum.
-The poll creator makes one L1 transaction (`Interfold.request`); voter transactions are paid by Aztec's SponsoredFPC on the testnet and by `CrispFpc` (single-use operator tickets) where there is none; every relay
+The poll creator makes one L1 transaction (`Interfold.request`); voter transactions are paid by Aztec's SponsoredFPC on the testnet and by `CrispFpc` (single-use tickets the CRISP server issues against a credential) where there is none; every relay
 step is permissionless (`keeper/`). See `../README.md` for the cross-chain flow.
 
 | Path | Contents |

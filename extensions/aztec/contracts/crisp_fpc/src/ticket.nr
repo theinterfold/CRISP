@@ -59,8 +59,9 @@ pub fn ticket_nullifier(ticket_id: Field) -> Field {
 pub fn assert_within_policy(gas: GasSettings, policy: Policy) {
     assert(gas.gas_limits.l2_gas <= policy.max_l2_gas, "l2 gas limit above the policy");
     assert(gas.gas_limits.da_gas <= policy.max_da_gas, "da gas limit above the policy");
-    assert(gas.teardown_gas_limits.l2_gas <= policy.max_l2_gas, "l2 teardown gas limit above the policy");
-    assert(gas.teardown_gas_limits.da_gas <= policy.max_da_gas, "da teardown gas limit above the policy");
+    // Nothing runs in teardown (the FPC has no teardown call), so any teardown allowance is pure exposure.
+    assert_eq(gas.teardown_gas_limits.l2_gas, 0, "teardown gas limits must be zero");
+    assert_eq(gas.teardown_gas_limits.da_gas, 0, "teardown gas limits must be zero");
     assert(gas.max_fees_per_gas.fee_per_l2_gas <= policy.max_fee_per_l2_gas, "l2 gas fee above the policy");
     assert(gas.max_fees_per_gas.fee_per_da_gas <= policy.max_fee_per_da_gas, "da gas fee above the policy");
     assert(

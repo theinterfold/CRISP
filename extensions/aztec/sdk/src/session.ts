@@ -16,7 +16,7 @@ import { Gas } from '@aztec-labs/stdlib/gas'
 import type { AztecNode } from '@aztec-labs/stdlib/interfaces/client'
 import { EmbeddedWallet, type EmbeddedWalletOptions } from '@aztec-labs/wallets/embedded'
 
-import { CrispFpcFeePaymentMethod } from './fpc'
+import { CrispFpcFeePaymentMethod, FPC_DEFAULT_GAS_LIMITS } from './fpc'
 import type { FeeTicket } from './fpc-ticket'
 
 /**
@@ -33,10 +33,16 @@ export type AztecSession = {
   /** The account every transaction is sent from. A ZKPassport proof is bound to this address. */
   address: AztecAddress
   /**
-   * How every transaction pays. With a `CrispFpc` the gas limits are fixed (`ConnectOptions.fpc.gasLimits`): the wallet would
-   * otherwise simulate with estimation limits far above the FPC's policy, and the FPC refuses those.
+   * How every transaction pays. With a `CrispFpc` the gas limits are fixed (`ConnectOptions.fpc.gasLimits`, default
+   * `FPC_DEFAULT_GAS_LIMITS`) and teardown limits are zero: the wallet would otherwise simulate with estimation limits far above the
+   * FPC's policy, and the FPC refuses those.
    */
-  fee: { paymentMethod?: FeePaymentMethod; gasSettings?: { gasLimits: Gas; teardownGasLimits: Gas } }
+  fee: {
+    paymentMethod?: FeePaymentMethod
+    gasSettings?: { gasLimits: Gas; teardownGasLimits: Gas }
+  }
+  /** Called after every send: it spends the account's `CrispFpc` ticket, so the next transaction needs a new one. Set only with `ConnectOptions.fpc`. */
+  ticketSpent?: () => void
   /** The rollup version L1 messages are addressed to. */
   rollupVersion: number
   /** The L1 chain the rollup settles on. */
@@ -66,15 +72,17 @@ export type ConnectOptions = {
    */
   feeFromAccount?: boolean
   /**
-   * Pay fees through this `CrispFpc` instead of the SponsoredFPC: its address and where the account's tickets come from (the
-   * operator's service: `signFeeTicket` on its side). The FPC must be deployed; the wallet learns its instance from the node.
+   * Pay fees through this `CrispFpc` instead of the SponsoredFPC: its address and where the account's tickets come from (the CRISP
+   * server's issuer: `requestFeeTicket`; an app never signs tickets). The FPC must be deployed; the wallet learns its instance from the node.
    */
   fpc?: {
     address: AztecAddress
     getTicket: (account: AztecAddress) => Promise<FeeTicket>
     /**
      * The gas limits of every transaction: at most the policy's `max_l2_gas` and `max_da_gas`, at least what the dearest call uses
-     * (a `cast` or a registration). Gas is charged as used, not as limited. Default: the node's per-transaction maximum (`txsLimits.gas`), which is also what a wallet declares without limits.
+     * (a `cast` or a registration at the last census leaf). Gas is charged as used, not as limited, but the fee payer must
+     * cover limit × fee bid, so keep them close to the worst real transaction. Default: `FPC_DEFAULT_GAS_LIMITS`, the
+     * caps of the policy `pnpm fpc deploy` schedules.
      */
     gasLimits?: { l2Gas: number; daGas: number }
   }
@@ -92,6 +100,7 @@ export const connectAztec = async (nodeUrl: string, options: ConnectOptions = {}
     if (options.fpc && options.feeFromAccount) throw new Error('Pay fees through a CrispFpc or from the account, not both')
     let paymentMethod: FeePaymentMethod | undefined
     let gasSettings: AztecSession['fee']['gasSettings']
+    let ticketSpent: (() => void) | undefined
     if (options.feeFromAccount) {
       paymentMethod = undefined
     } else if (options.fpc) {
@@ -100,8 +109,10 @@ export const connectAztec = async (nodeUrl: string, options: ConnectOptions = {}
       // Dynamic so that the artifact (1.7 MB) is a chunk only a session with a CrispFpc fetches.
       const { CrispFpcContractArtifact } = await import('./bindings/CrispFpc')
       await wallet.registerContract(instance, CrispFpcContractArtifact)
-      paymentMethod = new CrispFpcFeePaymentMethod(options.fpc.address, account.address, options.fpc.getTicket)
-      const { l2Gas, daGas } = options.fpc.gasLimits ?? (await node.getNodeInfo()).txsLimits.gas
+      const fpcPayment = new CrispFpcFeePaymentMethod(options.fpc.address, account.address, options.fpc.getTicket)
+      paymentMethod = fpcPayment
+      ticketSpent = () => fpcPayment.invalidate()
+      const { l2Gas, daGas } = options.fpc.gasLimits ?? FPC_DEFAULT_GAS_LIMITS
       gasSettings = { gasLimits: new Gas(daGas, l2Gas), teardownGasLimits: new Gas(0, 0) }
     } else {
       const fpc = await sponsoredFpc()
@@ -114,6 +125,7 @@ export const connectAztec = async (nodeUrl: string, options: ConnectOptions = {}
       wallet,
       address: account.address,
       fee: { ...(paymentMethod && { paymentMethod }), ...(gasSettings && { gasSettings }) },
+      ...(ticketSpent && { ticketSpent }),
       rollupVersion: await node.getVersion(),
       l1ChainId: await node.getChainId(),
       stop: () => wallet.stop(),

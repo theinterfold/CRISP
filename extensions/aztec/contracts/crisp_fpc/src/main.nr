@@ -35,6 +35,8 @@ pub contract CrispFpc {
     #[storage]
     struct Storage<Context> {
         admin: PublicMutable<AztecAddress, Context>,
+        /// Proposed by the admin, not an admin until it accepts (`accept_admin`); zero when none is proposed.
+        pending_admin: PublicMutable<AztecAddress, Context>,
         policy: DelayedPublicMutable<Policy, POLICY_DELAY, Context>,
     }
 
@@ -93,15 +95,35 @@ pub contract CrispFpc {
         self.storage.policy.schedule_value_change(policy);
     }
 
+    /// First step of a handover: names the next admin. Nothing changes until that account calls `accept_admin`, so a
+    /// mistyped address cannot lock the contract; propose again to replace a proposal. The zero address is refused (it
+    /// would only cancel; accepting is impossible for it).
     #[external("public")]
-    fn set_admin(admin: AztecAddress) {
+    fn propose_admin(new_admin: AztecAddress) {
         assert_eq(self.storage.admin.read(), self.msg_sender(), "caller is not the admin");
-        self.storage.admin.write(admin);
+        assert(!new_admin.is_zero(), "the new admin cannot be the zero address");
+        self.storage.pending_admin.write(new_admin);
+    }
+
+    /// Second step: the proposed account takes over.
+    #[external("public")]
+    fn accept_admin() {
+        let pending = self.storage.pending_admin.read();
+        assert(!pending.is_zero(), "no admin is proposed");
+        assert_eq(pending, self.msg_sender(), "caller is not the proposed admin");
+        self.storage.admin.write(pending);
+        self.storage.pending_admin.write(AztecAddress::zero());
     }
 
     #[external("utility")]
     unconstrained fn get_admin() -> AztecAddress {
         self.storage.admin.read()
+    }
+
+    /// The proposed admin, zero when none.
+    #[external("utility")]
+    unconstrained fn get_pending_admin() -> AztecAddress {
+        self.storage.pending_admin.read()
     }
 
     /// The policy in effect now.

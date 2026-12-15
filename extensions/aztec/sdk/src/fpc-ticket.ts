@@ -76,3 +76,77 @@ export const policySignerHalves = (publicKey: Hex): { signer_x: [bigint, bigint]
     signer_y: [half(key.slice(32, 48)), half(key.slice(48, 64))],
   }
 }
+
+/** Tickets expire on these boundaries (seconds): a precise `expires_at` would single out a transaction among the others in the pool. */
+export const FEE_TICKET_EXPIRY_GRANULARITY = 600
+
+/**
+ * The `expires_at` of a ticket issued at `nowSeconds` and valid for about `ttlSeconds`: the instant rounded **down** to a 10-minute
+ * boundary, so every ticket issued in a window shares an expiry and the field does not tell transactions apart. The ticket's real
+ * lifetime is therefore `ttl - (0..10 min)`: choose a TTL of at least 10 minutes plus the proving time (25 minutes is the default).
+ */
+export const roundedExpiry = (nowSeconds: bigint | number, ttlSeconds: bigint | number): bigint => {
+  const granularity = BigInt(FEE_TICKET_EXPIRY_GRANULARITY)
+  const at = BigInt(nowSeconds) + BigInt(ttlSeconds)
+  return at - (at % granularity)
+}
+
+/** What the CRISP server's `GET voting/remote-input/fee-ticket/config` answers: the fee payer it issues tickets for. */
+export type FeeTicketConfig = { fpc: Hex; chainId: number; rollupVersion: number }
+
+/**
+ * Asks the CRISP server for a ticket (`POST voting/remote-input/fee-ticket`). The server decides from the credential:
+ *  - `cast`: the staging-pass `tag` of an accepted staging for this round (a few tickets per pass);
+ *  - `register`: the ZKPassport proof the registration will carry (a couple of tickets per person and round).
+ * `account` is the throwaway account the transaction is sent from, and only that one: the ticket is bound to it.
+ */
+export type FeeTicketServerRequest =
+  | { kind: 'cast'; e3Id: bigint | string; tag: Hex; account: { toString(): string } | Hex }
+  | { kind: 'register'; e3Id: bigint | string; proof: string; account: { toString(): string } | Hex }
+
+/** The server refused or failed a ticket request. `status`: 403 refused credential, 429 limit or budget, 503 no fee configuration. */
+export class FeeTicketError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+    this.name = 'FeeTicketError'
+  }
+}
+
+const SERVER_PATH = 'voting/remote-input/fee-ticket'
+const trimSlash = (url: string) => url.replace(/\/+$/, '')
+
+const refusal = async (what: string, response: Response) => {
+  let detail = await response.text()
+  try {
+    detail = (JSON.parse(detail) as { error?: string }).error ?? detail
+  } catch {
+    // not JSON: keep the text
+  }
+  return new FeeTicketError(`CRISP server ${what} failed (${response.status}): ${detail}`, response.status)
+}
+
+/** The fee payer, L1 chain and rollup version the server issues for, so a client can check what sponsors it. */
+export const getFeeTicketConfig = async (serverUrl: string, fetchImpl: typeof fetch = fetch): Promise<FeeTicketConfig> => {
+  const response = await fetchImpl(`${trimSlash(serverUrl)}/${SERVER_PATH}/config`)
+  if (!response.ok) throw await refusal('fee ticket config', response)
+  return (await response.json()) as FeeTicketConfig
+}
+
+/** Requests one ticket from the CRISP server for `request.account`. */
+export const requestFeeTicket = async (serverUrl: string, request: FeeTicketServerRequest, fetchImpl: typeof fetch = fetch): Promise<FeeTicket> => {
+  const common = { e3Id: request.e3Id.toString(), account: request.account.toString() }
+  const body = request.kind === 'cast' ? { kind: 'cast', ...common, tag: request.tag } : { kind: 'register', ...common, proof: request.proof }
+  const response = await fetchImpl(`${trimSlash(serverUrl)}/${SERVER_PATH}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok) throw await refusal('fee ticket request', response)
+
+  const ticket = (await response.json()) as { ticketId: string; expiresAt: string | number; signature: Hex }
+  if (hexToBytes(ticket.signature).length !== 64) throw new FeeTicketError('the server returned a malformed ticket signature', 502)
+  return { ticketId: BigInt(ticket.ticketId), expiresAt: BigInt(ticket.expiresAt), signature: ticket.signature }
+}

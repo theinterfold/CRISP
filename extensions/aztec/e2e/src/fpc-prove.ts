@@ -25,7 +25,8 @@ import { sepolia } from 'viem/chains'
 
 import { CrispAztecContract, CrispAztecContractArtifact } from '../../sdk/src/bindings/CrispAztec'
 import { SECRET_HASH } from '../../sdk/src/constants'
-import { type FeeTicket, randomTicketId, signFeeTicket } from '../../sdk/src/fpc-ticket'
+import { Gas } from '@aztec-labs/stdlib/gas'
+import { type FeeTicket, randomTicketId, roundedExpiry, signFeeTicket } from '../../sdk/src/fpc-ticket'
 import { roundContent } from '../../sdk/src/messages'
 import type { AztecSession } from '../../sdk/src/session'
 import type { State } from './fpc'
@@ -62,6 +63,7 @@ const throwawayCrisp = async (deps: Deps, session: AztecSession, l1Key: Hex) => 
     new Fr(1),
     1,
     AztecAddress.fromBigIntUnsafe(1n),
+    true,
   ).send({ from: session.address, fee: { paymentMethod: await deps.sponsored() } })
   stateWithCrisp.crisp = contract.address.toString()
   await deps.saveState(stateWithCrisp)
@@ -98,7 +100,7 @@ export const prove = async (deps: Deps) => {
   // Setup: a CrispAztec to call, and a ROUND message for it.
   const setup = await deps.connect()
   let crisp: CrispAztecContract
-  let round: { roundId: bigint; numOptions: bigint; credits: bigint; inputStart: bigint; inputEnd: bigint; inputLimit: bigint; scopeHash: bigint; minAge: bigint; allowMockDocuments: boolean; nationalityMode: number; nationalityCommitment: bigint }
+  let round: { roundId: bigint; numOptions: bigint; credits: bigint; inputStart: bigint; inputEnd: bigint; censusLimit: bigint; scopeHash: bigint; minAge: bigint; allowMockDocuments: boolean; nationalityMode: number; nationalityCommitment: bigint }
   let leafIndex: bigint
   try {
     crisp = await throwawayCrisp(deps, setup, l1Key)
@@ -108,7 +110,7 @@ export const prove = async (deps: Deps) => {
       credits: 10n,
       inputStart: BigInt(Math.floor(Date.now() / 1000) + 3600),
       inputEnd: BigInt(Math.floor(Date.now() / 1000) + 7200),
-      inputLimit: 16n,
+      censusLimit: 16n,
       scopeHash: 1n,
       minAge: 0n,
       allowMockDocuments: true,
@@ -143,7 +145,7 @@ export const prove = async (deps: Deps) => {
       round.credits,
       round.inputStart,
       round.inputEnd,
-      round.inputLimit,
+      round.censusLimit,
       round.scopeHash,
       round.minAge,
       round.allowMockDocuments,
@@ -151,12 +153,14 @@ export const prove = async (deps: Deps) => {
       round.nationalityCommitment,
       leafIndex,
     ).send({ from: voter.address, fee: voter.fee })
+    voter.ticketSpent?.() // a send spends the account's ticket: the next transaction asks for another
     const after = await balance()
     console.log(`1. CrispAztec.open_round, paid by the FPC: tx ${receipt.txHash} block ${receipt.blockNumber} fee ${fj(receipt.transactionFee ?? 0n)}; FPC ${fj(before)} -> ${fj(after)} (-${fj(before - after)})`)
 
     // 2. A plain transaction.
     const plainBefore = await balance()
     const plain = await new BatchCall(voter.wallet, []).send({ from: voter.address, fee: voter.fee })
+    voter.ticketSpent?.()
     const plainAfter = await balance()
     console.log(`2. an empty call batch (no CrispAztec call), valid ticket: tx ${plain.receipt.txHash} fee ${fj(plain.receipt.transactionFee ?? 0n)}; FPC -${fj(plainBefore - plainAfter)}`)
   } finally {
@@ -172,19 +176,36 @@ export const prove = async (deps: Deps) => {
       version: info.rollupVersion,
       account: who ?? account,
       ticketId: randomTicketId(),
-      expiresAt: expiresAt ?? BigInt(Math.floor(Date.now() / 1000) + 1800),
+      expiresAt: expiresAt ?? roundedExpiry(Math.floor(Date.now() / 1000), 25 * 60),
     })
 
   const stranger = generatePrivateKey()
   const refused = [
     ['a ticket signed by another key', ticketFor(stranger)],
     ['a ticket made for another account', ticketFor(operator, AztecAddress.fromBigIntUnsafe(0x1234n))],
-    ['an expired ticket', ticketFor(operator, undefined, BigInt(Math.floor(Date.now() / 1000) - 600))],
+    ['an expired ticket', ticketFor(operator, undefined, roundedExpiry(Math.floor(Date.now() / 1000), -1200))],
   ] as const
   for (const [what, ticket] of refused) {
     const session = await deps.connectWithFpc(ticket)
     try {
       await expectRefused(what, () => new BatchCall(session.wallet, []).send({ from: session.address, fee: session.fee }))
+    } finally {
+      await session.stop()
+    }
+  }
+
+  // Gas settings outside the policy, with a valid ticket: a teardown allowance (must be zero), and limits above the cap.
+  const limits = (kind: 'teardown' | 'l2') => (session: AztecSession): AztecSession['fee'] => {
+    const { gasLimits, teardownGasLimits } = session.fee.gasSettings!
+    return {
+      ...session.fee,
+      gasSettings: kind === 'teardown' ? { gasLimits, teardownGasLimits: new Gas(0, 1) } : { gasLimits: new Gas(gasLimits.daGas, gasLimits.l2Gas * 2), teardownGasLimits },
+    }
+  }
+  for (const [what, kind] of [['a non-zero teardown gas limit', 'teardown'], ['an L2 gas limit above the policy cap', 'l2']] as const) {
+    const session = await deps.connectWithFpc(ticketFor(operator))
+    try {
+      await expectRefused(what, () => new BatchCall(session.wallet, []).send({ from: session.address, fee: limits(kind)(session) }))
     } finally {
       await session.stop()
     }
