@@ -177,6 +177,14 @@ export const stageWithNextPass = async (args: {
     let rateDeadline: number | undefined
     let ratePause = RATE_START_MS
     let reproved = 0
+    // The earliest window still open: a pass is never sent, nor waited for, past any of them.
+    const limit = () => Math.min(rootDeadline ?? Infinity, rateDeadline ?? Infinity)
+    // Wait `ms`, but no longer than the window allows, and report `error` if the window is closed before or after.
+    const pause = async (error: unknown, ms: number) => {
+      if (Date.now() >= limit()) throw error
+      await sleep(Math.min(ms, limit() - Date.now()))
+      if (Date.now() >= limit()) throw error
+    }
     for (;;) {
       try {
         return { attestation: await args.stage(pass), counter }
@@ -184,18 +192,19 @@ export const stageWithNextPass = async (args: {
         const refusal = error instanceof Error ? error.message : ''
         if (refusal.includes(TAG_USED)) break
         if (refusal.includes(STALE_ROOT) && args.refresh && reproved < STALE_RETRIES) {
+          if (Date.now() >= limit()) throw error
           reproved++
           await args.refresh()
           pass = await args.prove(counter)
+          // The refresh and the proof take time: a window that closed meanwhile closes the send too.
+          if (Date.now() >= limit()) throw error
         } else if (refusal.includes(UNKNOWN_ROOT)) {
           rootDeadline ??= Date.now() + ROOT_WAIT_MS
-          if (Date.now() >= rootDeadline) throw error
-          args.onWait?.()
-          await sleep(ROOT_RETRY_MS)
+          if (Date.now() < limit()) args.onWait?.()
+          await pause(error, ROOT_RETRY_MS)
         } else if ((error as { status?: number }).status === 429) {
           rateDeadline ??= Date.now() + RATE_WAIT_MS
-          if (Date.now() >= rateDeadline) throw error
-          await sleep(ratePause)
+          await pause(error, ratePause)
           ratePause = Math.min(ratePause * 2, RATE_MAX_MS)
         } else {
           throw error

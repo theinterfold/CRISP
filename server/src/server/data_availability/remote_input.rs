@@ -109,6 +109,12 @@ impl RemoteInputs {
         } else {
             source
         };
+        // The proven clock is only read for the release of expired staged bytes.
+        let source = if config.staging_release_expired {
+            source.with_proven_timestamps()
+        } else {
+            source
+        };
         let signer = config
             .private_key
             .parse()
@@ -310,7 +316,9 @@ impl AvailabilityService {
             request.ciphertext.len(),
         )?;
 
-        let ticket = self.admit_staging_pass(e3_id_value, &request).await?;
+        let ticket = self
+            .admit_staging_pass(e3_id_value, &request, statement.ciphertext_hash)
+            .await?;
         let attested = self.attest_staged(e3_id_value, &request, &statement).await;
         if let Err(error) = &attested {
             if input_rejection_message(error).is_none() {
@@ -418,9 +426,9 @@ impl AvailabilityService {
             .map_err(from_eyre)
     }
 
-    /// Keep the bytes of a staged input until its round is over, or, if the remote chain never
-    /// accepts the input, until the attestation `expires_at` signed for them has lapsed
-    /// (`release_expired_remote_objects`).
+    /// Keep the bytes of a staged input until its round is over. With `staging_release_expired` on
+    /// (default off) they also go once the attestation `expires_at` signed for them has lapsed and
+    /// the remote chain never accepted the input (`release_expired_remote_objects`).
     ///
     /// The staged bytes are bounded like the pending objects of the L1 path. Unlike that path they
     /// are not backed by a verified proof, so the bound, the round's share of it and the caller

@@ -158,6 +158,56 @@ describe('stageWithNextPass', () => {
     await failure
   })
 
+  /** Stage against a server that refuses with `refusal(n)` for attempt `n`; every send is stamped with the fake clock. */
+  const timed = (refusal: (attempt: number, at: number) => Error | undefined, refreshTakes = 0) => {
+    const start = Date.now()
+    const sentAt: number[] = []
+    const result = stageWithNextPass({
+      counter: 0,
+      maxRequests: 4,
+      prove: async () => ({ proof: '0x00', publicInputs: [] }),
+      stage: async () => {
+        const at = Date.now() - start
+        sentAt.push(at)
+        const error = refusal(sentAt.length, at)
+        if (error) throw error
+        return attestation
+      },
+      refresh: async () => void (await new Promise((resolve) => setTimeout(resolve, refreshTakes))),
+    })
+
+    return { sentAt, result }
+  }
+
+  it('never sends after the five-minute rationing window, even when a pause would end past it', async () => {
+    vi.useFakeTimers()
+    const { sentAt, result } = timed(() => RATE_LIMITED)
+    const failure = expect(result).rejects.toThrow(/too many staging passes/)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    await failure
+    // Pauses 5, 10, 20, 40, 60, 60, 60 s end at 255 s; the next 60 s pause is cut to the 45 s left, and nothing is sent at 300 s.
+    expect(sentAt).toEqual([0, 5_000, 15_000, 35_000, 75_000, 135_000, 195_000, 255_000])
+  })
+
+  it('never sends after the three-minute root window, and clamps the last pause to it', async () => {
+    vi.useFakeTimers()
+    const { sentAt, result } = timed(() => new Error(UNKNOWN_ROOT))
+    const failure = expect(result).rejects.toThrow(/has not had/)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    await failure
+    expect(Math.max(...sentAt)).toBeLessThan(3 * 60_000)
+  })
+
+  it('does not send a pass proved again after its window closed', async () => {
+    vi.useFakeTimers()
+    // Roots unread until 175 s; then the root is superseded, and reading the census again takes 10 s: past the 180 s window.
+    const { sentAt, result } = timed((_, at) => new Error(at < 175_000 ? UNKNOWN_ROOT : STALE_ROOT), 10_000)
+    const failure = expect(result).rejects.toThrow(/has superseded/)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    await failure
+    expect(sentAt.at(-1)).toBe(175_000)
+  })
+
   it('stops at any other refusal, and when every pass is used', async () => {
     await expect(run([refused('The staging pass proof is invalid')]).result).rejects.toThrow(/proof is invalid/)
     await expect(run([TAG_USED, TAG_USED], 2).result).rejects.toThrow(/used all 2 passes/)
