@@ -235,6 +235,56 @@ pub struct Config {
     /// others their share of `STAGING_VERIFY_PER_MINUTE`.
     #[serde(default = "default_staging_verify_per_round_per_minute")]
     pub staging_verify_per_round_per_minute: u32,
+
+    // The fee ticket issuer (`server::fee_ticket`, `POST /voting/remote-input/fee-ticket`). It is off
+    // without `FEE_TICKET_KEY`, and with it every setting without a default is required. Not to be
+    // confused with `FEE_TOKEN_ADDRESS`, the Interfold fee token.
+    /// The secp256k1 secret key that signs fee tickets: the public key in the policy of `CrispFpc`.
+    /// Never the `PRIVATE_KEY` that signs input attestations.
+    #[serde(default)]
+    pub fee_ticket_key: Option<String>,
+    /// The `CrispFpc` that pays, a 32-byte Aztec address.
+    #[serde(default)]
+    pub fee_fpc_address: Option<String>,
+    /// The L1 chain the Aztec network settles on (`node.getChainId()`): 11155111 for the testnet.
+    #[serde(default)]
+    pub fee_l1_chain_id: Option<u64>,
+    /// The rollup version of the Aztec network (`node.getVersion()`).
+    #[serde(default)]
+    pub fee_rollup_version: Option<u64>,
+    /// How long a ticket lives, from issue to expiry, before the expiry is rounded down to a
+    /// 10-minute boundary: at least ten minutes plus the time to prove.
+    #[serde(default = "default_fee_ticket_ttl_seconds")]
+    pub fee_ticket_ttl_seconds: u64,
+    /// The most budget units the tickets of one round may cost. Required.
+    #[serde(default)]
+    pub fee_round_budget_fj: Option<u64>,
+    /// The most budget units the tickets of one UTC day may cost, across rounds. Required.
+    #[serde(default)]
+    pub fee_daily_budget_fj: Option<u64>,
+    /// Budget units one ticket costs: the Fee Juice a sponsored transaction may cost, rounded up.
+    #[serde(default = "default_fee_ticket_cost_fj")]
+    pub fee_ticket_cost_fj: u64,
+    /// Whether registration tickets go to mock documents of rounds that accept them. Never on mainnet.
+    #[serde(default)]
+    pub fee_allow_mock_documents: bool,
+    /// Tickets one staging pass tag gets: one for the cast and a few for retries.
+    #[serde(default = "default_fee_tickets_per_pass")]
+    pub fee_tickets_per_pass: u32,
+    /// Tickets one document gets in one round.
+    #[serde(default = "default_fee_tickets_per_identifier")]
+    pub fee_tickets_per_identifier: u32,
+    /// The ZKPassport domain of the deployment: its hostname, or the 0x hash that `CrispAztec`
+    /// holds. Without it the issuer gives no registration tickets.
+    #[serde(default)]
+    pub fee_zkpassport_domain: Option<String>,
+    /// ZKPassport's registry on this Aztec network, a 32-byte address. Defaults to the testnet's and
+    /// mainnet's.
+    #[serde(default)]
+    pub fee_zkpassport_registry: Option<String>,
+    /// The age beyond which a registration proof is refused: `CrispAztec`'s validity period.
+    #[serde(default = "default_fee_zkpassport_validity_seconds")]
+    pub fee_zkpassport_validity_seconds: u64,
 }
 
 impl Config {
@@ -390,6 +440,8 @@ impl Config {
         parse_addresses("INDEX_CONTRACTS", config.index_contracts.as_deref())?;
         parse_addresses("INDEX_LOG_CONTRACTS", config.index_log_contracts.as_deref())?;
         config.validate_program()?;
+        crate::server::fee_ticket::FeeSettings::from_config(&config)
+            .map_err(|error| invalid(format!("{error:#}")))?;
         Self::validate_data_availability(
             config.chain_id,
             &config.data_availability_mode(),
@@ -669,6 +721,27 @@ pub(crate) const fn default_staging_verify_per_minute() -> u32 {
 
 pub(crate) const fn default_staging_verify_per_round_per_minute() -> u32 {
     240
+}
+
+const fn default_fee_ticket_ttl_seconds() -> u64 {
+    1_500
+}
+
+const fn default_fee_ticket_cost_fj() -> u64 {
+    3
+}
+
+const fn default_fee_tickets_per_pass() -> u32 {
+    3
+}
+
+const fn default_fee_tickets_per_identifier() -> u32 {
+    2
+}
+
+/// `MAX_VALIDITY_PERIOD` of `CrispAztec`: a deployment that accepts shorter proofs sets its own.
+const fn default_fee_zkpassport_validity_seconds() -> u64 {
+    7 * 86_400
 }
 
 fn default_bb_binary_path() -> String {

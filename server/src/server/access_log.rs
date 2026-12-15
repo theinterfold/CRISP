@@ -33,22 +33,21 @@ fn route_template(request: &ServiceRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::{test, App};
+    use actix_web::{test, web, App};
     use std::sync::{Mutex, PoisonError};
 
-    /// Keeps the access log lines, so the test can read what the middleware wrote.
+    /// Keeps every log line of the test binary, so the test can read what the middleware and the
+    /// handlers wrote, not only the access log.
     struct AccessLogCapture(Mutex<Vec<String>>);
 
     impl log::Log for AccessLogCapture {
-        fn enabled(&self, metadata: &log::Metadata) -> bool {
-            metadata.target() == ACCESS_LOG_TARGET
+        fn enabled(&self, _metadata: &log::Metadata) -> bool {
+            true
         }
 
         fn log(&self, record: &log::Record) {
-            if self.enabled(record.metadata()) {
-                let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-                lines.push(record.args().to_string());
-            }
+            let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            lines.push(record.args().to_string());
         }
 
         fn flush(&self) {}
@@ -59,6 +58,9 @@ mod tests {
     /// An access log line names the route template and never the identifier in the path or the
     /// caller address. The handlers have no application data here and answer with an error, and
     /// the middleware logs the request all the same.
+    ///
+    /// The fee ticket routes, served for real, log neither the account, the tag, the caller nor the
+    /// ticket they answer with: no line of any log, from the middleware or a handler, holds them.
     #[actix_web::test]
     async fn access_log_lines_hold_the_route_and_not_the_caller_or_the_path() {
         log::set_logger(&CAPTURE).expect("no other logger is installed in the test binary");
@@ -69,9 +71,53 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .wrap(access_logger())
+                .app_data(web::Data::new(
+                    crate::server::fee_ticket::tests::cast_service(),
+                ))
                 .configure(super::super::routes::setup_routes),
         )
         .await;
+        let account = format!("0x{}", "1b".repeat(32));
+        let tag = crate::server::fee_ticket::tests::tag();
+        let ticket: serde_json::Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::post()
+                .uri("/voting/remote-input/fee-ticket")
+                .peer_addr(caller)
+                .set_json(serde_json::json!({
+                    "kind": "cast", "e3Id": "5", "account": account, "tag": format!("{tag:#x}"),
+                }))
+                .to_request(),
+        )
+        .await;
+        let ticket_id = ticket["ticketId"]
+            .as_str()
+            .expect("a ticket was issued")
+            .to_owned();
+        // A refusal logs nothing of the request either.
+        let refused = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/voting/remote-input/fee-ticket")
+                .peer_addr(caller)
+                .set_json(serde_json::json!({
+                    "kind": "cast", "e3Id": "5", "account": account, "tag": format!("0x{}", "3c".repeat(32)),
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(refused.status(), actix_web::http::StatusCode::FORBIDDEN);
+        drop(refused);
+        drop(
+            test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri("/voting/remote-input/fee-ticket/config")
+                    .peer_addr(caller)
+                    .to_request(),
+            )
+            .await,
+        );
 
         let requests = [
             test::TestRequest::get().uri(&format!("/voting/availability/{job_id}")),
@@ -90,6 +136,8 @@ mod tests {
             r#""GET /voting/availability/{job_id}" "#,
             r#""POST /voting/broadcast" "#,
             r#""GET -" "#,
+            r#""POST /voting/remote-input/fee-ticket" "#,
+            r#""GET /voting/remote-input/fee-ticket/config" "#,
         ] {
             assert!(
                 lines.iter().any(|line| line.starts_with(route)),
@@ -101,6 +149,12 @@ mod tests {
                 !line.contains("5a5a5a") && !line.contains("203.0.113.7"),
                 "the path identifier or the caller is logged: {line}"
             );
+            for secret in ["1b1b1b", "7a7a7a", "3c3c3c", ticket_id.as_str()] {
+                assert!(
+                    !line.contains(secret),
+                    "a fee ticket route logged the account, the tag or the ticket: {line}"
+                );
+            }
         }
     }
 }

@@ -8,6 +8,7 @@ mod access_log;
 mod app_data;
 mod data_availability;
 mod database;
+pub(crate) mod fee_ticket;
 mod indexer;
 mod log_repo;
 mod models;
@@ -86,6 +87,11 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let disk = sled_db.clone();
     let availability = Arc::new(AvailabilityService::new(&sled_db.db, &CONFIG)?);
     availability.validate_onchain_configuration().await?;
+    // Only with `FEE_TICKET_KEY`; without it the fee ticket routes answer 503.
+    let fee_tickets =
+        fee_ticket::FeeTicketService::from_config(&CONFIG, Arc::clone(&availability))?
+            .map(Arc::new)
+            .map(web::Data::from);
     tokio::spawn(supervise("data-availability worker", {
         let availability = Arc::clone(&availability);
         move || {
@@ -146,6 +152,9 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .app_data(chain_rate_limiter.clone())
             .configure(|config| {
                 if let Some(service) = &enroll_service {
+                    config.app_data(service.clone());
+                }
+                if let Some(service) = &fee_tickets {
                     config.app_data(service.clone());
                 }
             })

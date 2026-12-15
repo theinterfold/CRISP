@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+//
+// This file is provided WITHOUT ANY WARRANTY;
+// without even the implied warranty of MERCHANTABILITY
+// or FITNESS FOR A PARTICULAR PURPOSE.
+
+//! The ticket `CrispFpc.sponsor` takes, and its signature.
+//!
+//! The digest is byte for byte the one of `extensions/aztec/contracts/crisp_fpc/src/ticket.nr` and
+//! `extensions/aztec/sdk/src/fpc-ticket.ts`: SHA-256 of seven 32-byte big-endian words,
+//! `tag ‖ fpc ‖ L1 chain id ‖ rollup version ‖ account ‖ ticket id ‖ expires at`. The contract
+//! verifies a bare secp256k1 signature, so the signature is `r ‖ s` with `s` in the lower half of
+//! the curve order and no recovery byte.
+
+use super::poseidon2::FIELD_MODULUS;
+use alloy::{
+    primitives::{uint, B256, U256},
+    signers::{local::PrivateKeySigner, SignerSync},
+};
+use sha2::{Digest, Sha256};
+
+/// `"crisp-fpc-ticket-v1"` as a big-endian integer: the first word of the preimage.
+pub const TICKET_TAG: U256 = uint!(0x63726973702d6670632d7469636b65742d7631_U256);
+
+/// Tickets expire on these boundaries, in seconds: a precise `expires_at` would single out one
+/// transaction among the others of the pool.
+pub const EXPIRY_GRANULARITY: u64 = 600;
+
+/// What one ticket is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TicketFacts {
+    /// The `CrispFpc` that pays.
+    pub fpc: U256,
+    /// The L1 chain the rollup settles on.
+    pub chain_id: u64,
+    /// The rollup version.
+    pub rollup_version: u64,
+    /// The account that sends the transaction.
+    pub account: U256,
+    pub ticket_id: U256,
+    pub expires_at: u64,
+}
+
+impl TicketFacts {
+    /// What the operator signs.
+    pub fn digest(&self) -> B256 {
+        let words = [
+            TICKET_TAG,
+            self.fpc,
+            U256::from(self.chain_id),
+            U256::from(self.rollup_version),
+            self.account,
+            self.ticket_id,
+            U256::from(self.expires_at),
+        ];
+        let mut hasher = Sha256::new();
+        for word in words {
+            hasher.update(word.to_be_bytes::<32>());
+        }
+        B256::from_slice(&hasher.finalize())
+    }
+}
+
+/// A signed ticket as the route answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IssuedTicket {
+    pub ticket_id: U256,
+    pub expires_at: u64,
+    pub signature: [u8; 64],
+}
+
+/// `expires_at` of a ticket issued at `now` and valid for about `ttl_seconds`: the instant rounded
+/// down to a multiple of [`EXPIRY_GRANULARITY`]. Its real lifetime is `ttl_seconds` less up to ten
+/// minutes, so the TTL must leave room for that and for the time to prove.
+pub fn rounded_expiry(now: u64, ttl_seconds: u64) -> u64 {
+    let at = now.saturating_add(ttl_seconds);
+    at - at % EXPIRY_GRANULARITY
+}
+
+/// 31 random bytes, so that the id is below the field modulus; never zero.
+fn random_ticket_id() -> U256 {
+    loop {
+        let mut bytes = [0u8; 32];
+        bytes[1..].copy_from_slice(&rand::random::<[u8; 31]>());
+        let id = U256::from_be_bytes(bytes);
+        if !id.is_zero() {
+            return id;
+        }
+    }
+}
+
+/// The operator key that signs tickets.
+pub struct TicketSigner {
+    signer: PrivateKeySigner,
+}
+
+impl TicketSigner {
+    pub fn new(signer: PrivateKeySigner) -> Self {
+        Self { signer }
+    }
+
+    /// The address of the key.
+    #[cfg(test)]
+    pub fn address(&self) -> alloy::primitives::Address {
+        self.signer.address()
+    }
+
+    /// The uncompressed public key, `x ‖ y`: what the policy of `CrispFpc` holds, in halves.
+    pub fn public_key(&self) -> [u8; 64] {
+        let point = self
+            .signer
+            .credential()
+            .verifying_key()
+            .to_encoded_point(false);
+        point.as_bytes()[1..]
+            .try_into()
+            .expect("an uncompressed point is a tag and two 32-byte coordinates")
+    }
+
+    /// Sign a fresh ticket for `account`. The ticket id is random and the server keeps no copy of
+    /// it: the issuer that knew it could compute the nullifier that the ticket spends and so find
+    /// the transaction it sponsored.
+    pub fn issue(
+        &self,
+        fpc: U256,
+        chain_id: u64,
+        rollup_version: u64,
+        account: U256,
+        expires_at: u64,
+    ) -> eyre::Result<IssuedTicket> {
+        let facts = TicketFacts {
+            fpc,
+            chain_id,
+            rollup_version,
+            account,
+            ticket_id: random_ticket_id(),
+            expires_at,
+        };
+        debug_assert!(facts.ticket_id < FIELD_MODULUS);
+        self.sign(&facts)
+    }
+
+    pub fn sign(&self, facts: &TicketFacts) -> eyre::Result<IssuedTicket> {
+        let signature = self
+            .signer
+            .sign_hash_sync(&facts.digest())
+            .map_err(|error| eyre::eyre!("failed to sign a fee ticket: {error}"))?;
+        // alloy normalizes `s`; the contract rejects a signature that is not, so never hand one out.
+        eyre::ensure!(
+            signature.normalize_s().is_none(),
+            "the fee ticket signature is not normalized"
+        );
+        let mut rs = [0u8; 64];
+        rs[..32].copy_from_slice(&signature.r().to_be_bytes::<32>());
+        rs[32..].copy_from_slice(&signature.s().to_be_bytes::<32>());
+        Ok(IssuedTicket {
+            ticket_id: facts.ticket_id,
+            expires_at: facts.expires_at,
+            signature: rs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::{b256, Address, Signature};
+
+    fn pinned() -> TicketFacts {
+        TicketFacts {
+            fpc: U256::from(0x1111),
+            chain_id: 11_155_111,
+            rollup_version: 679_261_766,
+            account: U256::from(0x2222),
+            ticket_id: U256::from(0x33),
+            expires_at: 1_900_000_000,
+        }
+    }
+
+    /// The vector pinned in `ticket.nr`, `sdk/tests/fpc.test.ts` and the web `feeTicket.test.ts`.
+    #[test]
+    fn the_digest_is_the_pinned_cross_language_value() {
+        assert_eq!(
+            pinned().digest(),
+            b256!("0xf4df2d5baf0bd6e37bd7f6d36dc4c70d89069a6e356e2d239c08d48379c7ea0f")
+        );
+    }
+
+    #[test]
+    fn the_tag_is_the_ascii_of_the_ticket_version() {
+        let ascii = b"crisp-fpc-ticket-v1";
+        let mut word = [0u8; 32];
+        word[32 - ascii.len()..].copy_from_slice(ascii);
+        assert_eq!(TICKET_TAG, U256::from_be_bytes(word));
+    }
+
+    #[test]
+    fn every_field_of_the_ticket_changes_the_digest() {
+        let base = pinned();
+        let variants = [
+            TicketFacts {
+                fpc: U256::from(1),
+                ..base
+            },
+            TicketFacts {
+                chain_id: 1,
+                ..base
+            },
+            TicketFacts {
+                rollup_version: 1,
+                ..base
+            },
+            TicketFacts {
+                account: U256::from(1),
+                ..base
+            },
+            TicketFacts {
+                ticket_id: U256::from(1),
+                ..base
+            },
+            TicketFacts {
+                expires_at: 1,
+                ..base
+            },
+        ];
+        for variant in variants {
+            assert_ne!(variant.digest(), base.digest());
+        }
+    }
+
+    #[test]
+    fn a_ticket_is_signed_low_s_by_the_key_and_has_a_fresh_31_byte_id() {
+        let signer = TicketSigner::new(PrivateKeySigner::random());
+        let one = signer
+            .issue(
+                U256::from(0x1111),
+                11_155_111,
+                679_261_766,
+                U256::from(0x2222),
+                1_900_000_200,
+            )
+            .unwrap();
+        let two = signer
+            .issue(
+                U256::from(0x1111),
+                11_155_111,
+                679_261_766,
+                U256::from(0x2222),
+                1_900_000_200,
+            )
+            .unwrap();
+        assert_ne!(one.ticket_id, two.ticket_id);
+        assert!(one.ticket_id < (U256::from(1) << 248));
+        assert!(!one.ticket_id.is_zero());
+
+        let facts = TicketFacts {
+            ticket_id: one.ticket_id,
+            ..TicketFacts {
+                fpc: U256::from(0x1111),
+                chain_id: 11_155_111,
+                rollup_version: 679_261_766,
+                account: U256::from(0x2222),
+                ticket_id: U256::ZERO,
+                expires_at: 1_900_000_200,
+            }
+        };
+        // Low s: the contract takes no other. The signature recovers to the key's address, for the
+        // account it was made for and no other.
+        let s_half = U256::from_be_slice(&one.signature[32..]);
+        let order_half =
+            uint!(0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0_U256);
+        assert!(s_half <= order_half);
+        let recovers = |digest: &B256| {
+            [27u8, 28u8].into_iter().find_map(|v| {
+                let mut bytes = one.signature.to_vec();
+                bytes.push(v);
+                Signature::from_raw(&bytes)
+                    .ok()?
+                    .recover_address_from_prehash(digest)
+                    .ok()
+                    .filter(|address| *address == signer.address())
+            })
+        };
+        assert_eq!(recovers(&facts.digest()), Some(signer.address()));
+        let other = TicketFacts {
+            account: U256::from(0x2223),
+            ..facts
+        };
+        assert_eq!(recovers(&other.digest()), None);
+        // The published key is the one behind the address.
+        let hash = alloy::primitives::keccak256(signer.public_key());
+        assert_eq!(Address::from_slice(&hash[12..]), signer.address());
+    }
+
+    #[test]
+    fn the_expiry_is_rounded_down_to_ten_minutes() {
+        assert_eq!(rounded_expiry(1_000_000, 1_500), 1_001_400);
+        assert_eq!(rounded_expiry(1_000_000, 1_500) % 600, 0);
+        // The lifetime left is the TTL less up to ten minutes, never more.
+        for now in [1_000_000u64, 1_000_001, 1_000_299, 1_000_599, 1_000_600] {
+            let expiry = rounded_expiry(now, 1_500);
+            assert!(expiry <= now + 1_500 && expiry + 600 > now + 1_500);
+        }
+        assert_eq!(rounded_expiry(u64::MAX, 10) % 600, 0);
+    }
+}

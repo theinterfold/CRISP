@@ -65,6 +65,15 @@ pub fn setup_routes(config: &mut web::ServiceConfig) {
                     .route(web::post().to(stage_remote_input)),
             )
             .route("/remote-input/config", web::get().to(remote_input_config))
+            .service(
+                web::resource("/remote-input/fee-ticket")
+                    .app_data(super::fee_ticket::json_config())
+                    .route(web::post().to(super::fee_ticket::issue_fee_ticket)),
+            )
+            .route(
+                "/remote-input/fee-ticket/config",
+                web::get().to(super::fee_ticket::fee_ticket_config),
+            )
             .route(
                 "/remote-input/enroll",
                 web::post().to(super::enroll::enroll),

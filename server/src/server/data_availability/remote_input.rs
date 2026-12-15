@@ -13,6 +13,7 @@ use crate::server::models::StagingPassSubmission;
 use crate::server::repo::CRISP_KEY_PREFIX;
 use crisp_aztec_ingest::{AztecInputSource, AztecNode};
 use crisp_remote_input::{Attestation, AvailabilityAttester, InputStatement, RemoteInputSource};
+use sha2::Digest;
 
 /// The part of a remote program's configuration that staging needs.
 #[derive(Clone)]
@@ -184,6 +185,16 @@ fn check_round_accepts(
 const MOCK_ROUND_REFUSED: &str =
     "This server does not stage inputs for rounds that accept mock documents";
 
+/// What the fee ticket issuer needs of a round that takes inputs.
+pub(in crate::server) struct TicketRoundFacts {
+    pub(in crate::server) input_end: u64,
+    /// The round's `customParams`, which hold the rules its registrations prove.
+    pub(in crate::server) custom_params: Vec<u8>,
+    /// The ZKPassport scope of the round: `sha256("crisp-aztec:<L1 chain>:<program>:<e3 id>") >> 8`,
+    /// what `CRISPAztecProgram.scopeHashOf` computes and its registrations are bound to.
+    pub(in crate::server) scope_hash: U256,
+}
+
 /// The staging key: the bytes of one round, so a round's objects go together.
 fn staging_key(e3_id: U256, content_hash: B256) -> [u8; 64] {
     let mut key = [0u8; 64];
@@ -320,6 +331,49 @@ impl AvailabilityService {
             }
         }
         attested
+    }
+
+    /// The facts of a round that takes inputs now, or a refusal that names why not (an unknown
+    /// round, another program's, a closed window). The same judgement as staging makes: tickets are
+    /// for transactions that a round can still use.
+    pub(in crate::server) async fn ticket_round_facts(
+        &self,
+        e3_id: U256,
+    ) -> anyhow::Result<TicketRoundFacts> {
+        let remote = self
+            .remote
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this instance does not serve a remote program"))?;
+        if self
+            .round_records
+            .get(format!("{CRISP_KEY_PREFIX}{e3_id}"))?
+            .is_none()
+        {
+            return Err(reject_input("The round is not known to this server"));
+        }
+        let e3 = self
+            .interfold_read()
+            .await?
+            .get_e3(e3_id)
+            .await
+            .map_err(from_eyre)?;
+        let input_end = duration_u64(e3.inputWindow[1], "input deadline")?;
+        check_round_accepts(
+            e3.e3Program,
+            self.e3_program_address,
+            input_end,
+            wall_clock_seconds(),
+        )?;
+        let scope = format!(
+            "crisp-aztec:{}:0x{}:{e3_id}",
+            remote.passes.chain_id(),
+            hex::encode(self.e3_program_address)
+        );
+        Ok(TicketRoundFacts {
+            input_end,
+            custom_params: e3.customParams.to_vec(),
+            scope_hash: U256::from_be_slice(&sha2::Sha256::digest(scope.as_bytes())) >> 8,
+        })
     }
 
     /// Refuse a round of another program, whose input window has closed by the local clock, or that

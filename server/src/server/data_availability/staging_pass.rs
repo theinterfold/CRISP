@@ -558,6 +558,11 @@ impl StagingPasses {
         self.max_requests
     }
 
+    /// The L1 chain of the program: the scope of a round names it.
+    pub(super) fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
     /// How many registrations the round is known to have had. `None` while the census is unread
     /// or empty: either way the server knows nothing to bound the round by.
     pub(super) fn census_size(&self, e3_id: U256) -> Option<u64> {
@@ -785,11 +790,24 @@ impl AvailabilityService {
             .map(|remote| remote.passes.max_requests())
     }
 
-    /// Drop the tags and census roots of a finished round.
+    /// Whether a staging pass with `tag` was accepted for the round: its proof verified and its tag
+    /// was taken. A tag whose staging then failed for what the sender did stays taken, so a ticket
+    /// can follow such a pass; the pass is still one of a registered slot, and the counts of the
+    /// fee ledger bound what it gets.
+    pub(in crate::server) fn staging_tag_accepted(
+        &self,
+        e3_id: U256,
+        tag: B256,
+    ) -> anyhow::Result<bool> {
+        Ok(self.staging_tags.contains_key(tag_key(e3_id, tag))?)
+    }
+
+    /// Drop the tags and census roots of a finished round, and the fee tickets counted against them.
     pub(super) fn release_staging_passes(&self, e3_id: U256) -> anyhow::Result<()> {
         if let Some(remote) = &self.remote {
             remote.passes.forget(e3_id);
         }
+        self.fee_ledger.forget_round(e3_id, wall_clock_seconds())?;
         for entry in self.staging_tags.scan_prefix(e3_id.to_be_bytes::<32>()) {
             self.staging_tags.remove(entry?.0)?;
         }

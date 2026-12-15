@@ -80,6 +80,22 @@ pub(in crate::server) fn allows_mock_documents(custom_params: &[u8]) -> eyre::Re
     Ok(allow_mock_documents)
 }
 
+/// The rules a registration of a `PROGRAM_KIND=aztec` round proves, read from its custom parameters:
+/// what the fee ticket issuer holds a registration proof to.
+pub(in crate::server) fn round_rules(
+    custom_params: &[u8],
+) -> eyre::Result<crate::server::fee_ticket::RoundRules> {
+    let (_, _, min_age, allow_mock_documents, nationality_mode, _, nationality_commitment) =
+        <RemoteCustomParams as SolType>::abi_decode_params(custom_params)
+            .context("Failed to decode custom params from E3 event")?;
+    Ok(crate::server::fee_ticket::RoundRules {
+        min_age: u8::try_from(min_age).context("The minimum age of the round is not a byte")?,
+        nationality_mode,
+        nationality_commitment,
+        allow_mock_documents,
+    })
+}
+
 /// The custom parameters of a votes round (`PROGRAM_KIND=aztec-votes`) are `CRISPProgram`'s seven
 /// flat words: `abi.encode(token, minVotingPower, numOptions, creditMode, credits, censusMode,
 /// requestedDivisor)`. The L1 program accepts only CUSTOM credits with the ONCHAIN census.
