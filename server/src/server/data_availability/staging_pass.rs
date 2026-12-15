@@ -1043,7 +1043,10 @@ mod tests {
     async fn an_accepted_tag_remembers_whether_its_input_was_committed() {
         let (_, service) = accepting();
         let request = request();
-        let ticket = service.admit_staging_pass(e3_id(), &request).await.unwrap();
+        let ticket = service
+            .admit_staging_pass(e3_id(), &request, keccak256(&request.ciphertext))
+            .await
+            .unwrap();
         assert!(service
             .staging_tag_state(e3_id(), B256::repeat_byte(0x42))
             .unwrap()

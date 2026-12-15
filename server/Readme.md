@@ -159,11 +159,16 @@ slot reads too little and tickets would be sized too small, so: a request is ref
 `ALERT fee tickets: round <id>` line is logged (the round only, no credential), when the two disagree by more than
 the slack: the census either way, the inputs when the index is *ahead* of the node (the index may lag a whole
 epoch behind it, which is not a disagreement). At startup the server also compares them on a known round, and a
-tree counts as *verifying* the slots only with more than `FEE_INDEX_SLACK` leaves on both sides: a slot that reads
-0, or the wrong thing, would pass a smaller one within the tolerance. So **name a round with more than
-`FEE_INDEX_SLACK` leaves in a tree for `FEE_SELFCHECK_E3_ID`**: the start is then refused if the round cannot be
-read, has too few leaves to verify anything, or the counts disagree. Without it a background check takes the
-newest stored rounds once the index has one that verifies (it retries for twenty minutes), and logs an `ALERT` and
+tree counts as *verifying* its slot only with more than `FEE_INDEX_SLACK` leaves on both sides: a slot that reads
+0, or the wrong thing, would pass a smaller count within the tolerance. The two trees (the census and the inputs)
+are verified **separately**, each by the counts of its own slot, and both are always compared: a disagreement in
+either is a failure whatever the other says. So **name a round with more than `FEE_INDEX_SLACK` leaves in both
+trees for `FEE_SELFCHECK_E3_ID`**: the start is refused if the round cannot be read, if neither tree has enough
+leaves to verify anything, or if the counts disagree; if only one tree is large enough the server starts and logs
+which tree was verified and which could not be (`the count slot of the inputs could not be verified`). Without it a
+background check takes the newest stored rounds and verifies each tree on the first round that has enough leaves
+in it (the census and the inputs may be verified by different rounds), logging each tree it verified and, if it
+ends (after twenty minutes) with one unverified, which; it logs an `ALERT` and
 suspends the issuance until the server is restarted on a *disagreement* only: a read that fails (the node, the
 index) is retried and suspends nothing, and a census that was never read is unread, not empty. Set the slots right
 (`FEE_CENSUS_COUNT_SLOT`, `FEE_INPUT_COUNT_SLOT`) after every redeploy of `CrispAztec`.
@@ -179,10 +184,14 @@ it follows the proven blocks of the node, so it lags a cast by an epoch. The rou
 a round that accepts mock documents gets cast tickets only with `FEE_ALLOW_MOCK_DOCUMENTS=true` and never on
 Ethereum mainnet (the census of such a round is free, so its passes prove nothing about a person).
 
-"Expired" is judged by the chain's clock as well as the server's: a ticket is spendable until a block is stamped
-past its `expires_at`, and blocks trail the wall clock, so the server asks the node for its newest block's
-timestamp (`node_getBlock`) and treats the absence of a nullifier as conclusive only once that is past the expiry;
-before it the answer is 429 "still valid". A re-issue therefore needs a node that serves `node_getBlock`.
+"Expired" is judged by the chain's clock as well as the server's. A ticket is spendable until a block is stamped
+past its `expires_at`, and a block's timestamp is not the wall clock: it can be behind it, and the sequencer stamps
+it, so it can be ahead of it too. The server therefore asks the node for its newest block's timestamp
+(`node_getBlock`) and judges the expiry by `min(server now, that timestamp)`: a ticket has lapsed, and the absence
+of its nullifier is conclusive, only once that minimum is **strictly past** `expires_at`. A block stamped ahead of
+the wall clock cannot make a ticket lapse early (the server's own clock holds it), and a chain that is behind it
+delays the lapse until the chain catches up; until then the answer is 429 "still valid". A re-issue therefore
+needs a node that serves `node_getBlock`.
 
 **`kind: register`** (`PROGRAM_KIND=aztec` with `FEE_ZKPASSPORT_DOMAIN`). The `proof` is the capsule the
 registration transaction will load: the fields `vk(115) ‖ proof(458) ‖ public inputs(K + 6) ‖
