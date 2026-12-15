@@ -159,7 +159,7 @@ describe('stageWithNextPass', () => {
   })
 
   /** Stage against a server that refuses with `refusal(n)` for attempt `n`; every send is stamped with the fake clock. */
-  const timed = (refusal: (attempt: number, at: number) => Error | undefined, refreshTakes = 0) => {
+  const timed = (refusal: (attempt: number, at: number) => Error | undefined, refreshTakes = 0, requestTakes = 0) => {
     const start = Date.now()
     const sentAt: number[] = []
     const result = stageWithNextPass({
@@ -169,6 +169,8 @@ describe('stageWithNextPass', () => {
       stage: async () => {
         const at = Date.now() - start
         sentAt.push(at)
+        // The request itself takes time, as a real one does: its refusal arrives that much later.
+        if (requestTakes > 0) await new Promise((resolve) => setTimeout(resolve, requestTakes))
         const error = refusal(sentAt.length, at)
         if (error) throw error
         return attestation
@@ -176,7 +178,7 @@ describe('stageWithNextPass', () => {
       refresh: async () => void (await new Promise((resolve) => setTimeout(resolve, refreshTakes))),
     })
 
-    return { sentAt, result }
+    return { sentAt, result, start }
   }
 
   it('never sends after the five-minute rationing window, even when a pause would end past it', async () => {
@@ -189,13 +191,19 @@ describe('stageWithNextPass', () => {
     expect(sentAt).toEqual([0, 5_000, 15_000, 35_000, 75_000, 135_000, 195_000, 255_000])
   })
 
-  it('never sends after the three-minute root window, and clamps the last pause to it', async () => {
+  it('never sends after the three-minute root window, and ends the last pause at it', async () => {
     vi.useFakeTimers()
-    const { sentAt, result } = timed(() => new Error(UNKNOWN_ROOT))
-    const failure = expect(result).rejects.toThrow(/has not had/)
+    // Each request takes 3 s, so the window (3 s + 180 s, from the first refusal) is not a multiple of the 5 s retry pause:
+    // the last send is at 176 s, its refusal arrives at 179 s and the pause is cut to the 4 s left.
+    const { sentAt, result, start } = timed(() => new Error(UNKNOWN_ROOT), 0, 3_000)
+    const ended = result.then(
+      () => -1,
+      () => Date.now() - start,
+    )
     await vi.advanceTimersByTimeAsync(10 * 60_000)
-    await failure
-    expect(Math.max(...sentAt)).toBeLessThan(3 * 60_000)
+    expect(Math.max(...sentAt)).toBe(176_000)
+    // Without the clamp the pause runs to 184 s.
+    expect(await ended).toBe(183_000)
   })
 
   it('does not send a pass proved again after its window closed', async () => {

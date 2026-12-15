@@ -155,6 +155,11 @@ jobs:
             # The Aztec SDK imports `@crisp-e3/sdk`, which build_crisp_sdk produces.
             crisp_aztec_sdk:
               - 'extensions/aztec/sdk/**'
+              # tests/rules.test.ts and tests/zkpassport.test.ts read the vendored ZKPassport fixtures.
+              - 'extensions/aztec/contracts/vendor/zkpassport/core/src/fixtures.nr'
+              - 'extensions/aztec/contracts/vendor/zkpassport/core/src/fixtures/proof.nr'
+              # tests/inputTree.test.ts checks the SDK's input tree against the roots CRISPProgram produced.
+              - 'packages/crisp-contracts/tests/fixtures/**'
               - '!**/*.md'
               - '!**/*.mdx'
             # What the OpenVM guest compiles, and the script that builds and runs it.
@@ -217,7 +222,8 @@ jobs:
           CRISP_UNIT_SDK=$(any $FORCE $CRISP_SDK $CRISP_SDK_TESTS $CRISP_CIRCUITS $INTERFOLD $CI $TOOLING)
           CRISP_UNIT_CONTRACTS=$(any $FORCE $CRISP_CONTRACTS $CRISP_SDK $CRISP_CIRCUITS $INTERFOLD $CI $TOOLING)
           echo "crisp_unit_extensions=$(any $FORCE $CRISP_EXTENSIONS $INTERFOLD $CI $TOOLING)" >> $GITHUB_OUTPUT
-          CRISP_UNIT_AZTEC_SDK=$(any $FORCE $CRISP_AZTEC_SDK $CRISP_SDK $CRISP_CIRCUITS $INTERFOLD $CI $TOOLING)
+          # The SDK tests also read the L1 package's exported ABIs and message vectors (tests/l1Abi.test.ts, tests/messages.test.ts).
+          CRISP_UNIT_AZTEC_SDK=$(any $FORCE $CRISP_AZTEC_SDK $CRISP_EXTENSIONS $CRISP_SDK $CRISP_CIRCUITS $INTERFOLD $CI $TOOLING)
           echo "crisp_unit_aztec_sdk=$CRISP_UNIT_AZTEC_SDK" >> $GITHUB_OUTPUT
           echo "crisp_e2e=$CRISP_E2E_JOB" >> $GITHUB_OUTPUT
           echo "crisp_unit_sdk=$CRISP_UNIT_SDK" >> $GITHUB_OUTPUT

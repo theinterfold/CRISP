@@ -320,17 +320,23 @@ async fn a_missing_proven_clock_does_not_stop_the_inputs() {
 /// Without the release of expired bytes nothing reads the clock, so the node is not asked for it.
 #[tokio::test]
 async fn the_proven_clock_is_not_fetched_unless_asked_for() {
-    let (chain, requests) = node(vec![proven(42), answer(vec![log(7, 0, (10, 0, 0))])]).await;
+    // The node has a clock to give: a source that asked for it would get it, and record a third request.
+    let (chain, requests) = node(vec![
+        proven(42),
+        answer(vec![log(7, 0, (10, 0, 0))]),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "header": { "globalVariables": { "blockNumber": 42, "timestamp": "1794870000" } } },
+        }),
+    ])
+    .await;
 
     let page = source(chain, None).fetch_inputs(e3(7), None).await.unwrap();
 
     assert_eq!(page.inputs.len(), 1);
     assert_eq!(page.proven_timestamp, None);
-    assert!(requests
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|request| request["method"] != "node_getBlockData"));
+    assert_eq!(requests.lock().unwrap().len(), 2);
 }
 
 #[test]

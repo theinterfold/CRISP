@@ -225,11 +225,15 @@ export async function deploy(): Promise<void> {
     )
     const mismatches: string[] = []
     // A program deployed before a getter existed reverts on it: report that as a mismatch instead of a bare call exception.
+    // Any other failure (a timeout, a rate limit) says nothing about the program and is not reported as one.
     const read = async (getter: string): Promise<unknown> => {
       try {
         return await reused[getter]()
-      } catch {
-        return 'getter missing: deployed from an older contract'
+      } catch (error) {
+        if (ethers.isError(error, 'CALL_EXCEPTION') || ethers.isError(error, 'BAD_DATA')) {
+          return 'getter missing: deployed from an older contract'
+        }
+        throw error
       }
     }
     const differs = async (getter: string, requested: unknown) => {
@@ -251,8 +255,10 @@ export async function deploy(): Promise<void> {
       await differs('expectedParamsHash', expectedParamsHash)
     }
     // Unbound is fine (the wiring below binds it); bound to another Interfold is not.
-    const bound = await read('interfold')
-    if (bound !== ethers.ZeroAddress) await differs('interfold', interfoldAddress)
+    const bound = String(await read('interfold'))
+    if (bound !== ethers.ZeroAddress && bound.toLowerCase() !== interfoldAddress.toLowerCase()) {
+      mismatches.push(`interfold: on-chain ${bound}, requested ${interfoldAddress}`)
+    }
     if (mismatches.length > 0) {
       throw new Error(
         `The recorded ${contractName} ${programAddress} was deployed with other settings (set REDEPLOY=true to deploy a new one):\n  ${mismatches.join('\n  ')}`,
