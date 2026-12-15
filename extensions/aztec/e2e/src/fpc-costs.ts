@@ -22,7 +22,7 @@ export const costs = async (nodeUrl: string, contract: string, count = 8) => {
   for (const [kind, tag] of Object.entries(KINDS)) {
     const [logs] = await queryAllPublicLogsByTags(node, { contractAddress: AztecAddress.fromStringUnsafe(contract), tags: [new Tag(new Fr(BigInt(tag)))] })
     const latest = logs.slice(-count)
-    const rows: { fee: bigint; price: bigint; daPrice: bigint; block: number; daGas: bigint }[] = []
+    const rows: { fee: bigint; price: bigint; daPrice: bigint; block: number; daGas: bigint; index: number; hashes: number; effects: string }[] = []
     for (const log of latest) {
       const receipt = await node.getTxReceipt(log.txHash)
       const block = await node.getBlock(log.blockNumber)
@@ -31,7 +31,12 @@ export const costs = async (nodeUrl: string, contract: string, count = 8) => {
       // DA gas is what the tx effect occupies in the blob, plus a fixed overhead.
       const daGas = effect ? BigInt(effect.data.toBlobFields().length * DA_BYTES_PER_FIELD * DA_GAS_PER_BYTE + TX_DA_GAS_OVERHEAD) : 0n
       const { feePerL2Gas, feePerDaGas } = block.header.globalVariables.gasFees
-      rows.push({ fee: receipt.transactionFee, price: feePerL2Gas, daPrice: feePerDaGas, block: Number(log.blockNumber), daGas })
+      // The tree insert's Poseidon2 hashes: one per set bit of a census index (lean insert), per trailing one of an input index (lazy insert).
+      const index = Number(log.logData[2]!.toBigInt())
+      const hashes = kind === 'registration' ? index.toString(2).split('1').length - 1 : (index ^ (index + 1)).toString(2).length - 1
+      const d = effect?.data
+      const effects = d ? `${d.noteHashes.length} note hashes, ${d.nullifiers.length} nullifiers, ${d.publicDataWrites.length} public writes, ${d.publicLogs.length} public logs, ${d.privateLogs.length} private logs` : ''
+      rows.push({ fee: receipt.transactionFee, price: feePerL2Gas, daPrice: feePerDaGas, block: Number(log.blockNumber), daGas, index, hashes, effects })
     }
     if (rows.length === 0) {
       console.log(`${kind}: no logs`)
@@ -39,7 +44,7 @@ export const costs = async (nodeUrl: string, contract: string, count = 8) => {
     }
     for (const row of rows) {
       const l2Gas = (row.fee - row.daGas * row.daPrice) / row.price
-      console.log(`${kind}: block ${row.block} fee ${formatUnits(row.fee, 18)} FJ at ${row.price} per L2 gas: ~${l2Gas} L2 gas, ${row.daGas} DA gas`)
+      console.log(`${kind}: block ${row.block} fee ${formatUnits(row.fee, 18)} FJ at ${row.price} per L2 gas: ~${l2Gas} L2 gas, ${row.daGas} DA gas; index ${row.index} (${row.hashes} tree hashes); ${row.effects}`)
     }
   }
 }

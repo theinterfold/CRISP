@@ -68,7 +68,7 @@ round. There is no other issuer: no serverless function, no shared quota, no tic
 | `{ kind: "cast", e3Id, tag, account }` (casts and masks) | the **staging-pass tag** of a staging the server accepted for that round (`POST /voting/remote-input` with a verified pass) | `FEE_TICKETS_PER_PASS` (default 3: the ballot plus a retry allowance) per tag |
 | `{ kind: "register", e3Id, account, proof }` | the **ZKPassport proof** the registration carries, verified by the server for that round's scope and rules (real documents only; mock documents only if the round allows them **and** `FEE_ALLOW_MOCK_DOCUMENTS=true` on a non-mainnet deployment) | `FEE_TICKETS_PER_IDENTIFIER` (default 2) per (round, unique identifier) |
 
-Answers: 200 `{ ticketId, expiresAt, signature }` (`expiresAt` rounded down to a 10-minute boundary; `FEE_TICKET_TTL_SECONDS`, default 1500, so a
+Answers: 200 `{ ticketId, expiresAt, maxL2Gas, maxDaGas, signature }` (the signed gas limits, below) (`expiresAt` rounded down to a 10-minute boundary; `FEE_TICKET_TTL_SECONDS`, default 1500, so a
 ticket lasts 15-25 minutes: at least 10 minutes plus proving time); 403 refused credential; 429 a per-credential limit or a budget; 503 no
 fee configuration. `GET /voting/remote-input/fee-ticket/config` returns `{ fpc, chainId, rollupVersion }`.
 
@@ -80,7 +80,7 @@ fee configuration. `GET /voting/remote-input/fee-ticket/config` returns `{ fpc, 
   (ZKPassport's scoped nullifier), so it links nothing across rounds.
 - **Keys.** `FEE_TICKET_KEY` is its own secp256k1 key, **not** the attestation key. Unset (or `FEE_*` absent), the route answers 503: that is
   the emergency stop (below). The key's public key is the policy's `signer`.
-- **The digest is the contract's** (`sha256(tag ‖ fpc ‖ chain id ‖ rollup version ‖ account ‖ ticket id ‖ expires at)`); the Rust issuer is pinned to
+- **The digest is the contract's** (`sha256(tag ‖ fpc ‖ chain id ‖ rollup version ‖ account ‖ ticket id ‖ expires at ‖ max l2 gas ‖ max da gas)`); the Rust issuer is pinned to
   the same test value as `ticket.nr` and `sdk/tests/fpc.test.ts`.
 
 Apps never sign tickets. `requestFeeTicket(serverUrl, request)` in `@crisp-e3/aztec` calls the route.
@@ -98,23 +98,57 @@ the account of a registration is public on chain. Therefore:
 - **The server never logs the account, the client IP or the ticket id** (tags and proofs neither): it logs counts and the budget's level.
   Per-credential counters are keyed by the tag or the scoped identifier, not by account or address. Put no IP-logging reverse proxy in
   front of the route either, or do not log request bodies there.
+- A ticket's gas limits reveal the **size class** of the action (a registration at a low index is cheaper than one at a high index), so apps declare
+  exactly the ticket's limits and nothing finer; the issuer should round limits up to a coarse step, not to the exact estimate.
 - What an observer of the chain does see: that a fresh account paid through the FPC and its ticket nullifier (unlinkable to the credential).
   The 10-minute-rounded `expires_at` is shared by every ticket issued in the same window, so the field does not single out a transaction.
 
 ## Sizing
 
-What one sponsored transaction may cost, and what the policy therefore caps (`pnpm fpc deploy` schedules these; `FPC_DEFAULT_GAS_LIMITS` in
-the SDK is the same pair, so apps declare what the policy allows):
+What one sponsored transaction may cost, and what the policy therefore caps (`pnpm fpc deploy` schedules these; `FPC_POLICY_CAPS` in
+the SDK is the same pair). The policy is the hard ceiling; each **ticket carries its own, smaller limits** (`max_l2_gas`, `max_da_gas`, signed), sized by
+the issuer to the action it sponsors, and the transaction must declare limits at most the ticket's (`sdk`: `session.nextFee()` fixes them):
 
 | Policy field | Value | Why |
 | --- | --- | --- |
-| `max_l2_gas` | **5,000,000** | the worst `register*` / `cast`: ~4.5M at the last census leaf of a 65,536-voter round (16 Poseidon2 hashes of ~270k gas); real transactions 0.8-1.1M |
-| `max_da_gas` | **8,192** | a registration or a ballot writes ~70-80 fields (tree nodes, the count, the log, nullifiers): ~2.5k DA gas by the tx-effect formula (`fields × 32 + 96`), about 3x headroom; a measured `open_round` is 1,216 |
+| `max_l2_gas` | **6,500,000** | the worst `register*` / `cast` is ~5.13M (the last leaf of a 65,536-voter round, 16 tree hashes; derivation below) plus ~27% headroom, just under the node's 6.54M per-transaction maximum; real transactions 0.8-1.1M |
+| `max_da_gas` | **2,560** | measured from real tx effects: a registration is 832 DA gas, a ballot 928; the worst registration writes up to 16 more tree nodes (~1.8k), plus the ticket nullifier: ~1.9k, +30% |
 | teardown gas limits | **0** (enforced by `sponsor`) | nothing runs in teardown |
 | `max_fee_per_l2_gas`, `max_fee_per_da_gas` | **~3x the current price** (testnet: 3.75e12 and 1e9) | a wallet bids the current price + 50%, so sponsorship stops when the base fee passes cap / 1.5; alert on that and raise the cap (one hour's delay) before it |
 | priority fees | 0 | a validator could otherwise collect a tip from the FPC |
 
-One ticket can therefore cost the FPC at most `5M × cap` (~19 Fee Juice at the testnet cap), but a real transaction costs ~1: gas is charged as
+**Measurement** (`pnpm fpc costs 0x303cce3a…07de0bc 60`, the live testnet `CrispAztec`: L2 gas = fee / block price, DA gas = tx-effect blob fields × 32 + 96, tree hashes
+from the log's index):
+
+| Action | tree hashes | L2 gas | DA gas | tx effect |
+| --- | --- | --- | --- | --- |
+| registration | 0 / 1 | 787,793 / 1,059,044 | 832 | 2 nullifiers, 5 public writes, 1 public log |
+| ballot (`cast`) | 0 / 1 / 2 / 3 | 794,684 / 1,070,264 / 1,341,098 / 1,611,932 | 928 | 1 nullifier, 6 public writes, 1 public log |
+
+One extra tree hash costs 271k L2 gas (registration) to 275.6k (the first of a ballot) then 270.8k each, exactly linear. The live rounds are small (index ≤ 8),
+so the worst case is derived: the insert costs one hash per set bit of the census index (`lean_insert`) or per trailing one of the input index
+(`lazy_insert`), up to 16 at index 65,535, so registration ≤ 787,793 + 16 × 271,251 ≈ **5.13M** and ballot ≤ 794,684 + 275,580 + 15 × 270,834 ≈ **5.13M**
+L2 gas. (An earlier figure of ~4.5M left the base cost out.) DA: the tree writes are one per zero bit of the index below the depth, 64 gas each, so
+at index 2^15 a registration writes 15 more nodes: 832 + 15 × 64 = 1,792, +32 for the ticket's nullifier ≈ 1.9k; a ballot's DA does not grow with its
+index. The numbers come from transactions paid by the SponsoredFPC; the `sponsor` call adds a nullifier and a little private gas (an empty batch
+through the FPC measured 0.59 Fee Juice, ~0.47M L2 gas, including the transaction's fixed cost), inside the headroom.
+
+**The issuer's cost model** (what the CRISP server signs as a ticket's `max_l2_gas` / `max_da_gas`; the numbers are measured at 0-3 hashes and
+extrapolated linearly to 16, which the exact linearity above supports; they have not been run at index 65,535, a round that large not existing on the
+testnet yet):
+
+| | overhead (0 hashes) | per tree hash | worst (16 hashes) |
+| --- | --- | --- | --- |
+| `register*` (hashes = set bits of the census index) | 787,793 | 271,251 | 5,127,809 |
+| `cast` (hashes = trailing ones of the input index) | 794,684 | 275,580 for the first, 270,834 each after | 5,132,774 |
+
+`max_l2_gas(action, index) = 800,000 + 276,000 × hashes(index)`, then +20% margin (round up), capped at the policy's 6.5M: 1.0M for a ballot or a
+registration at an index with no hashes, up to ~6.3M at 16 (the policy ceiling cuts it to 6.5M only above that). `max_da_gas` = 1,200 + 64 × (zero bits of the
+index below the tree depth) for a registration, 1,200 for a ballot, capped at 2,560. A ticket sized to its action costs the FPC nothing extra when the transaction
+is cheap (gas is charged as used) but bounds a stolen or leaked ticket to that action's price instead of the ceiling. The issuer needs the index, which it
+has: the census / input count of the round.
+
+One ticket can therefore cost the FPC at most `6.5M × cap` (~24 Fee Juice at the testnet cap), but a real transaction costs ~1: gas is charged as
 used. The node admits a transaction only if the FPC's balance covers its *limits × bid* (the floor below).
 
 ## Contract
@@ -122,7 +156,7 @@ used. The node admits a transaction only if the FPC's balance covers its *limits
 | Function | Kind | What it does |
 | --- | --- | --- |
 | `constructor(admin, policy)` | public | Sets the admin and schedules the first policy. **Nothing is sponsored until the policy takes effect, one hour after the deployment block.** |
-| `sponsor(ticket_id, expires_at, signature)` | private | Checks the gas settings against the policy (teardown limits must be zero), verifies the operator's secp256k1 signature of `ticket_digest(this, chain id, rollup version, msg_sender, ticket_id, expires_at)`, bounds the transaction's inclusion by `expires_at`, spends the ticket (a nullifier), becomes the fee payer and ends setup. |
+| `sponsor(ticket_id, expires_at, max_l2_gas, max_da_gas, signature)` | private | Checks the gas limits against the **ticket's** limits and the policy's caps (the hard ceiling; teardown limits must be zero), verifies the operator's secp256k1 signature of `ticket_digest(this, chain id, rollup version, msg_sender, ticket_id, expires_at, max_l2_gas, max_da_gas)`, bounds the transaction's inclusion by `expires_at`, spends the ticket (a nullifier), becomes the fee payer and ends setup. |
 | `set_policy(policy)` | public, admin | Schedules a new policy (signer key and caps). One change can be pending; a new one replaces it. |
 | `propose_admin(new_admin)` | public, admin | Step one of a handover: names the next admin (the zero address is refused). Nothing changes until it accepts; a new proposal replaces the old. |
 | `accept_admin()` | public, proposed admin | Step two: only the proposed account can call it; it becomes the admin and the proposal clears. A mistyped address cannot lock the contract. |
@@ -130,8 +164,8 @@ used. The node admits a transaction only if the FPC's balance covers its *limits
 
 `Policy` (`src/types.nr`): `signer_x/y` (secp256k1 public key as 128-bit halves), `max_l2_gas`, `max_da_gas` (cap `gas_limits`; `teardown_gas_limits` must be zero), `max_fee_per_l2_gas`, `max_fee_per_da_gas`, `max_priority_fee_per_l2_gas`, `max_priority_fee_per_da_gas`.
 
-The ticket digest is `sha256(tag ‖ fpc ‖ L1 chain id ‖ rollup version ‖ account ‖ ticket id ‖ expires at)`, seven 32-byte big-endian
-words, `tag` = `"crisp-fpc-ticket-v1"`. `feeTicketDigest` / `signFeeTicket` in `@crisp-e3/aztec` (`sdk/src/fpc-ticket.ts`) compute and sign
+The ticket digest is `sha256(tag ‖ fpc ‖ L1 chain id ‖ rollup version ‖ account ‖ ticket id ‖ expires at ‖ max l2 gas ‖ max da gas)`, nine 32-byte big-endian
+words, `tag` = `"crisp-fpc-ticket-v2"`. `feeTicketDigest` / `signFeeTicket` in `@crisp-e3/aztec` (`sdk/src/fpc-ticket.ts`) compute and sign
 it; `src/ticket.nr`'s tests pin the same value.
 
 ## Build and test
@@ -199,11 +233,11 @@ the new admin accepts the old one still rules (re-propose to replace a mistake).
 - **Top-up cadence.** Weekly while a round is open (check the balance on every deploy of a round and every Monday), by the same
   `bridge` + `claim`. After a spike or a large round, top up the same day.
 - **Floor.** The node admits a transaction only if the fee payer can cover its *limits*: `gas limit × max fee per gas`. With the policy's
-  5M L2 gas and a wallet bid of ~1.9e12 (1.5x of 1.25e12) that is ~9.4 Fee Juice (~19 at the cap), so a balance below it refuses every
+  6.5M L2 gas and a wallet bid of ~1.9e12 (1.5x of 1.25e12) that is ~12.2 Fee Juice (~24 at the cap), so a balance below it refuses every
   sponsored transaction although one costs ~1. Alert well above it.
 - **Alerts** (page on these):
   1. balance < floor + 3 days of traffic (`pnpm fpc balance`, or `feeJuiceBalance`);
-  2. drain rate: balance falling faster than the issued-ticket count × `FEE_TICKET_COST_FJ` explains, or more than a day's budget in an hour
+  2. drain rate: balance falling faster than the issued-ticket count × the signed ticket cost explains, or more than a day's budget in an hour
      (a leaking ticket key, or tickets spent on something other than votes);
   3. **base fee > max fee cap / 1.5** (`node.getCurrentMinFees()` against `get_policy`): wallets bid price + 50%, so past it the FPC refuses
      every sponsored transaction. Raise the caps with `set-policy` while the price is still below (it takes an hour);
@@ -225,46 +259,56 @@ move with it; gas does not. From the receipts of the live testnet `CrispAztec` (
 
 `pnpm fpc costs <CrispAztec>` prints L2 gas (fee / price) and DA gas (the tx effect's blob fields × 32 + 96) per registration and ballot.
 
-The public part dominates (a LeanIMT / LazyIMT insert, ~270k gas per Poseidon hash, up to 16 hashes: ~4.5M gas at the last leaf of a
-65,536-voter round, ~5 Fee Juice). The ticket check itself is 67,162 gates in private (`aztec profile gates`; client side, a few seconds of proving) and adds negligible gas. One price spike to
+The public part dominates (a LeanIMT / LazyIMT insert, ~270k gas per Poseidon hash, up to 16 hashes: ~5.13M gas at the last leaf of a
+65,536-voter round, ~6.4 Fee Juice). The ticket check itself is 67,162 gates in private (`aztec profile gates`; client side, a few seconds of proving) and adds negligible gas. One price spike to
 3.8e12 tripled the fee of a ballot once; budget with a margin. A round of 1,000 voters (one registration and one ballot each) costs
 ~2,000 Fee Juice at today's price.
 
 ### The proof on the testnet
 
-Deployed on the Aztec **testnet** (L1 Sepolia, rollup version 679261766); this contract (v3: teardown limits zero, two-step admin) was deployed and
-run with `pnpm fpc prove` on 2026-12-15. The policy: 5,000,000 L2 gas, 8,192 DA gas, max fee 3.75e12 per L2 gas and 1e9 per DA gas (3x the then-current
-price), priority fees 0.
+Deployed on the Aztec **testnet** (L1 Sepolia, rollup version 679261766); this contract (v4: per-ticket gas limits, teardown limits zero, two-step admin) was
+deployed and run with `pnpm fpc prove` on 2026-12-15. The policy: 6,500,000 L2 gas, 2,560 DA gas, max fee 3.752e12 per L2 gas and 1e9 per DA gas (3x the
+then-current price), priority fees 0. The tickets of the proof are signed by the ops key for the policy's caps (6.5M / 2,560); a real issuer signs smaller ones.
 
 | | |
 | --- | --- |
-| `CrispFpc` | `0x148177342d857bdebdfe9868ceb85ece1f8b2b1acf115ed405a5149d6a341c14`, admin `0x2230bb95…530d` (its own key file, not the ticket key's), deployment tx `0x2318fb0ab344b376d2fce32d567b4879d110b012b5dbb32f5c5460c9930d7a48`, funded with 1000 Fee Juice (bridged from Sepolia through the FeeJuicePortal, claimed with `FeeJuice.claim`: tx `0x2bd94db33014eb9b113a041132331bee30eca39bc8af4bd9ec22b4643041494b`) |
-| a throwaway `CrispAztec` | `0x146cbe19bb8d49075103b37268be8d019ffd9cb6da6969b3da6908c729e42c88` (the "program" is a Sepolia key, so the test can send the ROUND message) |
+| `CrispFpc` | `0x23e66d96c5505dfecf1cb8f61414c9a6446c6d737a686a88d8734199f77f14da`, admin `0x2230bb95…530d` (its own key file, not the ticket key's), funded with 1000 Fee Juice (bridged from Sepolia through the FeeJuicePortal, claimed with `FeeJuice.claim`). It replaces v3 `0x148177342d85…f14c1c14` and v2 `0x1bf1c760…be76c`, whose balances are stranded (Fee Juice has no exit). |
+| a throwaway `CrispAztec` | `0x21eebfc81f57b85e054372cea6f4b77da6c27d8808874c9bac7ae4e5f5abbd63` (the "program" is a Sepolia key, so the test can send the ROUND message) |
 
-The policy took effect one hour after the deployment block (`get_policy` returned zeros until then, and `prove` waited for it).
+The policy took effect one hour after the deployment block (`get_policy` returned zeros until then, and `prove` waited for it: 05:32 UTC).
 
 1. **Sponsored CrispAztec transaction.** `CrispAztec.open_round` (consumes a real L1→L2 ROUND message), sent by a fresh account with no Fee Juice,
-   paid by the FPC: tx `0x18d5542cbe9f26a16ab09e566d2bd839229f3c28767d35fb9205603f2b42d04b`, block 114537, fee 2.681 Fee Juice (FPC 997.32 → 994.64).
-2. **A plain, non-CrispAztec transaction** (an empty call batch) with a valid ticket: tx `0x1621c69338c93d225027f9d94d1aed81a347037ea5e5ea16bb0153be6a945d96`,
+   paid by the FPC: tx `0x20c73f72d56998037fb3cbf2860384f34010d5f45c51ef942fde2b7e5847c24a`, block 114617, fee 2.681 Fee Juice (FPC 998.82 → 996.14).
+2. **A plain, non-CrispAztec transaction** (an empty call batch) with a valid ticket: tx `0x1fe73a16dbf89e1bc884f483d2ebcf09f33ef3edf88eaa53db6b3c71ff541861`,
    fee 0.590 Fee Juice, **also sponsored**. This is by design (see the decision above): the FPC cannot see the app call, so it sponsors what a valid
    ticket covers, whatever the call is.
 3. **Refused** (nothing is charged to the FPC):
    - a ticket signed by another key: `Assertion failed: invalid ticket`;
    - a ticket made for another account: `Assertion failed: invalid ticket`;
    - an expired ticket: the PXE refuses to build it (`Include-by timestamp must be greater than the anchor block timestamp`);
-   - **a non-zero teardown gas limit**: `Assertion failed: teardown gas limits must be zero`;
-   - **an L2 gas limit above the cap** (2x): `Assertion failed: l2 gas limit above the policy`;
+   - a non-zero teardown gas limit: `Assertion failed: teardown gas limits must be zero`;
+   - **gas limits above the ticket** (a 500k-gas ticket, 1M declared): `Assertion failed: l2 gas limit above the ticket`;
+   - gas limits above the policy cap (a ticket signed for 13M, 13M declared): `Assertion failed: l2 gas limit above the policy`;
    - the same ticket a second time, after it was spent: the node rejects it (`Invalid tx: Existing nullifier`);
    - the same plain transaction with **no** valid ticket cannot be built at all, because the fee payer's `sponsor` call fails.
-4. FPC balance after the run: 993.46 Fee Juice (1000 − four sponsored transactions: the first run's `open_round`, tx
-   `0x1185845111bd1c2bb5102a69738fe45288bccd8c893fb109ef4cd57553b94bce`, 2.681, whose second step failed on a ticket the harness itself had cached and
-   spent (that is why `ticketSpent()` exists), then steps 1, 2 and the spent-ticket transaction of the second run).
-
-So the FPC sponsors only holders of a fresh operator ticket, and "plain vs CrispAztec" is decided by the ticket issuer, not by the contract. `pnpm fpc prove`
-signs its own tickets with the ops key: it is a proof of the contract, not the issuer (the CRISP server issues voters' tickets).
+4. FPC balance: 998.82 when the run started (1.18 Fee Juice below the funded 1000: two 0.59 transactions sent by someone else's driver through the FPC of the
+   ops state file once the policy was active, not by `prove`), 994.96 at its end (the two sponsored transactions above and the one that spent its ticket before the
+   reuse was refused). The proof is a proof of the contract, not the issuer: `pnpm fpc prove` signs its own tickets with the ops key, and the CRISP server
+   issues voters' tickets.
 
 The first testnet run (v1 of the contract) failed in `sponsor` with `Phase change detected on function with phase check`: a function that calls
-`end_setup` needs `#[allow_phase_change]`, which TXE cannot reveal (it never runs the account's setup). v2 fixed it; v3 (this commit) tightens the gas rules and the admin.
+`end_setup` needs `#[allow_phase_change]`, which TXE cannot reveal (it never runs the account's setup). v2 fixed it; v3 tightened the gas rules and the admin;
+v4 signs the gas limits into the ticket.
+
+### The issuer is a single instance
+
+The CRISP server keeps the ticket budgets (per round, per day), the per-pass tag counters and the per-identifier counters in its **sled** store, which
+one process owns: run **one instance** of the server in Aztec mode with a fee configuration. Two instances would each hold their own counters and
+double every limit (budgets, `FEE_REISSUES_PER_PASS`, `FEE_REISSUES_PER_IDENTIFIER`), and the one that stops and restarts must keep its data directory.
+Run a second only as a cold standby (no `FEE_TICKET_KEY`: it answers 503) and move the data directory and the key together when switching. A
+restart loses nothing (counters are persisted before a ticket is returned) but the tickets in flight (15-25 minutes) outlive it, and the 503
+window is the emergency stop below. Back the store up with the rest of the server's data: losing it resets the counters, which is why the per-round
+budget is sized to what the float can lose, not to what the counters would allow.
 
 ### The policy delay and emergencies
 
@@ -285,11 +329,12 @@ multisig, funds go in small steps, and the server's budgets, not the contract, b
 1. Compile and verify `crisp_fpc-CrispFpc.json` is the one this commit builds (`aztec compile`), and note its class id.
 2. Choose the ticket key (secp256k1; held only by the CRISP server) and the admin: a multisig account created offline, whose address goes to
    `deploy` as `ADMIN_ADDRESS`. They are different keys on different machines.
-3. Deploy with the `policy` of `pnpm fpc deploy` (5M L2 gas, 8,192 DA gas, fees ~3x the current price; see `policyFromEnv` and "Sizing");
+3. Deploy with the `policy` of `pnpm fpc deploy` (6.5M L2 gas, 2,560 DA gas, fees ~3x the current price; see `policyFromEnv` and "Sizing");
    the deployer pays with its own Fee Juice (`FeeJuicePaymentMethodWithClaim`).
 4. Wait one hour for the policy, bridge a first small amount and claim it onto the FPC, check `get_policy` and `get_admin`; fund the float
    in steps (see the runbook).
-5. Configure the CRISP server (`PROGRAM_KIND=aztec`): `FEE_TICKET_KEY`, `FEE_0x148177342d857bdebdfe9868ceb85ece1f8b2b1acf115ed405a5149d6a341c14`, `FEE_L1_CHAIN_ID=1`, `FEE_ROLLUP_VERSION=2070860440`,
-   `FEE_ROUND_BUDGET_FJ`, `FEE_DAILY_BUDGET_FJ`, `FEE_TICKET_COST_FJ`, with `FEE_ALLOW_MOCK_DOCUMENTS` unset (false). Give the apps the server URL and
-   the FPC address (`VITE_MAINNET_FEE_0x148177342d857bdebdfe9868ceb85ece1f8b2b1acf115ed405a5149d6a341c14`, `MAINNET_FEE_FPC`): a mainnet build without one refuses to start rather than fall back.
+5. Configure the CRISP server (`PROGRAM_KIND=aztec`): `FEE_TICKET_KEY`, `FEE_FPC_ADDRESS`, `FEE_L1_CHAIN_ID=1`, `FEE_ROLLUP_VERSION=2070860440`,
+   `FEE_ROUND_BUDGET_FJ`, `FEE_DAILY_BUDGET_FJ` (each must cover one maximal ticket), with `FEE_ALLOW_MOCK_DOCUMENTS` unset (false). Give the apps the server URL and
+   the FPC address (`VITE_MAINNET_FEE_FPC_ADDRESS` for the web app, `MAINNET_FEE_FPC` for the mobile app) and the server URL; the apps hold no ticket key and no
+   issuer: a mainnet build without the FPC address refuses to start rather than fall back to a SponsoredFPC.
 6. Set up the alerts above, smoke test with one registration and one ballot from a fresh account before announcing.

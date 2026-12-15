@@ -140,8 +140,8 @@ policy: {
     /** set_policy(policy: struct) */
     set_policy: ((policy: { signer_x: FieldLike[], signer_y: FieldLike[], max_l2_gas: (bigint | number), max_da_gas: (bigint | number), max_fee_per_l2_gas: (bigint | number), max_fee_per_da_gas: (bigint | number), max_priority_fee_per_l2_gas: (bigint | number), max_priority_fee_per_da_gas: (bigint | number) }) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
 
-    /** sponsor(ticket_id: field, expires_at: integer, signature: array) */
-    sponsor: ((ticket_id: FieldLike, expires_at: (bigint | number), signature: (bigint | number)[]) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
+    /** sponsor(ticket_id: field, expires_at: integer, max_l2_gas: integer, max_da_gas: integer, signature: array) */
+    sponsor: ((ticket_id: FieldLike, expires_at: (bigint | number), max_l2_gas: (bigint | number), max_da_gas: (bigint | number), signature: (bigint | number)[]) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
 
     /** sync_state(scope: struct) */
     sync_state: ((scope: AztecAddressLike) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;

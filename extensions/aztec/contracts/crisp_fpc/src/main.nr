@@ -18,7 +18,7 @@ use aztec::macros::aztec;
 #[aztec]
 pub contract CrispFpc {
     use crate::{
-        ticket::{assert_within_policy, ticket_digest, ticket_nullifier},
+        ticket::{assert_within_policy, assert_within_ticket, ticket_digest, ticket_nullifier},
         types::Policy,
     };
     use aztec::{
@@ -52,15 +52,18 @@ pub contract CrispFpc {
     /// phase.
     ///
     /// `signature` is the operator's secp256k1 signature of `ticket_digest(this, chain id, rollup version, caller,
-    /// ticket_id, expires_at)` (the 64-byte `r ‖ s`, low `s`). The ticket is spent by a nullifier, so it works once,
-    /// and the transaction must be included by `expires_at`. The gas settings must stay within the policy.
+    /// ticket_id, expires_at, max_l2_gas, max_da_gas)` (the 64-byte `r ‖ s`, low `s`). The ticket is spent by a
+    /// nullifier, so it works once, and the transaction must be included by `expires_at`. The gas limits must stay
+    /// within the ticket's (sized by the issuer to the action) and within the policy's caps, the hard ceiling; teardown
+    /// limits must be zero.
     #[external("private")]
     #[allow_phase_change] // it ends the setup phase itself
-    fn sponsor(ticket_id: Field, expires_at: u64, signature: [u8; 64]) {
+    fn sponsor(ticket_id: Field, expires_at: u64, max_l2_gas: u32, max_da_gas: u32, signature: [u8; 64]) {
         let account = self.msg_sender();
         let policy = self.storage.policy.get_current_value();
 
         assert_within_policy(self.context.gas_settings(), policy);
+        assert_within_ticket(self.context.gas_settings(), max_l2_gas, max_da_gas);
 
         let digest = ticket_digest(
             self.context.this_address(),
@@ -69,6 +72,8 @@ pub contract CrispFpc {
             account,
             ticket_id,
             expires_at,
+            max_l2_gas,
+            max_da_gas,
         );
         assert(
             std::ecdsa_secp256k1::verify_signature(

@@ -19,6 +19,11 @@ const KEY_B = '0x8897a6b5c4d3e2f18897a6b5c4d3e2f18897a6b5c4d3e2f18897a6b5c4d3e2f
 // The block time the tests mine at, long after the policy's delay.
 const ACTIVE = 1_900_000_000n
 const EXPIRES = ACTIVE + 1800n
+// What the tickets allow: the policy's caps of the tests, and a smaller pair for the tickets that must bind.
+const MAX_L2 = 1_000_000
+const MAX_DA = 100_000
+const SMALL_L2 = 500_000
+const SMALL_DA = 50_000
 
 const halves = (publicKey) => {
   const hex = publicKey.slice(4) // drop 0x04
@@ -37,6 +42,12 @@ const write = (addresses, tickets) => {
 
 pub global ACTIVE: u64 = ${ACTIVE};
 pub global EXPIRES: u64 = ${EXPIRES};
+
+// The gas limits the tickets are signed for: TICKET_MAX_* (the tests' policy caps) and, for TICKET_5, SMALL_*.
+pub global TICKET_MAX_L2: u32 = ${MAX_L2};
+pub global TICKET_MAX_DA: u32 = ${MAX_DA};
+pub global SMALL_L2: u32 = ${SMALL_L2};
+pub global SMALL_DA: u32 = ${SMALL_DA};
 
 pub global SIGNER_A_X: [Field; 2] = [${ax0}, ${ax1}];
 pub global SIGNER_A_Y: [Field; 2] = [${ay0}, ${ay1}];
@@ -61,6 +72,9 @@ pub global SIG_A_USER2: [u8; 64] = ${sig('aUser2')};
 // User, ticket 4, signer B.
 pub global TICKET_4: Field = 4;
 pub global SIG_B4: [u8; 64] = ${sig('b4')};
+// User, ticket 5, signer A, limits SMALL_L2 / SMALL_DA.
+pub global TICKET_5: Field = 5;
+pub global SIG_A5: [u8; 64] = ${sig('a5')};
 `,
   )
 }
@@ -78,12 +92,22 @@ const field = (name) => {
 }
 const addresses = Object.fromEntries(['fpc', 'user', 'user2', 'chain', 'version'].map((name) => [name, `0x${field(name).toString(16)}`]))
 
-const request = (account, ticketId) => ({ fpc: addresses.fpc, chainId: BigInt(addresses.chain), version: BigInt(addresses.version), account, ticketId, expiresAt: EXPIRES })
+const request = (account, ticketId, maxL2Gas = MAX_L2, maxDaGas = MAX_DA) => ({
+  fpc: addresses.fpc,
+  chainId: BigInt(addresses.chain),
+  version: BigInt(addresses.version),
+  account,
+  ticketId,
+  expiresAt: EXPIRES,
+  maxL2Gas,
+  maxDaGas,
+})
 const tickets = {
   a1: await signFeeTicket(KEY_A, request(addresses.user, 1n)),
   a2: await signFeeTicket(KEY_A, request(addresses.user, 2n)),
   aUser2: await signFeeTicket(KEY_A, request(addresses.user2, 3n)),
   b4: await signFeeTicket(KEY_B, request(addresses.user, 4n)),
+  a5: await signFeeTicket(KEY_A, request(addresses.user, 5n, SMALL_L2, SMALL_DA)),
 }
 write(addresses, tickets)
 console.log(`wrote ${OUT}`)

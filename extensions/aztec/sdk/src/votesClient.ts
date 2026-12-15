@@ -22,7 +22,7 @@ import { stagingCommitment, stagingKeyBinding, type SecretStorage } from './vote
 export const deployCrispAztecVotes = async (session: AztecSession, params: SharedDeployParams): Promise<CrispAztecVotes> => {
   const { contract } = await CrispAztecVotesContract.deploy(session.wallet, ...sharedDeployArguments(params)).send({
     from: session.address,
-    fee: session.fee,
+    fee: await session.nextFee(),
   })
 
   return new CrispAztecVotes(session, contract, getAddress(params.interfold))

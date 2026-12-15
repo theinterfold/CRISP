@@ -37,8 +37,9 @@ use super::{
 use alloy::primitives::{B256, U256};
 use async_trait::async_trait;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 use tokio::{process::Command, sync::Semaphore};
@@ -69,7 +70,6 @@ const BIND_DATA_BYTES: usize = 509;
 
 /// `bb verify` reads files and runs for about a tenth of a second; a hung one must not hold a slot.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_CONCURRENT_VERIFICATIONS: usize = 2;
 const VERIFY_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 const BB_VERSION: &str = "6.0.0";
 
@@ -276,7 +276,7 @@ pub struct BbOuterVerifier {
 impl BbOuterVerifier {
     /// Fail at startup: `bb` must run, and be the version the staging pass key needs, which also
     /// is the one the Aztec contract's `verify_honk_proof` matches.
-    pub fn new(bb: &str, crs: Option<&str>) -> eyre::Result<Self> {
+    pub fn new(bb: &str, crs: Option<&str>, slots: usize) -> eyre::Result<Self> {
         let output = std::process::Command::new(bb)
             .arg("--version")
             .output()
@@ -290,7 +290,7 @@ impl BbOuterVerifier {
         Ok(Self {
             bb: bb.into(),
             crs: crs.map(Into::into),
-            slots: Semaphore::new(MAX_CONCURRENT_VERIFICATIONS),
+            slots: Semaphore::new(slots),
         })
     }
 
@@ -349,6 +349,32 @@ pub struct PassportGate {
     policy: PassportPolicy,
     registry: ZkPassportRegistry,
     verifier: Arc<dyn OuterProofVerifier>,
+    /// How many proofs one caller bucket may have in verification at once: with `slots` slots, no
+    /// bucket holds more than half of them, so a single address range cannot keep the others out.
+    per_bucket: usize,
+    in_flight: Mutex<HashMap<String, usize>>,
+}
+
+/// A bucket's place in the verification queue, given back when the proof is done.
+struct Place<'a> {
+    gate: &'a PassportGate,
+    bucket: &'a str,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .gate
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = in_flight.get_mut(self.bucket) {
+            *held -= 1;
+            if *held == 0 {
+                in_flight.remove(self.bucket);
+            }
+        }
+    }
 }
 
 impl PassportGate {
@@ -356,12 +382,30 @@ impl PassportGate {
         policy: PassportPolicy,
         registry: ZkPassportRegistry,
         verifier: Arc<dyn OuterProofVerifier>,
+        slots: usize,
     ) -> Self {
         Self {
             policy,
             registry,
             verifier,
+            per_bucket: (slots / 2).max(1),
+            in_flight: Mutex::default(),
         }
+    }
+
+    fn take_place<'a>(&'a self, bucket: &'a str) -> Result<Place<'a>, PassportError> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let held = in_flight.entry(bucket.to_owned()).or_default();
+        if *held >= self.per_bucket {
+            return Err(PassportError::Busy(
+                "This address is already having proofs checked, try again shortly",
+            ));
+        }
+        *held += 1;
+        Ok(Place { gate: self, bucket })
     }
 
     /// Check what the contract would check of `capsule_hex` for `account` in the round `terms`,
@@ -372,6 +416,7 @@ impl PassportGate {
         account: U256,
         terms: RoundTerms,
         now: u64,
+        bucket: &str,
     ) -> Result<B256, PassportError> {
         let capsule = Capsule::parse(capsule_hex)?;
         self.check_statement(&capsule, account, terms, now)?;
@@ -392,6 +437,7 @@ impl PassportGate {
             Err(error) => return Err(PassportError::Unavailable(error)),
         }
 
+        let _place = self.take_place(bucket)?;
         match self.verifier.verify(&capsule).await {
             Ok(Verdict::Valid) => {}
             Ok(Verdict::Invalid) => {
@@ -552,6 +598,10 @@ pub(super) mod tests {
 
     /// A gate over a registry that accepts the fixture's key and roots.
     pub fn gate(verdict: Verdict, policy: PassportPolicy) -> PassportGate {
+        gate_with(Arc::new(Fixed(verdict)), policy)
+    }
+
+    fn gate_with(verifier: Arc<dyn OuterProofVerifier>, policy: PassportPolicy) -> PassportGate {
         let capsule = fixture();
         let facts = ProofFacts {
             version: capsule.version,
@@ -561,7 +611,7 @@ pub(super) mod tests {
             current_date: FIXTURE_DATE,
         };
         let registry = ZkPassportRegistry::new(accepting_facts(facts), REGISTRY);
-        PassportGate::new(policy, registry, Arc::new(Fixed(verdict)))
+        PassportGate::new(policy, registry, verifier, 4)
     }
 
     async fn refusal(
@@ -571,7 +621,7 @@ pub(super) mod tests {
         terms: RoundTerms,
     ) -> String {
         match gate
-            .verify(&encode(capsule), account, terms, FIXTURE_DATE + 100)
+            .verify(&encode(capsule), account, terms, FIXTURE_DATE + 100, "a")
             .await
         {
             Err(PassportError::Refused(why)) | Err(PassportError::Malformed(why)) => why.to_owned(),
@@ -626,7 +676,13 @@ pub(super) mod tests {
     async fn a_proof_for_the_round_and_account_gets_its_identifier() {
         let gate = gate(Verdict::Valid, policy());
         let identifier = gate
-            .verify(FIXTURE.trim(), FIXTURE_ACCOUNT, terms(), FIXTURE_DATE + 100)
+            .verify(
+                FIXTURE.trim(),
+                FIXTURE_ACCOUNT,
+                terms(),
+                FIXTURE_DATE + 100,
+                "a",
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -636,18 +692,68 @@ pub(super) mod tests {
         assert_ne!(identifier, B256::ZERO);
     }
 
+    /// A verifier that waits until it is let go.
+    struct Held(Arc<tokio::sync::Semaphore>);
+
+    #[async_trait]
+    impl OuterProofVerifier for Held {
+        async fn verify(&self, _: &Capsule) -> eyre::Result<Verdict> {
+            drop(self.0.acquire().await?);
+            Ok(Verdict::Valid)
+        }
+    }
+
+    /// With four slots a bucket holds two at most: one address range cannot keep the others out.
+    #[tokio::test]
+    async fn one_bucket_cannot_hold_all_the_verification_slots() {
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = Arc::new(gate_with(Arc::new(Held(release.clone())), policy()));
+        let run = |bucket: &'static str| {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                gate.verify(
+                    FIXTURE,
+                    FIXTURE_ACCOUNT,
+                    terms(),
+                    FIXTURE_DATE + 100,
+                    bucket,
+                )
+                .await
+            })
+        };
+        let (first, second) = (run("a"), run("a"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let third = gate
+            .verify(FIXTURE, FIXTURE_ACCOUNT, terms(), FIXTURE_DATE + 100, "a")
+            .await;
+        assert!(matches!(third, Err(PassportError::Busy(_))), "{third:?}");
+        // Another bucket is not kept out.
+        let other = run("b");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!other.is_finished());
+        release.add_permits(10);
+        for done in [first, second, other] {
+            assert!(done.await.unwrap().is_ok());
+        }
+        // The places were given back.
+        assert!(gate
+            .verify(FIXTURE, FIXTURE_ACCOUNT, terms(), FIXTURE_DATE + 100, "a")
+            .await
+            .is_ok());
+    }
+
     #[tokio::test]
     async fn a_proof_that_does_not_verify_or_that_waits_for_a_slot_gets_no_ticket() {
         let invalid = gate(Verdict::Invalid, policy());
         assert!(matches!(
             invalid
-                .verify(FIXTURE, FIXTURE_ACCOUNT, terms(), FIXTURE_DATE + 100)
+                .verify(FIXTURE, FIXTURE_ACCOUNT, terms(), FIXTURE_DATE + 100, "a")
                 .await,
             Err(PassportError::Refused("The proof does not verify"))
         ));
         let busy = gate(Verdict::Busy, policy());
         assert!(matches!(
-            busy.verify(FIXTURE, FIXTURE_ACCOUNT, terms(), FIXTURE_DATE + 100)
+            busy.verify(FIXTURE, FIXTURE_ACCOUNT, terms(), FIXTURE_DATE + 100, "a")
                 .await,
             Err(PassportError::Busy(_))
         ));
@@ -732,7 +838,8 @@ pub(super) mod tests {
                 &encode(&mock),
                 FIXTURE_ACCOUNT,
                 mock_round,
-                FIXTURE_DATE + 100
+                FIXTURE_DATE + 100,
+                "a"
             )
             .await
             .is_ok());
@@ -746,7 +853,13 @@ pub(super) mod tests {
         }
         // A real proof is taken whatever the round allows.
         assert!(lenient
-            .verify(FIXTURE, FIXTURE_ACCOUNT, mock_round, FIXTURE_DATE + 100)
+            .verify(
+                FIXTURE,
+                FIXTURE_ACCOUNT,
+                mock_round,
+                FIXTURE_DATE + 100,
+                "a"
+            )
             .await
             .is_ok());
     }
@@ -768,15 +881,21 @@ pub(super) mod tests {
             .contains("identifier"));
 
         let late = gate
-            .verify(FIXTURE, FIXTURE_ACCOUNT, terms(), FIXTURE_DATE + 86_400)
+            .verify(
+                FIXTURE,
+                FIXTURE_ACCOUNT,
+                terms(),
+                FIXTURE_DATE + 86_400,
+                "a",
+            )
             .await;
         assert!(matches!(late, Err(PassportError::Refused(why)) if why.contains("too old")));
         let early = gate
-            .verify(FIXTURE, FIXTURE_ACCOUNT, terms(), FIXTURE_DATE - 3_601)
+            .verify(FIXTURE, FIXTURE_ACCOUNT, terms(), FIXTURE_DATE - 3_601, "a")
             .await;
         assert!(matches!(early, Err(PassportError::Refused(why)) if why.contains("future")));
         assert!(gate
-            .verify(FIXTURE, FIXTURE_ACCOUNT, terms(), FIXTURE_DATE - 3_600)
+            .verify(FIXTURE, FIXTURE_ACCOUNT, terms(), FIXTURE_DATE - 3_600, "a")
             .await
             .is_ok());
     }
@@ -849,7 +968,7 @@ pub(super) mod tests {
     #[ignore = "needs bb 6.0.0"]
     async fn bb_verifies_the_fixture_and_refuses_a_tampered_proof() {
         let bb = std::env::var("BB_BINARY_PATH").unwrap_or_else(|_| "bb".to_owned());
-        let verifier = BbOuterVerifier::new(&bb, None).unwrap();
+        let verifier = BbOuterVerifier::new(&bb, None, 2).unwrap();
         assert_eq!(verifier.verify(&fixture()).await.unwrap(), Verdict::Valid);
         let mut proof = fixture();
         proof.proof[200] += U256::from(1);

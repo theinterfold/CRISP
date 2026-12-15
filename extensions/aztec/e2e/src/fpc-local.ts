@@ -41,7 +41,7 @@ import { generatePrivateKey, mnemonicToAccount, privateKeyToAccount } from 'viem
 import { foundry } from 'viem/chains'
 
 import { CrispFpcContract } from '../../sdk/src/bindings/CrispFpc'
-import { FPC_DEFAULT_GAS_LIMITS } from '../../sdk/src/fpc'
+import { FPC_POLICY_CAPS } from '../../sdk/src/fpc'
 import { type FeeTicket, policySignerHalves, randomTicketId, roundedExpiry, signFeeTicket } from '../../sdk/src/fpc-ticket'
 import { connectAztec, type AztecSession } from '../../sdk/src/session'
 import { AZTEC_NODE_URL, L1_RPC_URL, MNEMONIC } from './config'
@@ -71,8 +71,8 @@ try {
   const fees = await node.getCurrentMinFees()
   const policy = {
     ...policySignerHalves(privateKeyToAccount(operatorKey).publicKey),
-    max_l2_gas: FPC_DEFAULT_GAS_LIMITS.l2Gas,
-    max_da_gas: FPC_DEFAULT_GAS_LIMITS.daGas,
+    max_l2_gas: FPC_POLICY_CAPS.l2Gas,
+    max_da_gas: FPC_POLICY_CAPS.daGas,
     // Generous: the local network's price moves with its (tiny) load, and this test is about tickets, not prices.
     max_fee_per_l2_gas: BigInt(fees.feePerL2Gas) * 10n + 1_000_000n,
     max_fee_per_da_gas: BigInt(fees.feePerDaGas) * 10n + 1_000_000n,
@@ -130,8 +130,8 @@ const voter = async (make?: (account: AztecAddress, at: number) => Promise<FeeTi
   return { session, issued }
 }
 
-const ticket_ = (key: `0x${string}`, account: AztecAddress, expiresAt: bigint) =>
-  signFeeTicket(key, { fpc: fpcAddress, chainId: info.l1ChainId, version: info.rollupVersion, account, ticketId: randomTicketId(), expiresAt })
+const ticket_ = (key: `0x${string}`, account: AztecAddress, expiresAt: bigint, gas: { l2: number; da: number } = { l2: FPC_POLICY_CAPS.l2Gas, da: FPC_POLICY_CAPS.daGas }) =>
+  signFeeTicket(key, { fpc: fpcAddress, chainId: info.l1ChainId, version: info.rollupVersion, account, ticketId: randomTicketId(), expiresAt, maxL2Gas: gas.l2, maxDaGas: gas.da })
 
 const refused = async (what: string, session: AztecSession, send: () => Promise<unknown>) => {
   const before = await balance()
@@ -148,13 +148,13 @@ const refused = async (what: string, session: AztecSession, send: () => Promise<
   const { session, issued } = await voter()
   try {
     const before = await balance()
-    const { receipt } = await new BatchCall(session.wallet, []).send({ from: session.address, fee: session.fee })
+    const { receipt } = await new BatchCall(session.wallet, []).send({ from: session.address, fee: await session.nextFee() })
     const after = await balance()
     check(receipt.hasExecutionSucceeded(), 'a valid ticket sponsors a transaction')
     check(before - after === receipt.transactionFee && receipt.transactionFee! > 0n, `the FPC is debited the receipt fee (${fj(receipt.transactionFee ?? 0n)}; ${fj(before)} -> ${fj(after)})`)
     check(issued.length === 1, 'the simulation and the send share one ticket')
     // No `ticketSpent()`: the session reuses the cached ticket, which is spent now.
-    await refused('the same ticket a second time', session, () => new BatchCall(session.wallet, []).send({ from: session.address, fee: session.fee }))
+    await refused('the same ticket a second time', session, async () => new BatchCall(session.wallet, []).send({ from: session.address, fee: await session.nextFee() }))
   } finally {
     await session.stop()
   }
@@ -168,18 +168,24 @@ for (const [what, make] of [
 ] as const) {
   const { session } = await voter(make)
   try {
-    await refused(what, session, () => new BatchCall(session.wallet, []).send({ from: session.address, fee: session.fee }))
+    await refused(what, session, async () => new BatchCall(session.wallet, []).send({ from: session.address, fee: await session.nextFee() }))
   } finally {
     await session.stop()
   }
 }
-for (const [what, gasSettings] of [
-  ['a teardown gas allowance', (s: AztecSession) => ({ gasLimits: s.fee.gasSettings!.gasLimits, teardownGasLimits: new Gas(0, 1) })],
-  ['gas limits above the policy cap', (s: AztecSession) => ({ gasLimits: new Gas(s.fee.gasSettings!.gasLimits.daGas, s.fee.gasSettings!.gasLimits.l2Gas * 2), teardownGasLimits: new Gas(0, 0) })],
+// Gas settings outside what the ticket and the policy allow, with otherwise valid tickets.
+const small = { l2: 500_000, da: 1_000 }
+const doubled = { l2: FPC_POLICY_CAPS.l2Gas * 2, da: FPC_POLICY_CAPS.daGas * 2 }
+for (const [what, gas, change] of [
+  ['a teardown gas allowance', undefined, (g: Gas, _t: Gas) => ({ gasLimits: g, teardownGasLimits: new Gas(0, 1) })],
+  ['gas limits above the ticket', small, (g: Gas, t: Gas) => ({ gasLimits: new Gas(g.daGas, g.l2Gas * 2), teardownGasLimits: t })],
+  ['gas limits above the policy cap (in a ticket signed for them)', doubled, (g: Gas, t: Gas) => ({ gasLimits: g, teardownGasLimits: t })],
 ] as const) {
-  const { session } = await voter()
+  const { session } = await voter((account, at) => ticket_(operatorKey, account, roundedExpiry(at, 25 * 60), gas))
   try {
-    await refused(what, session, () => new BatchCall(session.wallet, []).send({ from: session.address, fee: { ...session.fee, gasSettings: gasSettings(session) } }))
+    const fee = await session.nextFee()
+    const { gasLimits, teardownGasLimits } = fee.gasSettings!
+    await refused(what, session, () => new BatchCall(session.wallet, []).send({ from: session.address, fee: { ...fee, gasSettings: change(gasLimits, teardownGasLimits) } }))
   } finally {
     await session.stop()
   }
@@ -193,15 +199,18 @@ for (const [what, gasSettings] of [
     const contract = CrispFpcContract.at(fpcAddress, session.wallet)
     const policy = await contract.methods.get_policy().simulate({ from: session.address })
     const revert = contract.methods.set_policy(policy.result)
-    const baseSend = Object.getPrototypeOf(Object.getPrototypeOf(session.wallet)).sendTx as (payload: unknown, options: unknown) => Promise<{ receipt: TxReceipt }>
-    const options = { from: session.address, fee: session.fee, wait: { dontThrowOnRevert: true } }
+    // The topmost class that defines `sendTx` is the base wallet (prove, submit, wait); the embedded wallets below it simulate first.
+    let base = Object.getPrototypeOf(session.wallet)
+    while (Object.getPrototypeOf(base) && 'sendTx' in Object.getPrototypeOf(base)) base = Object.getPrototypeOf(base)
+    const baseSend = base.sendTx as (payload: unknown, options: unknown) => Promise<{ receipt: TxReceipt }>
+    const options = { from: session.address, fee: await session.nextFee(), wait: { dontThrowOnRevert: true } }
     const before = await balance()
     const { receipt } = await baseSend.call(session.wallet, await revert.request(options), toSendOptions(options))
     const after = await balance()
     check(receipt.isMined() && receipt.hasExecutionReverted(), 'a transaction whose app call reverts in public is included, reverted')
     check(before - after === receipt.transactionFee && receipt.transactionFee! > 0n, `the FPC is debited its fee (${fj(receipt.transactionFee ?? 0n)})`)
     check(issued.length >= 1, 'the reverting transaction carried a ticket')
-    await refused('the ticket of the reverted transaction, again', session, () => new BatchCall(session.wallet, []).send({ from: session.address, fee: session.fee }))
+    await refused('the ticket of the reverted transaction, again', session, async () => new BatchCall(session.wallet, []).send({ from: session.address, fee: await session.nextFee() }))
   } finally {
     await session.stop()
   }

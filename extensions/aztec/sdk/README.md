@@ -60,9 +60,12 @@ contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` 
   `{ kind: 'cast', e3Id, tag, account }` with the staging-pass tag of an accepted staging, or `{ kind: 'register', e3Id, proof, account }` with the
   ZKPassport proof the registration carries). Use a **fresh throwaway account for every sponsored transaction** (`connectAztec` without `account`):
   the ticket binds the account, and one account across transactions links them. `roundedExpiry(now, ttl)` is the 10-minute-rounded expiry the
-  server uses; `getFeeTicketConfig(serverUrl)` reads which FPC, L1 chain and rollup the server issues for. The session fixes the gas limits
-  (`fpc.gasLimits`, default `FPC_DEFAULT_GAS_LIMITS`: the policy's caps, 5M L2 gas and 8,192 DA gas) and zero teardown limits: the wallet would
-  simulate with estimation limits far above the FPC's policy, which the FPC refuses. `connectAztec(url, { feeFromAccount: true, account })`
+  server uses; `getFeeTicketConfig(serverUrl)` reads which FPC, L1 chain and rollup the server issues for. A ticket is **signed with the gas limits** its transaction may declare
+  (`maxL2Gas`, `maxDaGas`, sized by the issuer to the action; the policy's caps, `FPC_POLICY_CAPS`, are the ceiling), so the ticket is fetched before the transaction
+  is built: send with `fee: await session.nextFee()` (what `RoundClient` does), which obtains the account's ticket, caches it for the simulation and the send, and
+  returns the payment method with the ticket's limits and zero teardown limits (`gasSettingsForTicket(ticket)`). `session.fee` alone has no gas settings with
+  a `CrispFpc`: the wallet would estimate limits the ticket forbids.
+  `connectAztec(url, { feeFromAccount: true, account })`
   pays from the account's own Fee Juice instead (a keeper on mainnet). `feeJuiceBalance(session, address)` reads any address's balance.
 - **The SponsoredFPC is not visible through `getContract`**, so the session does not check for it; a transaction fails if the
   network has none.

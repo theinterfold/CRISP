@@ -196,7 +196,7 @@ pub(in crate::server) struct TicketRoundFacts {
 }
 
 /// The staging key: the bytes of one round, so a round's objects go together.
-fn staging_key(e3_id: U256, content_hash: B256) -> [u8; 64] {
+pub(super) fn staging_key(e3_id: U256, content_hash: B256) -> [u8; 64] {
     let mut key = [0u8; 64];
     key[..32].copy_from_slice(&e3_id.to_be_bytes::<32>());
     key[32..].copy_from_slice(content_hash.as_slice());
@@ -204,9 +204,9 @@ fn staging_key(e3_id: U256, content_hash: B256) -> [u8; 64] {
 }
 
 /// Marks an object whose attestation no longer matters: the remote chain accepted its input.
-const NEVER_EXPIRES: u64 = u64::MAX;
+pub(super) const NEVER_EXPIRES: u64 = u64::MAX;
 
-fn expiry_of(value: &[u8]) -> Option<u64> {
+pub(super) fn expiry_of(value: &[u8]) -> Option<u64> {
     <[u8; 8]>::try_from(value).ok().map(u64::from_be_bytes)
 }
 

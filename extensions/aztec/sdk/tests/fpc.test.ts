@@ -10,7 +10,7 @@ import { privateKeyToAccount } from 'viem/accounts'
 
 import { AztecAddress } from '@aztec-labs/aztec.js/addresses'
 
-import { CrispFpcFeePaymentMethod } from '../src/fpc'
+import { CrispFpcFeePaymentMethod, gasSettingsForTicket } from '../src/fpc'
 import {
   FeeTicketError,
   type FeeTicket,
@@ -24,11 +24,11 @@ import {
 } from '../src/fpc-ticket'
 
 const KEY = '0x1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988'
-const request = { fpc: '0x1111', chainId: 11155111n, version: 679261766n, account: '0x2222', ticketId: 0x33n, expiresAt: 1900000000n } as const
+const request = { fpc: '0x1111', chainId: 11155111n, version: 679261766n, account: '0x2222', ticketId: 0x33n, expiresAt: 1900000000n, maxL2Gas: 5_000_000, maxDaGas: 8192 } as const
 
 describe('fee tickets', () => {
   it('digests like the contract (crisp_fpc/src/ticket.nr pins this value)', () => {
-    expect(feeTicketDigest(request)).toBe('0xf4df2d5baf0bd6e37bd7f6d36dc4c70d89069a6e356e2d239c08d48379c7ea0f')
+    expect(feeTicketDigest(request)).toBe('0xa606952396760cd99485ffd5c3d2b3c2451b404377283c6b4126738ab7c9b6a2')
   })
 
   it('binds every field', () => {
@@ -39,10 +39,14 @@ describe('fee tickets', () => {
     expect(feeTicketDigest({ ...request, account: '0x2223' })).not.toBe(base)
     expect(feeTicketDigest({ ...request, ticketId: 0x34n })).not.toBe(base)
     expect(feeTicketDigest({ ...request, expiresAt: 1900000001n })).not.toBe(base)
+    expect(feeTicketDigest({ ...request, maxL2Gas: 5_000_001 })).not.toBe(base)
+    expect(feeTicketDigest({ ...request, maxDaGas: 8193 })).not.toBe(base)
   })
 
   it('signs a low-s 64-byte r ‖ s that recovers to the operator key', async () => {
     const ticket = await signFeeTicket(KEY, request)
+    expect(ticket.maxL2Gas).toBe(5_000_000)
+    expect(ticket.maxDaGas).toBe(8192)
     expect(hexToBytes(ticket.signature)).toHaveLength(64)
     // low s: below half the curve order
     const s = BigInt(`0x${ticket.signature.slice(66)}`)
@@ -91,20 +95,20 @@ describe('requestFeeTicket', () => {
   const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 })
 
   it('posts a cast request and parses the ticket', async () => {
-    const fetchImpl = vi.fn(async () => ok({ ticketId: '123', expiresAt: '1900001400', signature }))
+    const fetchImpl = vi.fn(async () => ok({ ticketId: '123', expiresAt: '1900001400', maxL2Gas: '1200000', maxDaGas: '1500', signature }))
     const ticket = await requestFeeTicket(
       'http://server/',
       { kind: 'cast', e3Id: 7n, tag: '0x01', account: '0x02' },
       fetchImpl as unknown as typeof fetch,
     )
-    expect(ticket).toEqual({ ticketId: 123n, expiresAt: 1900001400n, signature })
+    expect(ticket).toEqual({ ticketId: 123n, expiresAt: 1900001400n, maxL2Gas: 1_200_000, maxDaGas: 1500, signature })
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit]
     expect(url).toBe('http://server/voting/remote-input/fee-ticket')
     expect(JSON.parse(init.body as string)).toEqual({ kind: 'cast', e3Id: '7', tag: '0x01', account: '0x02' })
   })
 
   it('posts a register request with the proof', async () => {
-    const fetchImpl = vi.fn(async () => ok({ ticketId: '1', expiresAt: '600', signature }))
+    const fetchImpl = vi.fn(async () => ok({ ticketId: '1', expiresAt: '600', maxL2Gas: '1', maxDaGas: '1', signature }))
     await requestFeeTicket('http://server', { kind: 'register', e3Id: '9', proof: '0xdead', account: '0x02' }, fetchImpl as unknown as typeof fetch)
     const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit]
     expect(JSON.parse(init.body as string)).toEqual({ kind: 'register', e3Id: '9', proof: '0xdead', account: '0x02' })
@@ -121,7 +125,7 @@ describe('requestFeeTicket', () => {
   })
 
   it('refuses a malformed signature', async () => {
-    const fetchImpl = async () => ok({ ticketId: '1', expiresAt: '600', signature: '0x00' })
+    const fetchImpl = async () => ok({ ticketId: '1', expiresAt: '600', maxL2Gas: '1', maxDaGas: '1', signature: '0x00' })
     await expect(requestFeeTicket('http://server', { kind: 'cast', e3Id: 1n, tag: '0x01', account: '0x02' }, fetchImpl)).rejects.toThrow(/malformed/)
   })
 
@@ -138,7 +142,7 @@ describe('CrispFpcFeePaymentMethod', () => {
   const signature = `0x${'cd'.repeat(64)}` as const
   const make = (now: { value: number }) => {
     let next = 1n
-    const getTicket = vi.fn(async (): Promise<FeeTicket> => ({ ticketId: next++, expiresAt: BigInt(now.value + 1500), signature }))
+    const getTicket = vi.fn(async (): Promise<FeeTicket> => ({ ticketId: next++, expiresAt: BigInt(now.value + 1500), maxL2Gas: 1_000_000, maxDaGas: 1_000, signature }))
     return { getTicket, method: new CrispFpcFeePaymentMethod(fpc, account, getTicket, 300, () => now.value) }
   }
 
@@ -149,6 +153,19 @@ describe('CrispFpcFeePaymentMethod', () => {
     expect(getTicket).toHaveBeenCalledTimes(1)
     expect(first.calls[0]?.args[0]?.toBigInt()).toBe(second.calls[0]?.args[0]?.toBigInt())
     expect(first.feePayer?.toString()).toBe(fpc.toString())
+  })
+
+  it('passes the ticket limits to sponsor and fixes the transaction gas limits to them', async () => {
+    const { method } = make({ value: 1000 })
+    const payload = await method.getExecutionPayload()
+    const args = payload.calls[0]!.args.map((arg) => arg.toBigInt())
+    expect(args.slice(0, 4)).toEqual([1n, 1500n + 1000n, 1_000_000n, 1_000n])
+    expect(args).toHaveLength(4 + 64)
+    const settings = gasSettingsForTicket(await method.currentTicket())
+    expect(settings.gasLimits.l2Gas).toBe(1_000_000)
+    expect(settings.gasLimits.daGas).toBe(1_000)
+    expect(settings.teardownGasLimits.l2Gas).toBe(0)
+    expect(settings.teardownGasLimits.daGas).toBe(0)
   })
 
   it('shares one request between concurrent builds', async () => {
@@ -179,7 +196,7 @@ describe('CrispFpcFeePaymentMethod', () => {
     let calls = 0
     const getTicket = async (): Promise<FeeTicket> => {
       if (calls++ === 0) throw new Error('down')
-      return { ticketId: 5n, expiresAt: 10_000n, signature }
+      return { ticketId: 5n, expiresAt: 10_000n, maxL2Gas: 1, maxDaGas: 1, signature }
     }
     const method = new CrispFpcFeePaymentMethod(fpc, account, getTicket, 300, () => 1000)
     await expect(method.getExecutionPayload()).rejects.toThrow('down')

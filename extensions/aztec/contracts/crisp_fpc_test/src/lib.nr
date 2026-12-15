@@ -9,8 +9,9 @@
 mod vectors;
 
 use crate::vectors::{
-    ACTIVE, EXPIRES, SIG_A1, SIG_A2, SIG_A_USER2, SIG_B4, SIGNER_A_X, SIGNER_A_Y, SIGNER_B_X, SIGNER_B_Y, TICKET_1,
-    TICKET_2, TICKET_3, TICKET_4, TXE_FPC, TXE_USER, TXE_USER2,
+    ACTIVE, EXPIRES, SIG_A1, SIG_A2, SIG_A5, SIG_A_USER2, SIG_B4, SIGNER_A_X, SIGNER_A_Y, SIGNER_B_X, SIGNER_B_Y,
+    SMALL_DA, SMALL_L2, TICKET_1, TICKET_2, TICKET_3, TICKET_4, TICKET_5, TICKET_MAX_DA, TICKET_MAX_L2, TXE_FPC,
+    TXE_USER, TXE_USER2,
 };
 use aztec::{
     protocol::{
@@ -87,10 +88,22 @@ unconstrained fn probe_addresses() {
 
 /// The call of a voter's account, with gas settings inside the policy.
 unconstrained fn sponsor(setup: Setup, from: AztecAddress, ticket_id: Field, expires_at: u64, signature: [u8; 64]) {
+    sponsor_limited(setup, from, ticket_id, expires_at, TICKET_MAX_L2, TICKET_MAX_DA, signature);
+}
+
+unconstrained fn sponsor_limited(
+    setup: Setup,
+    from: AztecAddress,
+    ticket_id: Field,
+    expires_at: u64,
+    max_l2_gas: u32,
+    max_da_gas: u32,
+    signature: [u8; 64],
+) {
     setup.env.call_private_opts(
         from,
         CallPrivateOptions::new().with_gas_settings(limits(1_000, 1_000)),
-        CrispFpc::at(setup.fpc).sponsor(ticket_id, expires_at, signature),
+        CrispFpc::at(setup.fpc).sponsor(ticket_id, expires_at, max_l2_gas, max_da_gas, signature),
     );
 }
 
@@ -102,7 +115,7 @@ unconstrained fn sponsor_with_gas(setup: Setup, settings: GasSettings) {
     setup.env.call_private_opts(
         setup.user,
         CallPrivateOptions::new().with_gas_settings(settings),
-        CrispFpc::at(setup.fpc).sponsor(TICKET_1, EXPIRES, SIG_A1),
+        CrispFpc::at(setup.fpc).sponsor(TICKET_1, EXPIRES, TICKET_MAX_L2, TICKET_MAX_DA, SIG_A1),
     );
 }
 
@@ -151,6 +164,43 @@ unconstrained fn an_expiry_cannot_be_extended() {
 unconstrained fn a_ticket_of_another_signer_is_refused() {
     let setup = deploy();
     sponsor(setup, setup.user, TICKET_4, EXPIRES, SIG_B4);
+}
+
+#[test(should_fail_with = "invalid ticket")]
+unconstrained fn a_ticket_limit_cannot_be_raised() {
+    let setup = deploy();
+    // The small ticket's signature, presented with the larger limits.
+    sponsor_limited(setup, setup.user, TICKET_5, EXPIRES, TICKET_MAX_L2, TICKET_MAX_DA, SIG_A5);
+}
+
+#[test(should_fail_with = "fee payer must be elected")]
+unconstrained fn a_ticket_limited_below_the_policy_reaches_the_election() {
+    let setup = deploy();
+    setup.env.call_private_opts(
+        setup.user,
+        CallPrivateOptions::new().with_gas_settings(limits(SMALL_L2, SMALL_DA)),
+        CrispFpc::at(setup.fpc).sponsor(TICKET_5, EXPIRES, SMALL_L2, SMALL_DA, SIG_A5),
+    );
+}
+
+#[test(should_fail_with = "l2 gas limit above the ticket")]
+unconstrained fn l2_gas_above_the_ticket_is_refused() {
+    let setup = deploy();
+    setup.env.call_private_opts(
+        setup.user,
+        CallPrivateOptions::new().with_gas_settings(limits(SMALL_L2 + 1, 0)),
+        CrispFpc::at(setup.fpc).sponsor(TICKET_5, EXPIRES, SMALL_L2, SMALL_DA, SIG_A5),
+    );
+}
+
+#[test(should_fail_with = "da gas limit above the ticket")]
+unconstrained fn da_gas_above_the_ticket_is_refused() {
+    let setup = deploy();
+    setup.env.call_private_opts(
+        setup.user,
+        CallPrivateOptions::new().with_gas_settings(limits(0, SMALL_DA + 1)),
+        CrispFpc::at(setup.fpc).sponsor(TICKET_5, EXPIRES, SMALL_L2, SMALL_DA, SIG_A5),
+    );
 }
 
 #[test(should_fail_with = "invalid ticket")]

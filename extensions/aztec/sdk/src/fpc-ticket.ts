@@ -10,8 +10,8 @@
 import { concat, hexToBytes, pad, sha256, toHex, type Hex } from 'viem'
 import { sign } from 'viem/accounts'
 
-/** `"crisp-fpc-ticket-v1"` as a big-endian integer: the first word of a ticket's preimage (`ticket.nr`'s `TICKET_TAG`). */
-export const FEE_TICKET_TAG = 0x63726973702d6670632d7469636b65742d7631n
+/** `"crisp-fpc-ticket-v2"` as a big-endian integer: the first word of a ticket's preimage (`ticket.nr`'s `TICKET_TAG`). */
+export const FEE_TICKET_TAG = 0x63726973702d6670632d7469636b65742d7632n
 
 /** What `CrispFpc.sponsor` takes: a single-use voucher for one account on one network. */
 export type FeeTicket = {
@@ -19,6 +19,10 @@ export type FeeTicket = {
   ticketId: bigint
   /** Unix seconds: the transaction must be included by then, so keep it beyond proving time and well inside 24 hours. */
   expiresAt: bigint
+  /** The most L2 gas the sponsored transaction may declare as its limit (a `u32`): signed, so the issuer sizes it to the action. */
+  maxL2Gas: number
+  /** The most DA gas it may declare (a `u32`). */
+  maxDaGas: number
   /** 64-byte `r ‖ s` (low `s`) over `feeTicketDigest`. */
   signature: Hex
 }
@@ -34,12 +38,14 @@ export type FeeTicketRequest = {
   account: { toString(): string } | Hex
   ticketId: bigint
   expiresAt: bigint
+  maxL2Gas: number | bigint
+  maxDaGas: number | bigint
 }
 
 const word = (value: bigint | number | Hex | { toString(): string }): Hex =>
   pad(typeof value === 'bigint' || typeof value === 'number' ? toHex(value) : (value.toString() as Hex), { size: 32 })
 
-/** What the operator signs: `sha256` of the seven 32-byte words `tag ‖ fpc ‖ chain id ‖ version ‖ account ‖ ticket id ‖ expires at`. */
+/** What the operator signs: `sha256` of the nine 32-byte words `tag ‖ fpc ‖ chain id ‖ version ‖ account ‖ ticket id ‖ expires at ‖ max l2 gas ‖ max da gas`. */
 export const feeTicketDigest = (request: FeeTicketRequest): Hex =>
   sha256(
     concat([
@@ -50,13 +56,21 @@ export const feeTicketDigest = (request: FeeTicketRequest): Hex =>
       word(request.account),
       word(request.ticketId),
       word(request.expiresAt),
+      word(request.maxL2Gas),
+      word(request.maxDaGas),
     ]),
   )
 
 /** The operator's signature of a ticket; `operatorKey` is the secp256k1 key whose public key the policy holds. */
 export const signFeeTicket = async (operatorKey: Hex, request: FeeTicketRequest): Promise<FeeTicket> => {
   const { r, s } = await sign({ hash: feeTicketDigest(request), privateKey: operatorKey })
-  return { ticketId: request.ticketId, expiresAt: request.expiresAt, signature: concat([pad(r, { size: 32 }), pad(s, { size: 32 })]) }
+  return {
+    ticketId: request.ticketId,
+    expiresAt: request.expiresAt,
+    maxL2Gas: Number(request.maxL2Gas),
+    maxDaGas: Number(request.maxDaGas),
+    signature: concat([pad(r, { size: 32 }), pad(s, { size: 32 })]),
+  }
 }
 
 /** A random ticket id: 31 bytes, so that it is a field element. */
@@ -106,12 +120,13 @@ export type FeeTicketServerRequest =
 
 /** The server refused or failed a ticket request. `status`: 403 refused credential, 429 limit or budget, 503 no fee configuration. */
 export class FeeTicketError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-  ) {
+  // Not a parameter property: the test-vector script runs this file with Node's type stripping, which does not support them.
+  readonly status: number
+
+  constructor(message: string, status: number) {
     super(message)
     this.name = 'FeeTicketError'
+    this.status = status
   }
 }
 
@@ -146,7 +161,7 @@ export const requestFeeTicket = async (serverUrl: string, request: FeeTicketServ
   })
   if (!response.ok) throw await refusal('fee ticket request', response)
 
-  const ticket = (await response.json()) as { ticketId: string; expiresAt: string | number; signature: Hex }
+  const ticket = (await response.json()) as { ticketId: string; expiresAt: string | number; maxL2Gas: string | number; maxDaGas: string | number; signature: Hex }
   if (hexToBytes(ticket.signature).length !== 64) throw new FeeTicketError('the server returned a malformed ticket signature', 502)
-  return { ticketId: BigInt(ticket.ticketId), expiresAt: BigInt(ticket.expiresAt), signature: ticket.signature }
+  return { ticketId: BigInt(ticket.ticketId), expiresAt: BigInt(ticket.expiresAt), maxL2Gas: Number(ticket.maxL2Gas), maxDaGas: Number(ticket.maxDaGas), signature: ticket.signature }
 }

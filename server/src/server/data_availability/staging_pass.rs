@@ -711,6 +711,24 @@ pub(super) struct StagingTicket {
     pub(super) tag: B256,
 }
 
+/// What a taken tag records of its staging: the hash of the ciphertext and the slot it was staged
+/// for. The fee ticket issuer reads them: the slot tells a first ballot from a mask or a re-vote,
+/// and the hash tells whether the input was committed.
+fn tag_value(request: &RemoteInputRequest) -> [u8; 52] {
+    let mut value = [0u8; 52];
+    value[..32].copy_from_slice(keccak256(&request.ciphertext).as_slice());
+    value[32..].copy_from_slice(request.slot.as_slice());
+    value
+}
+
+/// What the server holds of an accepted staging pass.
+pub(in crate::server) struct TagState {
+    /// The slot the pass staged an input for. `None` for a tag taken before it was recorded.
+    pub(in crate::server) slot: Option<Address>,
+    /// Whether the remote chain accepted the input the pass staged.
+    pub(in crate::server) committed: bool,
+}
+
 fn tag_key(e3_id: U256, tag: B256) -> [u8; 64] {
     let mut key = [0u8; 64];
     key[..32].copy_from_slice(&e3_id.to_be_bytes::<32>());
@@ -762,7 +780,7 @@ impl AvailabilityService {
         // The tag is the pass's identity; of two requests that both passed the check above, one wins.
         if self
             .staging_tags
-            .compare_and_swap(key, None as Option<&[u8]>, Some(&[1u8][..]))?
+            .compare_and_swap(key, None as Option<&[u8]>, Some(&tag_value(request)[..]))?
             .is_err()
         {
             return Err(reject_input(TAG_USED));
@@ -790,16 +808,34 @@ impl AvailabilityService {
             .map(|remote| remote.passes.max_requests())
     }
 
-    /// Whether a staging pass with `tag` was accepted for the round: its proof verified and its tag
-    /// was taken. A tag whose staging then failed for what the sender did stays taken, so a ticket
-    /// can follow such a pass; the pass is still one of a registered slot, and the counts of the
-    /// fee ledger bound what it gets.
-    pub(in crate::server) fn staging_tag_accepted(
+    /// What the server holds of the staging pass with `tag` in the round, `None` if it accepted no such
+    /// pass: its proof verified and its tag was taken. A tag whose staging then failed for what the
+    /// sender did stays taken, so a ticket can follow such a pass; the pass is still one of a
+    /// registered slot, and the fee ledger bounds what it gets.
+    pub(in crate::server) fn staging_tag_state(
         &self,
         e3_id: U256,
         tag: B256,
-    ) -> anyhow::Result<bool> {
-        Ok(self.staging_tags.contains_key(tag_key(e3_id, tag))?)
+    ) -> anyhow::Result<Option<TagState>> {
+        let Some(value) = self.staging_tags.get(tag_key(e3_id, tag))? else {
+            return Ok(None);
+        };
+        if value.len() != 52 {
+            return Ok(Some(TagState {
+                slot: None,
+                committed: false,
+            }));
+        }
+        let content_hash = B256::from_slice(&value[..32]);
+        let committed = self
+            .staging_expiry
+            .get(remote_input::staging_key(e3_id, content_hash))?
+            .and_then(|held| remote_input::expiry_of(&held))
+            == Some(remote_input::NEVER_EXPIRES);
+        Ok(Some(TagState {
+            slot: Some(Address::from_slice(&value[32..])),
+            committed,
+        }))
     }
 
     /// Drop the tags and census roots of a finished round, and the fee tickets counted against them.
@@ -979,6 +1015,51 @@ mod tests {
             TAG_USED
         );
         assert_eq!(verdict.1.load(Ordering::SeqCst), 1);
+    }
+
+    /// What the fee ticket issuer reads of an accepted pass: the slot it staged for, and whether the
+    /// remote chain accepted the input.
+    #[tokio::test]
+    async fn an_accepted_tag_remembers_its_slot_and_whether_its_input_was_committed() {
+        let (_, service) = accepting();
+        let request = request();
+        let ticket = service.admit_staging_pass(e3_id(), &request).await.unwrap();
+        assert!(service
+            .staging_tag_state(e3_id(), B256::repeat_byte(0x42))
+            .unwrap()
+            .is_none());
+        let state = service
+            .staging_tag_state(e3_id(), ticket.tag)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.slot, Some(request.slot));
+        assert!(!state.committed);
+        // The ingest marks a staged object whose input the remote chain accepted.
+        service
+            .staging_expiry
+            .insert(
+                remote_input::staging_key(e3_id(), keccak256(&request.ciphertext)),
+                &u64::MAX.to_be_bytes()[..],
+            )
+            .unwrap();
+        assert!(
+            service
+                .staging_tag_state(e3_id(), ticket.tag)
+                .unwrap()
+                .unwrap()
+                .committed
+        );
+        // A tag taken before slots were recorded is still known, without one.
+        service
+            .staging_tags
+            .insert(tag_key(e3_id(), B256::repeat_byte(0x43)), &[1u8][..])
+            .unwrap();
+        let old = service
+            .staging_tag_state(e3_id(), B256::repeat_byte(0x43))
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.slot, None);
+        assert!(!old.committed);
     }
 
     #[tokio::test]

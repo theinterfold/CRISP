@@ -16,7 +16,7 @@ import { Gas } from '@aztec-labs/stdlib/gas'
 import type { AztecNode } from '@aztec-labs/stdlib/interfaces/client'
 import { EmbeddedWallet, type EmbeddedWalletOptions } from '@aztec-labs/wallets/embedded'
 
-import { CrispFpcFeePaymentMethod, FPC_DEFAULT_GAS_LIMITS } from './fpc'
+import { CrispFpcFeePaymentMethod, gasSettingsForTicket } from './fpc'
 import type { FeeTicket } from './fpc-ticket'
 
 /**
@@ -32,15 +32,17 @@ export type AztecSession = {
   wallet: EmbeddedWallet
   /** The account every transaction is sent from. A ZKPassport proof is bound to this address. */
   address: AztecAddress
-  /**
-   * How every transaction pays. With a `CrispFpc` the gas limits are fixed (`ConnectOptions.fpc.gasLimits`, default
-   * `FPC_DEFAULT_GAS_LIMITS`) and teardown limits are zero: the wallet would otherwise simulate with estimation limits far above the
-   * FPC's policy, and the FPC refuses those.
-   */
+  /** How every transaction pays. With a `CrispFpc` it has no gas settings: they come from the ticket, so send with `await session.nextFee()`. */
   fee: {
     paymentMethod?: FeePaymentMethod
     gasSettings?: { gasLimits: Gas; teardownGasLimits: Gas }
   }
+  /**
+   * The fee options of the next transaction. With a `CrispFpc` it first obtains the account's ticket (one per transaction, cached for the
+   * simulation and the send) and fixes the gas limits to the ticket's: the wallet would otherwise estimate limits the ticket forbids.
+   * Without one it is `fee`.
+   */
+  nextFee: () => Promise<AztecSession['fee']>
   /** Called after every send: it spends the account's `CrispFpc` ticket, so the next transaction needs a new one. Set only with `ConnectOptions.fpc`. */
   ticketSpent?: () => void
   /** The rollup version L1 messages are addressed to. */
@@ -78,13 +80,6 @@ export type ConnectOptions = {
   fpc?: {
     address: AztecAddress
     getTicket: (account: AztecAddress) => Promise<FeeTicket>
-    /**
-     * The gas limits of every transaction: at most the policy's `max_l2_gas` and `max_da_gas`, at least what the dearest call uses
-     * (a `cast` or a registration at the last census leaf). Gas is charged as used, not as limited, but the fee payer must
-     * cover limit × fee bid, so keep them close to the worst real transaction. Default: `FPC_DEFAULT_GAS_LIMITS`, the
-     * caps of the policy `pnpm fpc deploy` schedules.
-     */
-    gasLimits?: { l2Gas: number; daGas: number }
   }
 }
 
@@ -99,8 +94,8 @@ export const connectAztec = async (nodeUrl: string, options: ConnectOptions = {}
     const account = await wallet.createSchnorrInitializerlessAccount(secret, salt, signingKey)
     if (options.fpc && options.feeFromAccount) throw new Error('Pay fees through a CrispFpc or from the account, not both')
     let paymentMethod: FeePaymentMethod | undefined
-    let gasSettings: AztecSession['fee']['gasSettings']
     let ticketSpent: (() => void) | undefined
+    let nextFee: AztecSession['nextFee'] | undefined
     if (options.feeFromAccount) {
       paymentMethod = undefined
     } else if (options.fpc) {
@@ -112,19 +107,21 @@ export const connectAztec = async (nodeUrl: string, options: ConnectOptions = {}
       const fpcPayment = new CrispFpcFeePaymentMethod(options.fpc.address, account.address, options.fpc.getTicket)
       paymentMethod = fpcPayment
       ticketSpent = () => fpcPayment.invalidate()
-      const { l2Gas, daGas } = options.fpc.gasLimits ?? FPC_DEFAULT_GAS_LIMITS
-      gasSettings = { gasLimits: new Gas(daGas, l2Gas), teardownGasLimits: new Gas(0, 0) }
+      nextFee = async () => ({ paymentMethod: fpcPayment, gasSettings: gasSettingsForTicket(await fpcPayment.currentTicket()) })
     } else {
       const fpc = await sponsoredFpc()
       await wallet.registerContract(fpc, SponsoredFPCContract.artifact)
       paymentMethod = new SponsoredFeePaymentMethod(fpc.address)
     }
 
+    const fee: AztecSession['fee'] = paymentMethod ? { paymentMethod } : {}
+
     return {
       node,
       wallet,
       address: account.address,
-      fee: { ...(paymentMethod && { paymentMethod }), ...(gasSettings && { gasSettings }) },
+      fee,
+      nextFee: nextFee ?? (() => Promise.resolve(fee)),
       ...(ticketSpent && { ticketSpent }),
       rollupVersion: await node.getVersion(),
       l1ChainId: await node.getChainId(),

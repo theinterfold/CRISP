@@ -52,7 +52,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { sepolia } from 'viem/chains'
 
 import { CrispFpcContract, CrispFpcContractArtifact } from '../../sdk/src/bindings/CrispFpc'
-import { FPC_DEFAULT_GAS_LIMITS } from '../../sdk/src/fpc'
+import { FPC_POLICY_CAPS } from '../../sdk/src/fpc'
 import { type FeeTicket, policySignerHalves, randomTicketId, roundedExpiry, signFeeTicket } from '../../sdk/src/fpc-ticket'
 import { connectAztec, type AztecSession } from '../../sdk/src/session'
 import { E2E_DIR } from './config'
@@ -137,15 +137,17 @@ const connectWithFpc = async (state: State, ticket?: (account: AztecAddress) => 
             account,
             ticketId: randomTicketId(),
             expiresAt: roundedExpiry(Math.floor(Date.now() / 1000), TICKET_TTL_SECONDS),
+            maxL2Gas: FPC_POLICY_CAPS.l2Gas,
+            maxDaGas: FPC_POLICY_CAPS.daGas,
           })),
     },
   })
 }
 
 /**
- * The policy `deploy` and `set-policy` schedule. Gas: measured (README "Sizing"): the worst `register*` / `cast` is ~4.5M L2 gas (the
- * last census leaf of a 65,536-voter round), real ones 0.8-1.1M, DA ~2.5k; the caps leave headroom and are the SDK's session defaults
- * (`FPC_DEFAULT_GAS_LIMITS`). Fees: three times the current price (a wallet bids the price plus 50%): a base fee above cap / 1.5
+ * The policy `deploy` and `set-policy` schedule. Gas: measured (README "Sizing"): the worst `register*` / `cast` is ~5.13M L2 gas (the
+ * last leaf of a 65,536-voter round: 16 tree hashes), real ones 0.8-1.1M, DA ~1.9k; the caps leave headroom and are the SDK's session defaults
+ * (`FPC_POLICY_CAPS`). Fees: three times the current price (a wallet bids the price plus 50%): a base fee above cap / 1.5
  * makes the FPC refuse sponsored transactions, so alert on it and raise the cap (one hour's delay) before it happens.
  */
 const policyFromEnv = async (state: State) => {
@@ -154,8 +156,8 @@ const policyFromEnv = async (state: State) => {
   const env = (name: string, fallback: bigint) => (process.env[name] ? BigInt(process.env[name]!) : fallback)
   return {
     ...policySignerHalves(privateKeyToAccount(state.operatorKey).publicKey),
-    max_l2_gas: Number(env('MAX_L2_GAS', BigInt(FPC_DEFAULT_GAS_LIMITS.l2Gas))),
-    max_da_gas: Number(env('MAX_DA_GAS', BigInt(FPC_DEFAULT_GAS_LIMITS.daGas))),
+    max_l2_gas: Number(env('MAX_L2_GAS', BigInt(FPC_POLICY_CAPS.l2Gas))),
+    max_da_gas: Number(env('MAX_DA_GAS', BigInt(FPC_POLICY_CAPS.daGas))),
     max_fee_per_l2_gas: env('MAX_FEE_PER_L2_GAS', BigInt(fees.feePerL2Gas) * 3n),
     // DA gas is free on the testnet today: leave room for it to become a price.
     max_fee_per_da_gas: env('MAX_FEE_PER_DA_GAS', BigInt(fees.feePerDaGas) * 3n + 1_000_000_000n),
@@ -399,6 +401,8 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
       account,
       ticketId: randomTicketId(),
       expiresAt: roundedExpiry(Math.floor(Date.now() / 1000), TICKET_TTL_SECONDS),
+      maxL2Gas: Number(process.env.MAX_L2_GAS ?? FPC_POLICY_CAPS.l2Gas),
+      maxDaGas: Number(process.env.MAX_DA_GAS ?? FPC_POLICY_CAPS.daGas),
     })
     console.log(JSON.stringify(ticket, (_, v) => (typeof v === 'bigint' ? v.toString() : v)))
   },

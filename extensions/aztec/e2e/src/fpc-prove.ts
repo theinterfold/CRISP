@@ -26,6 +26,7 @@ import { sepolia } from 'viem/chains'
 import { CrispAztecContract, CrispAztecContractArtifact } from '../../sdk/src/bindings/CrispAztec'
 import { SECRET_HASH } from '../../sdk/src/constants'
 import { Gas } from '@aztec-labs/stdlib/gas'
+import { FPC_POLICY_CAPS } from '../../sdk/src/fpc'
 import { type FeeTicket, randomTicketId, roundedExpiry, signFeeTicket } from '../../sdk/src/fpc-ticket'
 import { roundContent } from '../../sdk/src/messages'
 import type { AztecSession } from '../../sdk/src/session'
@@ -152,14 +153,14 @@ export const prove = async (deps: Deps) => {
       round.nationalityMode,
       round.nationalityCommitment,
       leafIndex,
-    ).send({ from: voter.address, fee: voter.fee })
+    ).send({ from: voter.address, fee: await voter.nextFee() })
     voter.ticketSpent?.() // a send spends the account's ticket: the next transaction asks for another
     const after = await balance()
     console.log(`1. CrispAztec.open_round, paid by the FPC: tx ${receipt.txHash} block ${receipt.blockNumber} fee ${fj(receipt.transactionFee ?? 0n)}; FPC ${fj(before)} -> ${fj(after)} (-${fj(before - after)})`)
 
     // 2. A plain transaction.
     const plainBefore = await balance()
-    const plain = await new BatchCall(voter.wallet, []).send({ from: voter.address, fee: voter.fee })
+    const plain = await new BatchCall(voter.wallet, []).send({ from: voter.address, fee: await voter.nextFee() })
     voter.ticketSpent?.()
     const plainAfter = await balance()
     console.log(`2. an empty call batch (no CrispAztec call), valid ticket: tx ${plain.receipt.txHash} fee ${fj(plain.receipt.transactionFee ?? 0n)}; FPC -${fj(plainBefore - plainAfter)}`)
@@ -169,7 +170,7 @@ export const prove = async (deps: Deps) => {
 
   // 3. Refusals.
   const operator = state.operatorKey
-  const ticketFor = (key: Hex, who?: AztecAddress, expiresAt?: bigint) => async (account: AztecAddress) =>
+  const ticketFor = (key: Hex, who?: AztecAddress, expiresAt?: bigint, gas: { l2: number; da: number } = { l2: FPC_POLICY_CAPS.l2Gas, da: FPC_POLICY_CAPS.daGas }) => async (account: AztecAddress) =>
     signFeeTicket(key, {
       fpc,
       chainId: info.l1ChainId,
@@ -177,6 +178,8 @@ export const prove = async (deps: Deps) => {
       account: who ?? account,
       ticketId: randomTicketId(),
       expiresAt: expiresAt ?? roundedExpiry(Math.floor(Date.now() / 1000), 25 * 60),
+      maxL2Gas: gas.l2,
+      maxDaGas: gas.da,
     })
 
   const stranger = generatePrivateKey()
@@ -188,24 +191,26 @@ export const prove = async (deps: Deps) => {
   for (const [what, ticket] of refused) {
     const session = await deps.connectWithFpc(ticket)
     try {
-      await expectRefused(what, () => new BatchCall(session.wallet, []).send({ from: session.address, fee: session.fee }))
+      await expectRefused(what, async () => new BatchCall(session.wallet, []).send({ from: session.address, fee: await session.nextFee() }))
     } finally {
       await session.stop()
     }
   }
 
-  // Gas settings outside the policy, with a valid ticket: a teardown allowance (must be zero), and limits above the cap.
-  const limits = (kind: 'teardown' | 'l2') => (session: AztecSession): AztecSession['fee'] => {
-    const { gasLimits, teardownGasLimits } = session.fee.gasSettings!
-    return {
-      ...session.fee,
-      gasSettings: kind === 'teardown' ? { gasLimits, teardownGasLimits: new Gas(0, 1) } : { gasLimits: new Gas(gasLimits.daGas, gasLimits.l2Gas * 2), teardownGasLimits },
-    }
-  }
-  for (const [what, kind] of [['a non-zero teardown gas limit', 'teardown'], ['an L2 gas limit above the policy cap', 'l2']] as const) {
-    const session = await deps.connectWithFpc(ticketFor(operator))
+  // Gas settings outside what the ticket and the policy allow, with otherwise valid tickets.
+  const doubled = { l2: FPC_POLICY_CAPS.l2Gas * 2, da: FPC_POLICY_CAPS.daGas * 2 }
+  const small = { l2: 500_000, da: 1_000 }
+  const cases = [
+    ['a non-zero teardown gas limit', ticketFor(operator), (g: Gas, _t: Gas) => ({ gasLimits: g, teardownGasLimits: new Gas(0, 1) })],
+    ['gas limits above the ticket (a 500k-gas ticket, 1M declared)', ticketFor(operator, undefined, undefined, small), (g: Gas, t: Gas) => ({ gasLimits: new Gas(g.daGas, g.l2Gas * 2), teardownGasLimits: t })],
+    ['gas limits above the policy cap (a ticket signed for 13M, 13M declared)', ticketFor(operator, undefined, undefined, doubled), (g: Gas, t: Gas) => ({ gasLimits: g, teardownGasLimits: t })],
+  ] as const
+  for (const [what, ticket, change] of cases) {
+    const session = await deps.connectWithFpc(ticket)
     try {
-      await expectRefused(what, () => new BatchCall(session.wallet, []).send({ from: session.address, fee: limits(kind)(session) }))
+      const fee = await session.nextFee()
+      const { gasLimits, teardownGasLimits } = fee.gasSettings!
+      await expectRefused(what, () => new BatchCall(session.wallet, []).send({ from: session.address, fee: { ...fee, gasSettings: change(gasLimits, teardownGasLimits) } }))
     } finally {
       await session.stop()
     }
@@ -216,9 +221,9 @@ export const prove = async (deps: Deps) => {
   const once = async (account: AztecAddress) => (fixed ??= await ticketFor(operator)(account))
   const first = await deps.connectWithFpc(once)
   try {
-    await new BatchCall(first.wallet, []).send({ from: first.address, fee: first.fee })
+    await new BatchCall(first.wallet, []).send({ from: first.address, fee: await first.nextFee() })
     console.log('  ticket spent in an accepted transaction')
-    await expectRefused('the same ticket a second time', () => new BatchCall(first.wallet, []).send({ from: first.address, fee: first.fee }))
+    await expectRefused('the same ticket a second time', async () => new BatchCall(first.wallet, []).send({ from: first.address, fee: await first.nextFee() }))
   } finally {
     await first.stop()
   }

@@ -5,6 +5,7 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
 use super::{
+    chain::tests::{chain, policy as chain_policy, ROUND_ID},
     passport::{
         tests::{gate, policy, terms, FIXTURE, FIXTURE_ACCOUNT, FIXTURE_DATE, FIXTURE_ROLLUP},
         Verdict,
@@ -13,26 +14,50 @@ use super::{
 };
 use crate::config::Config;
 use alloy::primitives::Signature;
-use std::collections::HashSet;
 
-const ROUND: u64 = 5;
+/// The round of the tests: its id is `ROUND_ID`.
+const ROUND: u64 = ROUND_ID;
 const NOW: u64 = 1_900_000_000;
 const CALLER: &str = "203.0.113.7";
+const FJ: u128 = WEI_PER_FJ;
 
 /// A directory of one open round and the staging tags it accepted.
 pub(in crate::server) struct Directory {
     pub terms: Option<RoundTerms>,
     pub open: bool,
-    pub tags: Mutex<HashSet<(U256, B256)>>,
+    pub allow_mock_documents: bool,
+    pub tags: Mutex<HashMap<(U256, B256), TagFacts>>,
 }
 
 impl Directory {
     pub fn accepting(tag: B256) -> Self {
-        Self {
+        let directory = Self {
             terms: None,
             open: true,
-            tags: Mutex::new(HashSet::from([(U256::from(ROUND), tag)])),
-        }
+            allow_mock_documents: false,
+            tags: Mutex::default(),
+        };
+        directory.add(tag, true);
+        directory
+    }
+
+    pub fn add(&self, tag: B256, first_ballot: bool) {
+        self.tags.lock().unwrap().insert(
+            (U256::from(ROUND), tag),
+            TagFacts {
+                first_ballot,
+                committed: false,
+            },
+        );
+    }
+
+    pub fn commit(&self, tag: B256) {
+        self.tags
+            .lock()
+            .unwrap()
+            .get_mut(&(U256::from(ROUND), tag))
+            .unwrap()
+            .committed = true;
     }
 }
 
@@ -43,33 +68,39 @@ impl RoundDirectory for Directory {
             Ok(OpenRound {
                 input_end: u64::MAX,
                 terms: self.terms,
+                allow_mock_documents: self.allow_mock_documents,
             })
         } else {
             Err(RoundRefusal::Closed("The input window has closed"))
         }
     }
 
-    fn staging_tag_accepted(&self, e3_id: U256, tag: B256) -> eyre::Result<bool> {
-        Ok(self.tags.lock().unwrap().contains(&(e3_id, tag)))
+    async fn staging_tag(&self, e3_id: U256, tag: B256) -> eyre::Result<Option<TagFacts>> {
+        Ok(self.tags.lock().unwrap().get(&(e3_id, tag)).copied())
     }
 }
 
+/// The settings of the tests: a round budget of 30 Fee Juice, a day of 300, a third kept back, no slack.
 pub(in crate::server) fn settings() -> FeeSettings {
     FeeSettings {
         fpc: U256::from(0x1111),
         l1_chain_id: 11_155_111,
         rollup_version: FIXTURE_ROLLUP,
         ttl_seconds: 1_500,
-        round_budget: 300,
-        daily_budget: 3_000,
-        ticket_cost: 3,
-        tickets_per_pass: 3,
-        tickets_per_identifier: 2,
+        round_budget: 30 * FJ,
+        daily_budget: 300 * FJ,
+        reserved_percent: 30,
+        reissues_per_pass: 2,
+        reissues_per_identifier: 1,
+        index_slack: 0,
+        verify_slots: 4,
+        count_slots: (22, 26),
+        fee_override: (None, None),
+        allow_mock_documents: false,
         passport: Some(PassportSettings {
             domain: U256::from(1),
             registry: U256::from(2),
             validity_seconds: 86_400,
-            allow_mock_documents: false,
         }),
     }
 }
@@ -86,15 +117,21 @@ pub(in crate::server) fn service(
     directory: Directory,
     passport: Option<PassportGate>,
 ) -> FeeTicketService {
-    shared(Arc::new(directory), passport)
+    shared(Arc::new(directory), passport, 0, 0)
 }
 
-fn shared(directory: Arc<Directory>, passport: Option<PassportGate>) -> FeeTicketService {
+fn shared(
+    directory: Arc<Directory>,
+    passport: Option<PassportGate>,
+    census: u32,
+    inputs: u32,
+) -> FeeTicketService {
     FeeTicketService::new(
         settings(),
         TicketSigner::new(PrivateKeySigner::random()),
         ledger(),
         directory,
+        chain(chain_policy(), census, inputs, (None, None)).1,
         passport,
     )
 }
@@ -149,29 +186,31 @@ fn registering(verdict: Verdict) -> FeeTicketService {
         terms: Some(terms()),
         ..Directory::accepting(tag())
     };
-    let mut service = service(directory, Some(gate(verdict, policy())));
-    service.settings.rollup_version = FIXTURE_ROLLUP;
-    service
+    service(directory, Some(gate(verdict, policy())))
 }
 
 #[tokio::test]
-async fn a_pass_the_server_accepted_gets_a_signed_ticket_for_its_account() {
+async fn a_pass_the_server_accepted_gets_a_signed_ticket_for_its_account_and_its_action() {
     let service = cast_service();
     let ticket = service
         .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
         .await
         .unwrap();
 
-    // The format of the shared API: decimal ids, decimal expiry on a 10-minute boundary, 64 bytes.
+    // The format of the shared API: decimal ids, decimal expiry on a 10-minute boundary, the limits
+    // the transaction must declare, 64 bytes of signature.
     let expires_at: u64 = ticket.expires_at.parse().unwrap();
     assert_eq!(expires_at, 1_900_001_400);
     assert_eq!(expires_at % 600, 0);
     let ticket_id = U256::from_str_radix(&ticket.ticket_id, 10).unwrap();
     assert!(ticket_id < (U256::from(1) << 248) && !ticket_id.is_zero());
+    // An empty input tree: no hash to compute, the cheapest cast.
+    assert_eq!(ticket.max_l2_gas, "960000");
+    assert_eq!(ticket.max_da_gas, "1200");
     let signature = hex::decode(ticket.signature.trim_start_matches("0x")).unwrap();
     assert_eq!(signature.len(), 64);
 
-    // The digest signed binds this account, this fee payer and this ticket.
+    // The digest signed binds this account, this fee payer, this ticket and these limits.
     let facts = ticket::TicketFacts {
         fpc: service.settings.fpc,
         chain_id: service.settings.l1_chain_id,
@@ -179,6 +218,8 @@ async fn a_pass_the_server_accepted_gets_a_signed_ticket_for_its_account() {
         account: U256::from(0x2222),
         ticket_id,
         expires_at,
+        max_l2_gas: 960_000,
+        max_da_gas: 1_200,
     };
     let recovered = |facts: &ticket::TicketFacts| {
         [27u8, 28].into_iter().find_map(|v| {
@@ -192,11 +233,83 @@ async fn a_pass_the_server_accepted_gets_a_signed_ticket_for_its_account() {
         })
     };
     assert!(recovered(&facts).is_some());
-    let other = ticket::TicketFacts {
-        account: U256::from(0x2223),
-        ..facts
+    for other in [
+        ticket::TicketFacts {
+            account: U256::from(0x2223),
+            ..facts
+        },
+        ticket::TicketFacts {
+            max_l2_gas: 6_500_000,
+            ..facts
+        },
+        ticket::TicketFacts {
+            max_da_gas: 2_560,
+            ..facts
+        },
+    ] {
+        assert!(recovered(&other).is_none());
+    }
+}
+
+#[tokio::test]
+async fn the_limits_follow_how_full_the_tree_is() {
+    let at = |census, inputs| {
+        let service = shared(Arc::new(Directory::accepting(tag())), None, census, inputs);
+        async move {
+            service
+                .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
+                .await
+                .unwrap()
+        }
     };
-    assert!(recovered(&other).is_none());
+    // Input 7 has three trailing ones: the next leaf computes four hashes (the leaf's own and three).
+    let cast = at(0, 7).await;
+    assert_eq!(
+        cast.max_l2_gas,
+        ((800_000 + 3 * 276_000) * 12 / 10).to_string()
+    );
+    // The last leaf of a full round: capped by what the policy admits.
+    let last = at(0, 65_535).await;
+    assert_eq!(last.max_l2_gas, "6259200");
+}
+
+#[tokio::test]
+async fn a_registration_is_sized_by_the_census() {
+    let directory = Directory {
+        terms: Some(terms()),
+        ..Directory::accepting(tag())
+    };
+    let service = shared(
+        Arc::new(directory),
+        Some(gate(Verdict::Valid, policy())),
+        // Seven census leaves: the next index is 0b111, three bits set.
+        7,
+        0,
+    );
+    let ticket = service
+        .issue_at(FIXTURE_DATE + 100, CALLER, &register_body(FIXTURE_ACCOUNT))
+        .await
+        .unwrap();
+    assert_eq!(
+        ticket.max_l2_gas,
+        ((800_000 + 3 * 276_000) * 12 / 10).to_string()
+    );
+    assert_eq!(ticket.max_da_gas, (1_200 + 13 * 64).to_string());
+}
+
+#[tokio::test]
+async fn the_limits_leave_room_for_the_leaves_added_before_inclusion() {
+    let mut service = cast_service();
+    service.settings.index_slack = 15;
+    // From an empty tree to index 15 is four trailing ones.
+    let ticket = service
+        .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ticket.max_l2_gas,
+        ((800_000 + 4 * 276_000) * 12 / 10).to_string()
+    );
 }
 
 #[tokio::test]
@@ -234,37 +347,86 @@ async fn a_closed_round_gets_no_tickets() {
     );
 }
 
+/// One ticket a pass. A second only when the first expired, at most twice, and never once the input
+/// it was for is committed.
 #[tokio::test]
-async fn a_pass_gets_three_tickets_and_the_fourth_is_a_429() {
-    let service = cast_service();
-    for _ in 0..3 {
-        service
-            .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
-            .await
-            .unwrap();
-    }
-    let fourth = failure(
-        service
-            .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
-            .await,
+async fn a_pass_gets_one_ticket_and_another_only_after_it_expired_unused() {
+    let directory = Arc::new(Directory::accepting(tag()));
+    let service = shared(directory.clone(), None, 0, 0);
+    let ask = |at: u64| {
+        let (service, body) = (&service, cast_body(tag(), &account()));
+        async move { service.issue_at(at, CALLER, &body).await }
+    };
+    let first = ask(NOW).await.unwrap();
+    let expiry: u64 = first.expires_at.parse().unwrap();
+
+    // Still valid: use it.
+    let outstanding = failure(ask(expiry - 1).await);
+    assert!(
+        outstanding.starts_with("429:") && outstanding.contains("still valid"),
+        "{outstanding}"
     );
-    assert!(fourth.starts_with("429:"), "{fourth}");
+    // Expired, so unused: another, and one more, and then no more.
+    let second = ask(expiry).await.unwrap();
+    let expiry: u64 = second.expires_at.parse().unwrap();
+    assert!(expiry > first.expires_at.parse::<u64>().unwrap());
+    let third = ask(expiry).await.unwrap();
+    let expiry: u64 = third.expires_at.parse().unwrap();
+    let fourth = failure(ask(expiry + 1).await);
+    assert!(
+        fourth.starts_with("429:") && fourth.contains("all the tickets"),
+        "{fourth}"
+    );
+
+    // A pass whose input was committed needs none, expired ticket or not.
+    let other = B256::repeat_byte(9);
+    directory.add(other, true);
+    let body = cast_body(other, &account());
+    service.issue_at(NOW, CALLER, &body).await.unwrap();
+    directory.commit(other);
+    let committed = failure(service.issue_at(NOW + 10_000, CALLER, &body).await);
+    assert!(
+        committed.starts_with("403:") && committed.contains("committed"),
+        "{committed}"
+    );
 }
 
 #[tokio::test]
-async fn the_round_and_the_day_have_hard_budgets() {
-    // 100 tickets of 3 units fill a round of 300; the next is a 429 whatever the credential.
+async fn rounds_that_accept_mock_documents_get_cast_tickets_only_where_the_operator_allows_it() {
+    let mock = || Directory {
+        allow_mock_documents: true,
+        ..Directory::accepting(tag())
+    };
+    let body = cast_body(tag(), &account());
+    // The default: no.
+    let refused = failure(service(mock(), None).issue_at(NOW, CALLER, &body).await);
+    assert!(
+        refused.starts_with("403:") && refused.contains("mock"),
+        "{refused}"
+    );
+    // Allowed on a testnet.
+    let mut testnet = service(mock(), None);
+    testnet.settings.allow_mock_documents = true;
+    testnet.issue_at(NOW, CALLER, &body).await.unwrap();
+    // Never on mainnet, whatever the flag says (startup refuses the flag there too).
+    let mut mainnet = service(mock(), None);
+    mainnet.settings.allow_mock_documents = true;
+    mainnet.settings.l1_chain_id = 1;
+    assert!(failure(mainnet.issue_at(NOW, CALLER, &body).await).starts_with("403:"));
+    // A round of real documents is served as ever.
+    cast_service().issue_at(NOW, CALLER, &body).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_round_and_the_day_have_hard_budgets_in_fee_juice() {
+    // A cast at an empty tree can cost 960 000 · 3e12 + 1200 · 1e9 wei: 2.88 Fee Juice.
+    // 30 of them fit 10 tickets of the priority class.
     let directory = Arc::new(Directory::accepting(tag()));
-    for byte in 1..=4u8 {
-        directory
-            .tags
-            .lock()
-            .unwrap()
-            .insert((U256::from(ROUND), B256::repeat_byte(byte)));
+    for byte in 1..=11u8 {
+        directory.add(B256::repeat_byte(byte), true);
     }
-    let mut service = shared(directory, None);
-    service.settings.round_budget = 9;
-    for byte in 1..=3u8 {
+    let service = shared(directory, None, 0, 0);
+    for byte in 1..=10u8 {
         service
             .issue_at(NOW, CALLER, &cast_body(B256::repeat_byte(byte), &account()))
             .await
@@ -272,7 +434,7 @@ async fn the_round_and_the_day_have_hard_budgets() {
     }
     let spent = failure(
         service
-            .issue_at(NOW, CALLER, &cast_body(B256::repeat_byte(4), &account()))
+            .issue_at(NOW, CALLER, &cast_body(B256::repeat_byte(11), &account()))
             .await,
     );
     assert!(
@@ -280,33 +442,66 @@ async fn the_round_and_the_day_have_hard_budgets() {
         "{spent}"
     );
 
-    // The day: another round of the same server shares it, and it renews at midnight UTC.
-    let mut service = cast_service();
-    service.settings.daily_budget = 3;
+    // The day: every round shares it, and it renews at midnight UTC.
+    let directory = Arc::new(Directory::accepting(tag()));
+    directory.add(B256::repeat_byte(3), true);
+    let mut service = shared(directory, None, 0, 0);
+    service.settings.daily_budget = 3 * FJ;
     service
         .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
         .await
         .unwrap();
-    let spent = failure(
-        service
-            .issue_at(NOW + 60, CALLER, &cast_body(tag(), &account()))
-            .await,
-    );
-    assert!(
-        spent.starts_with("429:") && spent.contains("daily"),
-        "{spent}"
-    );
+    let other = cast_body(B256::repeat_byte(3), &account());
+    let day = failure(service.issue_at(NOW + 60, CALLER, &other).await);
+    assert!(day.starts_with("429:") && day.contains("daily"), "{day}");
     let tomorrow = NOW - NOW % 86_400 + 86_400;
-    service
-        .issue_at(tomorrow, CALLER, &cast_body(tag(), &account()))
-        .await
-        .unwrap();
+    service.issue_at(tomorrow, CALLER, &other).await.unwrap();
+}
+
+/// Masks and re-votes cannot spend what is kept for registrations and first ballots.
+#[tokio::test]
+async fn masks_cannot_use_the_share_kept_for_registrations_and_first_ballots() {
+    let directory = Arc::new(Directory::accepting(tag()));
+    for byte in 1..=12u8 {
+        directory.add(B256::repeat_byte(byte), false);
+    }
+    for byte in 13..=14u8 {
+        directory.add(B256::repeat_byte(byte), true);
+    }
+    let service = shared(directory, None, 0, 0);
+    let ask = |byte: u8| {
+        let service = &service;
+        async move {
+            service
+                .issue_at(NOW, CALLER, &cast_body(B256::repeat_byte(byte), &account()))
+                .await
+        }
+    };
+    // 70 % of 30 Fee Juice is 21: seven tickets of 2.88.
+    for byte in 1..=7 {
+        ask(byte).await.unwrap();
+    }
+    let reserved = failure(ask(8).await);
+    assert!(
+        reserved.starts_with("429:") && reserved.contains("kept for"),
+        "{reserved}"
+    );
+    assert_eq!(
+        service
+            .ledger
+            .issued(U256::from(ROUND), Credential::Pass(B256::repeat_byte(8)))
+            .unwrap(),
+        None
+    );
+    // The rest is for first ballots: three more fit before the round is full.
+    ask(13).await.unwrap();
+    ask(14).await.unwrap();
 }
 
 #[tokio::test]
-async fn one_caller_cannot_ask_without_limit() {
+async fn one_caller_cannot_ask_without_limit_and_a_v6_prefix_is_one_caller() {
     let mut service = cast_service();
-    service.limiter = RateLimiter::with_limits(2, 100);
+    service.limiter = RateLimiter::with_limits(2, usize::MAX);
     for _ in 0..2 {
         // Refused for the credential's limit or not, each asks.
         let _ = service
@@ -322,11 +517,51 @@ async fn one_caller_cannot_ask_without_limit() {
         third.starts_with("429:") && third.contains("slow down"),
         "{third}"
     );
-    // Another caller has its own window.
-    service
+    // Another IPv4 caller has its own window.
+    let _ = service
         .issue_at(NOW, "198.51.100.1", &cast_body(tag(), &account()))
-        .await
-        .unwrap();
+        .await;
+
+    // Addresses of one /64 share one: an attacker with a prefix has no end of addresses.
+    for host in ["2001:db8:1:2::1", "2001:db8:1:2::2"] {
+        let _ = service
+            .issue_at(NOW, host, &cast_body(tag(), &account()))
+            .await;
+    }
+    let same_prefix = failure(
+        service
+            .issue_at(
+                NOW,
+                "2001:db8:1:2:ffff:ffff:ffff:ffff",
+                &cast_body(tag(), &account()),
+            )
+            .await,
+    );
+    assert!(same_prefix.contains("slow down"), "{same_prefix}");
+    let other_prefix = service
+        .issue_at(NOW, "2001:db8:1:3::1", &cast_body(tag(), &account()))
+        .await;
+    assert!(!matches!(&other_prefix, Err(FeeError::Limited(m)) if m.contains("slow down")));
+}
+
+#[test]
+fn callers_are_bucketed_by_address_or_v6_prefix() {
+    assert_eq!(rate_bucket("203.0.113.7"), "203.0.113.7");
+    assert_eq!(rate_bucket("203.0.113.7:4567"), "203.0.113.7");
+    assert_eq!(rate_bucket("::ffff:203.0.113.7"), "203.0.113.7");
+    assert_eq!(
+        rate_bucket("[2001:db8:1:2::9]:80"),
+        "2001:0db8:0001:0002::/64"
+    );
+    assert_eq!(
+        rate_bucket("2001:db8:1:2:aaaa:bbbb:cccc:dddd"),
+        "2001:0db8:0001:0002::/64"
+    );
+    assert_ne!(
+        rate_bucket("2001:db8:1:3::1"),
+        rate_bucket("2001:db8:1:2::1")
+    );
+    assert_eq!(rate_bucket("unknown"), "unknown");
 }
 
 #[tokio::test]
@@ -371,29 +606,44 @@ async fn a_request_that_is_not_well_formed_is_a_400() {
 }
 
 #[tokio::test]
-async fn a_registration_proof_gets_two_tickets_a_round() {
+async fn a_registration_proof_gets_a_ticket_and_one_more_after_it_expired() {
     let service = registering(Verdict::Valid);
     let at = FIXTURE_DATE + 100;
-    for _ in 0..2 {
-        let ticket = service
-            .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
-            .await
-            .unwrap();
-        assert_eq!(ticket.expires_at.parse::<u64>().unwrap() % 600, 0);
-    }
-    let third = failure(
+    let first = service
+        .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
+        .await
+        .unwrap();
+    assert_eq!(first.expires_at.parse::<u64>().unwrap() % 600, 0);
+    // The cap is the document's, not the account's: a throwaway account does not renew it, and the
+    // ticket in hand is still good.
+    let again = failure(
         service
-            .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
+            .issue_at(at + 60, CALLER, &register_body(FIXTURE_ACCOUNT))
             .await,
     );
-    assert!(third.starts_with("429:"), "{third}");
-    // The cap is the document's, not the account's: a throwaway account does not reset it.
-    let throwaway = failure(
+    assert!(
+        again.starts_with("429:") && again.contains("still valid"),
+        "{again}"
+    );
+    let later = first.expires_at.parse::<u64>().unwrap();
+    let second = service
+        .issue_at(later, CALLER, &register_body(FIXTURE_ACCOUNT))
+        .await
+        .unwrap();
+    // And no third, whenever it is asked for.
+    let last = failure(
         service
-            .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
+            .issue_at(
+                second.expires_at.parse::<u64>().unwrap() + 3_600,
+                CALLER,
+                &register_body(FIXTURE_ACCOUNT),
+            )
             .await,
     );
-    assert!(throwaway.starts_with("429:"));
+    assert!(
+        last.starts_with("429:") && last.contains("all the tickets"),
+        "{last}"
+    );
 }
 
 #[tokio::test]
@@ -421,7 +671,7 @@ async fn a_registration_proof_is_checked_before_a_ticket_is_signed() {
         refused.starts_with("403:") && refused.contains("does not verify"),
         "{refused}"
     );
-    // Nothing was counted for either, so the real proof still has its tickets.
+    // Nothing was counted for either, so the real proof still has its ticket.
     let service = registering(Verdict::Valid);
     service
         .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
@@ -436,7 +686,8 @@ async fn a_registration_proof_is_checked_before_a_ticket_is_signed() {
 #[tokio::test]
 async fn a_spent_budget_stops_registrations_before_the_proof_is_checked() {
     let mut service = registering(Verdict::Valid);
-    service.settings.round_budget = 3;
+    // One registration costs 2.88 Fee Juice at the first leaf (the census is empty: 1200 + 16 · 64 DA gas).
+    service.settings.round_budget = 3 * FJ;
     let at = FIXTURE_DATE + 100;
     service
         .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
@@ -460,17 +711,16 @@ async fn registrations_need_a_configured_passport_and_a_program_that_has_one() {
     );
     assert!(refused.starts_with("503:"), "{refused}");
     // A program whose rounds have no registration proof (`aztec-votes`).
-    let votes = service_with_gate(Directory::accepting(tag()));
+    let votes = self::service(
+        Directory::accepting(tag()),
+        Some(gate(Verdict::Valid, policy())),
+    );
     let refused = failure(
         votes
             .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
             .await,
     );
     assert!(refused.starts_with("400:"), "{refused}");
-}
-
-fn service_with_gate(directory: Directory) -> FeeTicketService {
-    service(directory, Some(gate(Verdict::Valid, policy())))
 }
 
 #[test]
@@ -494,6 +744,24 @@ fn a_hostname_is_hashed_as_the_sdk_does() {
         sha256_to_field(b"crisp-aztec.local"),
         U256::from_be_slice(&digest[..31])
     );
+}
+
+#[test]
+fn fee_juice_amounts_are_decimal_whole_units() {
+    assert_eq!(parse_fj("300", "x").unwrap(), 300 * FJ);
+    assert_eq!(parse_fj("12.5", "x").unwrap(), 12 * FJ + FJ / 2);
+    assert_eq!(parse_fj("0.000000000000000001", "x").unwrap(), 1);
+    for bad in [
+        "",
+        "-1",
+        "1e3",
+        ".5",
+        "1.0000000000000000001",
+        "ten",
+        "1_000",
+    ] {
+        assert!(parse_fj(bad, "x").is_err(), "{bad}");
+    }
 }
 
 fn config(extra: serde_json::Value) -> Config {
@@ -520,8 +788,8 @@ fn config(extra: serde_json::Value) -> Config {
         "fee_fpc_address": format!("0x{:064x}", 0x1111),
         "fee_l1_chain_id": 11_155_111,
         "fee_rollup_version": 679_261_766,
-        "fee_round_budget_fj": 3_000,
-        "fee_daily_budget_fj": 30_000,
+        "fee_round_budget_fj": "300",
+        "fee_daily_budget_fj": "3000",
     });
     base.as_object_mut()
         .unwrap()
@@ -547,19 +815,24 @@ fn the_issuer_is_off_without_a_ticket_key_and_on_with_the_documented_defaults() 
         .unwrap()
         .unwrap();
     assert_eq!(on.fpc, U256::from(0x1111));
+    assert_eq!((on.round_budget, on.daily_budget), (300 * FJ, 3000 * FJ));
     assert_eq!(
         (
             on.ttl_seconds,
-            on.ticket_cost,
-            on.tickets_per_pass,
-            on.tickets_per_identifier
+            on.reserved_percent,
+            on.reissues_per_pass,
+            on.reissues_per_identifier,
+            on.index_slack,
+            on.verify_slots
         ),
-        (1_500, 3, 3, 2)
+        (1_500, 30, 2, 1, 32, 4)
     );
     assert!(
         on.passport.is_none(),
         "registrations need the ZKPassport domain"
     );
+    // 30 % of the round is kept back.
+    assert_eq!(on.ordinary_round_budget(), 210 * FJ);
 }
 
 #[test]
@@ -591,10 +864,21 @@ fn the_issuer_refuses_to_start_half_configured() {
             refused(serde_json::json!({ "fee_fpc_address": address })).contains("FEE_FPC_ADDRESS")
         );
     }
-    // Budgets that cover no ticket, a TTL with no room for the rounding and the proving.
+    // Budgets that are not amounts, a reserve that is nothing or everything, a TTL with no room for
+    // the rounding and the proving, no verification slots.
     assert!(
-        refused(serde_json::json!({ "fee_round_budget_fj": 2 })).contains("at least one ticket")
+        refused(serde_json::json!({ "fee_round_budget_fj": "lots" }))
+            .contains("amount of Fee Juice")
     );
+    assert!(
+        refused(serde_json::json!({ "fee_daily_budget_fj": "0" })).contains("greater than zero")
+    );
+    for share in [0, 91] {
+        assert!(
+            refused(serde_json::json!({ "fee_reserved_share_percent": share }))
+                .contains("RESERVED")
+        );
+    }
     assert!(
         refused(serde_json::json!({ "fee_ticket_ttl_seconds": 600 }))
             .contains("FEE_TICKET_TTL_SECONDS")
@@ -603,9 +887,40 @@ fn the_issuer_refuses_to_start_half_configured() {
         refused(serde_json::json!({ "fee_ticket_ttl_seconds": 86_400 }))
             .contains("FEE_TICKET_TTL_SECONDS")
     );
-    assert!(refused(serde_json::json!({ "fee_tickets_per_pass": 0 })).contains("greater than zero"));
+    assert!(refused(serde_json::json!({ "fee_verify_slots": 0 })).contains("FEE_VERIFY_SLOTS"));
+    assert!(
+        refused(serde_json::json!({ "fee_max_fee_per_l2_gas": "0" }))
+            .contains("FEE_MAX_FEE_PER_L2_GAS")
+    );
     // It serves Aztec programs only.
     assert!(refused(serde_json::json!({ "program_kind": "crisp" })).contains("PROGRAM_KIND"));
+}
+
+/// A budget below one ticket at the policy's ceiling could never issue the dearest ticket.
+#[test]
+fn a_budget_that_cannot_cover_one_maximal_ticket_stops_the_start() {
+    let policy = chain_policy();
+    // 6.5M · 3e12 + 2560 · 1e9 wei: 19.5 Fee Juice.
+    let on = |round: &str, day: &str| {
+        FeeSettings::from_config(&config(
+            serde_json::json!({ "fee_round_budget_fj": round, "fee_daily_budget_fj": day }),
+        ))
+        .unwrap()
+        .unwrap()
+    };
+    assert!(on("20", "20").ensure_budgets_cover(&policy).is_ok());
+    let round = on("19", "20")
+        .ensure_budgets_cover(&policy)
+        .unwrap_err()
+        .to_string();
+    assert!(round.contains("cannot cover one ticket"), "{round}");
+    assert!(on("20", "19").ensure_budgets_cover(&policy).is_err());
+    // Counted at the operator's prices when it sets them.
+    let cheap = Policy {
+        max_fee_per_l2_gas: 1_000_000_000_000,
+        ..policy
+    };
+    assert!(on("7", "7").ensure_budgets_cover(&cheap).is_ok());
 }
 
 #[test]
@@ -620,8 +935,8 @@ fn mock_documents_are_refused_on_mainnet_and_registrations_need_the_registry_of_
     })))
     .unwrap()
     .unwrap();
+    assert!(testnet.serves_mock_rounds());
     let passport = testnet.passport.unwrap();
-    assert!(passport.allow_mock_documents);
     assert_eq!(passport.registry, TESTNET_REGISTRY);
     assert_eq!(passport.domain, sha256_to_field(b"crisp-aztec.local"));
     assert_eq!(passport.validity_seconds, 604_800);
@@ -645,6 +960,7 @@ fn mock_documents_are_refused_on_mainnet_and_registrations_need_the_registry_of_
     })))
     .unwrap()
     .unwrap();
+    assert!(!main.serves_mock_rounds());
     assert_eq!(main.passport.unwrap().registry, MAINNET_REGISTRY);
     let elsewhere = refused(serde_json::json!({
         "fee_l1_chain_id": 31_337, "fee_rollup_version": 1, "fee_zkpassport_domain": "example.com",
@@ -659,4 +975,32 @@ fn mock_documents_are_refused_on_mainnet_and_registrations_need_the_registry_of_
         "program_kind": "aztec-votes", "fee_zkpassport_domain": "example.com",
     }))
     .contains("PROGRAM_KIND=aztec"));
+}
+
+/// Made-up round ids must not each cost a read of Interfold: a refusal is remembered for a minute and
+/// the memory cannot be grown without bound.
+#[test]
+fn a_refused_round_is_remembered_for_a_short_time_in_bounded_memory() {
+    let start = Instant::now();
+    let mut cache = RefusalCache::new(Duration::from_secs(60), 3);
+    assert_eq!(cache.get(U256::from(1), start), None);
+    cache.insert(U256::from(1), "closed", start);
+    assert_eq!(
+        cache.get(U256::from(1), start + Duration::from_secs(59)),
+        Some("closed")
+    );
+    assert_eq!(
+        cache.get(U256::from(1), start + Duration::from_secs(60)),
+        None
+    );
+    // Past its capacity it starts again rather than grow.
+    for id in 2..=4 {
+        cache.insert(U256::from(id), "closed", start);
+    }
+    assert!(cache.held.len() <= 3);
+    for id in 5..=7 {
+        cache.insert(U256::from(id), "closed", start);
+    }
+    assert_eq!(cache.held.len(), 1);
+    assert_eq!(cache.get(U256::from(7), start), Some("closed"));
 }

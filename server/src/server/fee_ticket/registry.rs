@@ -154,12 +154,12 @@ pub struct ZkPassportRegistry {
     cache: Mutex<HashMap<U256, (Instant, Packed)>>,
 }
 
-fn map_slot(map: U256, key: U256) -> U256 {
+pub(super) fn map_slot(map: U256, key: U256) -> U256 {
     poseidon2::hash_with_separator(&[map, key], MAP_SLOT_SEPARATOR)
 }
 
 /// The fields of the current value of a `DelayedPublicMutable` of `n` fields at time `now`.
-fn current(packed: &[U256], n: usize, now: u64) -> &[U256] {
+pub(super) fn current(packed: &[U256], n: usize, now: u64) -> &[U256] {
     debug_assert_eq!(packed.len(), 2 * n + 1);
     // The timestamp of the value change is the low 32 bits of the first field.
     let changes_at = u64::from(packed[0].as_limbs()[0] as u32);

@@ -87,11 +87,6 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let disk = sled_db.clone();
     let availability = Arc::new(AvailabilityService::new(&sled_db.db, &CONFIG)?);
     availability.validate_onchain_configuration().await?;
-    // Only with `FEE_TICKET_KEY`; without it the fee ticket routes answer 503.
-    let fee_tickets =
-        fee_ticket::FeeTicketService::from_config(&CONFIG, Arc::clone(&availability))?
-            .map(Arc::new)
-            .map(web::Data::from);
     tokio::spawn(supervise("data-availability worker", {
         let availability = Arc::clone(&availability);
         move || {
@@ -100,6 +95,16 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }));
     let db = SharedStore::new(Arc::new(RwLock::new(sled_db)));
+    // Only with `FEE_TICKET_KEY`; without it the fee ticket routes answer 503. It reads the fee payer's
+    // policy from the Aztec node, so a misconfigured one stops the start.
+    let fee_tickets = fee_ticket::FeeTicketService::from_config(
+        &CONFIG,
+        Arc::clone(&availability),
+        AppData::new(db.clone()),
+    )
+    .await?
+    .map(Arc::new)
+    .map(web::Data::from);
 
     // Move the ballots that an older release kept inside each round record to keys of their own,
     // before the indexer and the routes read the rounds. A failure stops the start: a round with

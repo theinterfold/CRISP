@@ -37,6 +37,10 @@ and the result of the round (tally, every transaction hash) in `.work/report.jso
   cap are refused; a transaction whose app call reverts in public is included, paid by the FPC, and spends its ticket. It deploys its own
   FPC, bridges Fee Juice from the local anvil (account 9 of the mnemonic below) and warps the clock past the policy's one-hour delay.
   It is **not in CI**: no workflow starts a local network, and neither does `pnpm e2e` (which needs one already running).
+  If :8080 / :8545 are taken, start the network elsewhere and point the script at it:
+  `AZTEC_PORT=18080 AZTEC_ADMIN_PORT=18880 ANVIL_PORT=18545 P2P_PORT=40411 aztec start --local-network`, then
+  `AZTEC_NODE_URL=http://localhost:18080 L1_RPC_URL=http://localhost:18545 pnpm fpc:local` (about 100 s once the network is up). Last run: 2026-12-15, all
+  checks passed, including the reverting call (the script sends it through the base wallet's `sendTx`: the embedded wallet's pre-simulation stops at a public revert).
 
 ## Accounts
 

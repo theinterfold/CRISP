@@ -7,8 +7,10 @@
 //! The ticket `CrispFpc.sponsor` takes, and its signature.
 //!
 //! The digest is byte for byte the one of `extensions/aztec/contracts/crisp_fpc/src/ticket.nr` and
-//! `extensions/aztec/sdk/src/fpc-ticket.ts`: SHA-256 of seven 32-byte big-endian words,
-//! `tag ‖ fpc ‖ L1 chain id ‖ rollup version ‖ account ‖ ticket id ‖ expires at`. The contract
+//! `extensions/aztec/sdk/src/fpc-ticket.ts`: SHA-256 of nine 32-byte big-endian words,
+//! `tag ‖ fpc ‖ L1 chain id ‖ rollup version ‖ account ‖ ticket id ‖ expires at ‖ max L2 gas ‖ max DA gas`.
+//! The gas limits are signed: a ticket pays for a transaction of exactly those limits, so a ticket
+//! cannot be spent on a dearer transaction than the action it was issued for. The contract
 //! verifies a bare secp256k1 signature, so the signature is `r ‖ s` with `s` in the lower half of
 //! the curve order and no recovery byte.
 
@@ -19,8 +21,8 @@ use alloy::{
 };
 use sha2::{Digest, Sha256};
 
-/// `"crisp-fpc-ticket-v1"` as a big-endian integer: the first word of the preimage.
-pub const TICKET_TAG: U256 = uint!(0x63726973702d6670632d7469636b65742d7631_U256);
+/// `"crisp-fpc-ticket-v2"` as a big-endian integer: the first word of the preimage.
+pub const TICKET_TAG: U256 = uint!(0x63726973702d6670632d7469636b65742d7632_U256);
 
 /// Tickets expire on these boundaries, in seconds: a precise `expires_at` would single out one
 /// transaction among the others of the pool.
@@ -39,6 +41,9 @@ pub struct TicketFacts {
     pub account: U256,
     pub ticket_id: U256,
     pub expires_at: u64,
+    /// The gas limits the transaction must declare.
+    pub max_l2_gas: u64,
+    pub max_da_gas: u64,
 }
 
 impl TicketFacts {
@@ -52,6 +57,8 @@ impl TicketFacts {
             self.account,
             self.ticket_id,
             U256::from(self.expires_at),
+            U256::from(self.max_l2_gas),
+            U256::from(self.max_da_gas),
         ];
         let mut hasher = Sha256::new();
         for word in words {
@@ -66,6 +73,8 @@ impl TicketFacts {
 pub struct IssuedTicket {
     pub ticket_id: U256,
     pub expires_at: u64,
+    pub max_l2_gas: u64,
+    pub max_da_gas: u64,
     pub signature: [u8; 64],
 }
 
@@ -117,24 +126,13 @@ impl TicketSigner {
             .expect("an uncompressed point is a tag and two 32-byte coordinates")
     }
 
-    /// Sign a fresh ticket for `account`. The ticket id is random and the server keeps no copy of
-    /// it: the issuer that knew it could compute the nullifier that the ticket spends and so find
-    /// the transaction it sponsored.
-    pub fn issue(
-        &self,
-        fpc: U256,
-        chain_id: u64,
-        rollup_version: u64,
-        account: U256,
-        expires_at: u64,
-    ) -> eyre::Result<IssuedTicket> {
+    /// Sign a fresh ticket of the facts given, with a new random id (the `ticket_id` of `facts` is
+    /// replaced). The server keeps no copy of the id: an issuer that knew it could compute the
+    /// nullifier that the ticket spends and so find the transaction it sponsored.
+    pub fn issue(&self, facts: TicketFacts) -> eyre::Result<IssuedTicket> {
         let facts = TicketFacts {
-            fpc,
-            chain_id,
-            rollup_version,
-            account,
             ticket_id: random_ticket_id(),
-            expires_at,
+            ..facts
         };
         debug_assert!(facts.ticket_id < FIELD_MODULUS);
         self.sign(&facts)
@@ -156,6 +154,8 @@ impl TicketSigner {
         Ok(IssuedTicket {
             ticket_id: facts.ticket_id,
             expires_at: facts.expires_at,
+            max_l2_gas: facts.max_l2_gas,
+            max_da_gas: facts.max_da_gas,
             signature: rs,
         })
     }
@@ -166,6 +166,14 @@ mod tests {
     use super::*;
     use alloy::primitives::{b256, Address, Signature};
 
+    fn template() -> TicketFacts {
+        TicketFacts {
+            ticket_id: U256::ZERO,
+            expires_at: 1_900_000_200,
+            ..pinned()
+        }
+    }
+
     fn pinned() -> TicketFacts {
         TicketFacts {
             fpc: U256::from(0x1111),
@@ -174,21 +182,23 @@ mod tests {
             account: U256::from(0x2222),
             ticket_id: U256::from(0x33),
             expires_at: 1_900_000_000,
+            max_l2_gas: 5_000_000,
+            max_da_gas: 8_192,
         }
     }
 
-    /// The vector pinned in `ticket.nr`, `sdk/tests/fpc.test.ts` and the web `feeTicket.test.ts`.
+    /// The vector pinned in `ticket.nr` and `sdk/tests/fpc.test.ts`.
     #[test]
     fn the_digest_is_the_pinned_cross_language_value() {
         assert_eq!(
             pinned().digest(),
-            b256!("0xf4df2d5baf0bd6e37bd7f6d36dc4c70d89069a6e356e2d239c08d48379c7ea0f")
+            b256!("0xa606952396760cd99485ffd5c3d2b3c2451b404377283c6b4126738ab7c9b6a2")
         );
     }
 
     #[test]
     fn the_tag_is_the_ascii_of_the_ticket_version() {
-        let ascii = b"crisp-fpc-ticket-v1";
+        let ascii = b"crisp-fpc-ticket-v2";
         let mut word = [0u8; 32];
         word[32 - ascii.len()..].copy_from_slice(ascii);
         assert_eq!(TICKET_TAG, U256::from_be_bytes(word));
@@ -222,6 +232,14 @@ mod tests {
                 expires_at: 1,
                 ..base
             },
+            TicketFacts {
+                max_l2_gas: 1,
+                ..base
+            },
+            TicketFacts {
+                max_da_gas: 1,
+                ..base
+            },
         ];
         for variant in variants {
             assert_ne!(variant.digest(), base.digest());
@@ -231,24 +249,8 @@ mod tests {
     #[test]
     fn a_ticket_is_signed_low_s_by_the_key_and_has_a_fresh_31_byte_id() {
         let signer = TicketSigner::new(PrivateKeySigner::random());
-        let one = signer
-            .issue(
-                U256::from(0x1111),
-                11_155_111,
-                679_261_766,
-                U256::from(0x2222),
-                1_900_000_200,
-            )
-            .unwrap();
-        let two = signer
-            .issue(
-                U256::from(0x1111),
-                11_155_111,
-                679_261_766,
-                U256::from(0x2222),
-                1_900_000_200,
-            )
-            .unwrap();
+        let one = signer.issue(template()).unwrap();
+        let two = signer.issue(template()).unwrap();
         assert_ne!(one.ticket_id, two.ticket_id);
         assert!(one.ticket_id < (U256::from(1) << 248));
         assert!(!one.ticket_id.is_zero());
@@ -262,6 +264,8 @@ mod tests {
                 account: U256::from(0x2222),
                 ticket_id: U256::ZERO,
                 expires_at: 1_900_000_200,
+                max_l2_gas: 5_000_000,
+                max_da_gas: 8_192,
             }
         };
         // Low s: the contract takes no other. The signature recovers to the key's address, for the
