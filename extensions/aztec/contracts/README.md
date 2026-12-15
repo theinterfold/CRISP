@@ -156,6 +156,8 @@ inputs; its public-key commitment equals the round's committee key. That both ci
   | `insecure-64` | `0x0e3125146d5c11b54cd466942d48661d73cf3e4b987ab5c5c6cd8d736747805b` | `0x1bfc0bf296db462aa99f853566cadea70e63856f800d156616d1c52539a92a51` |
   | `secure-8192` | `0x2d3310e93b6dbb75dce12dea382f47cac8b552cd26fe060390495c173bfeb28a` | `0x057ee1af2d57713a105f42ae78b645861ee996ff505fbfea8671407b4dce11d7` |
 
+  The L1 program pins the same set through `expectedParamsHash` = `keccak256(paramSetRegistry(paramSet))`: `0x4f4025982214c2149028270dccc0ad45c24c2441a3496cdf1a29f5d1e1b908c3` for set 3 (the same on the Ethereum mainnet Interfold and on Sepolia), `0x2898f8a9fbc317e2812695161febb2c738bf0548327f4805d0329c6f6bb3a844` for Sepolia's set 4.
+
   Only the two base circuits depend on the preset. The proofs and keys have the same shape in both (115-field key, 410-field
   proof, 3 and 10 public inputs), so `cast` is the same circuit; the staging pass (`core/circuits/staging_pass`) and the masks'
   and votes' transactions do not depend on it either. What grows is the ciphertext the voter stages with the server: 1,316 bytes
