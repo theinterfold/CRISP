@@ -24,7 +24,10 @@ abi.encode(uint256 numOptions, uint256 credits, uint256 minAge, bool allowMockDo
 
 `@crisp-e3/aztec` encodes and decodes it (`encodeCustomParams` / `decodeCustomParams`). `minAge` is 0 (no rule) to 99.
 `nationalityMode` is 0 none, 1 the voter's nationality is in `countries`, 2 it is not (ICAO alpha-3 codes such as `DEU`, at most
-200). `nationalityCommitment` is 0 without a nationality rule and non-zero with one. Only the creator needs an Ethereum wallet.
+200). `nationalityCommitment` is 0 without a nationality rule and non-zero with one; L1 cannot check it against `countries`, and the
+SDK does not either, so applications must recompute it from `RoundRules` and refuse a mismatch before offering registration.
+`credits` is at least 1. `allowMockDocuments` is refused unless the deployment
+allows mock documents (testnets only). Only the creator needs an Ethereum wallet.
 
 The voter submits the ZKPassport proof from an Aztec account (fees by SponsoredFPC) to `CrispAztec.register*`, which verifies it
 in private and inserts the slot into the census; the SDK's `client.register` picks the entry point that fits the round's rules.

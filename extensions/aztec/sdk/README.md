@@ -80,7 +80,8 @@ contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` 
   `stagingRequestDigest` (`DigestSigner`).
 
 - **A re-vote or a mask needs the slot's current head.** The server reads Aztec only once an epoch is proven (~1-2 h), so a stale head
-  gets the new input dropped from the tally. `resolveSlotHead({ client, e3Id, slot, cache, serverUrl })` (works with `CrispAztec` and
+  makes `CrispAztec` revert the input (`parent is not the slot head`; re-read the head and retry; on `CrispAztecVotes` the input is
+  committed and dropped from the tally instead). `resolveSlotHead({ client, e3Id, slot, cache, serverUrl })` (works with `CrispAztec` and
   `CrispAztecVotes`) reads the slot's latest `InputCommitted` log, including unproven blocks, and takes its bytes from `cache`
   (`ciphertextStore({ get, set })`, filled with `cast.encryptedVote` after each send) or the server; pass the result as `buildCast`'s
   `head`. It throws when the bytes are unavailable rather than treating the slot as empty.

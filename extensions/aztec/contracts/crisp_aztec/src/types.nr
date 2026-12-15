@@ -23,6 +23,8 @@ pub struct Config {
     pub zkpassport_version: Field,
     pub zkpassport_validity_period: u64,
     pub zkpassport_registry: AztecAddress,
+    /// Whether `open_round` may open rounds that accept ZKPassport mock documents (anyone can mint those). Testnets only.
+    pub allow_mock_documents: bool,
 }
 
 /// Round parameters delivered by the ROUND message.
@@ -32,7 +34,8 @@ pub struct RoundConfig {
     pub credits: Field,
     pub input_start: u64,
     pub input_end: u64,
-    pub input_limit: u32,
+    /// The most census slots (registrations) the round takes. Inputs (votes, updates, masks) are bounded by the tree.
+    pub census_limit: u32,
     pub scope_hash: Field,
     pub min_age: u8,
     pub allow_mock_documents: bool,

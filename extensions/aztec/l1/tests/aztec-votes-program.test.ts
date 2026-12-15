@@ -86,7 +86,7 @@ describe('CRISPAztecVotesProgram', function () {
     it('refuses every other credit mode, credits and census mode', async function () {
       const token = await (await tokenWith({ [alice]: 1_000_000n })).getAddress()
       const refused = (p: Partial<Params>, error: string) =>
-        expect(f.interfold.request(f.program.target, [0, 0], votesParams({ token, ...p }))).to.be.revertedWithCustomError(f.program, error)
+        expect(f.interfold.request(f.program.target, [0, 1], votesParams({ token, ...p }))).to.be.revertedWithCustomError(f.program, error)
 
       await refused({ creditMode: 0, credits: 10n }, 'UnsupportedCreditMode')
       await refused({ credits: 10n }, 'UnsupportedCredits')
@@ -98,7 +98,7 @@ describe('CRISPAztecVotesProgram', function () {
     it('refuses option counts outside 2..MAX_VOTE_OPTIONS', async function () {
       const token = await (await tokenWith({ [alice]: 1_000_000n })).getAddress()
       for (const numOptions of [0n, 1n, 11n]) {
-        await expect(f.interfold.request(f.program.target, [0, 0], votesParams({ token, numOptions }))).to.be.revertedWithCustomError(
+        await expect(f.interfold.request(f.program.target, [0, 1], votesParams({ token, numOptions }))).to.be.revertedWithCustomError(
           f.program,
           'InvalidNumOptions',
         )
@@ -108,7 +108,7 @@ describe('CRISPAztecVotesProgram', function () {
 
     it('refuses an address that is not a votes token', async function () {
       for (const token of [alice, await f.dataAvailability.getAddress()]) {
-        await expect(f.interfold.request(f.program.target, [0, 0], votesParams({ token }))).to.be.revertedWithCustomError(
+        await expect(f.interfold.request(f.program.target, [0, 1], votesParams({ token }))).to.be.revertedWithCustomError(
           f.program,
           'CensusModeRequiresToken',
         )
@@ -141,13 +141,13 @@ describe('CRISPAztecVotesProgram', function () {
       expect(await f.program.votingPowerDivisorOf(e3Id)).to.equal(100n)
 
       await expect(
-        f.interfold.request(f.program.target, [0, 0], votesParams({ token, requestedDivisor: 5n })),
+        f.interfold.request(f.program.target, [0, 1], votesParams({ token, requestedDivisor: 5n })),
       ).to.be.revertedWithCustomError(f.program, 'VotingPowerDivisorBelowMinimum')
     })
 
     it('refuses a floor below the divisor', async function () {
       const token = await (await tokenWith({ [alice]: 5n * T })).getAddress()
-      await expect(f.interfold.request(f.program.target, [0, 0], votesParams({ token, minVotingPower: 5n }))).to.be.revertedWithCustomError(
+      await expect(f.interfold.request(f.program.target, [0, 1], votesParams({ token, minVotingPower: 5n }))).to.be.revertedWithCustomError(
         f.program,
         'MinVotingPowerBelowScale',
       )

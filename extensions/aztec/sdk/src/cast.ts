@@ -56,7 +56,7 @@ export type BuildCastInputs = {
         counter: number
       }
   /**
-   * The head of `slot`'s chain of inputs, which this input must name as its parent or the tally drops it (`resolveSlotHead`).
+   * The head of `slot`'s chain of inputs, which this input must name as its parent: `CrispAztec` reverts otherwise, `CrispAztecVotes` drops it from the tally (`resolveSlotHead`).
    * Omitted, the server's previous-ciphertext is used, which on Aztec lags by the ~1-2 h an epoch takes to be proven.
    */
   head?: SlotHead

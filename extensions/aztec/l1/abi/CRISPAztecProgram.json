@@ -32,6 +32,11 @@
         "type": "uint256"
       },
       {
+        "internalType": "uint256",
+        "name": "_outputPipelineBudget",
+        "type": "uint256"
+      },
+      {
         "internalType": "contract IAztecInbox",
         "name": "_inbox",
         "type": "address"
@@ -45,6 +50,16 @@
         "internalType": "uint256",
         "name": "_rollupVersion",
         "type": "uint256"
+      },
+      {
+        "internalType": "bool",
+        "name": "_allowMockDocuments",
+        "type": "bool"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "_expectedParamsHash",
+        "type": "bytes32"
       }
     ],
     "stateMutability": "nonpayable",
@@ -147,6 +162,27 @@
     "type": "error"
   },
   {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "e3Id",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "start",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "end",
+        "type": "uint256"
+      }
+    ],
+    "name": "EmptyInputWindow",
+    "type": "error"
+  },
+  {
     "inputs": [],
     "name": "InboxAddressZero",
     "type": "error"
@@ -226,7 +262,17 @@
   },
   {
     "inputs": [],
+    "name": "InvalidCredits",
+    "type": "error"
+  },
+  {
+    "inputs": [],
     "name": "InvalidDataAvailabilityVerifier",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "InvalidExpectedParamsHash",
     "type": "error"
   },
   {
@@ -332,6 +378,21 @@
   },
   {
     "inputs": [],
+    "name": "MainnetRequiresTimingChecks",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "MockDocumentsNotAllowed",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "MockDocumentsOnMainnet",
+    "type": "error"
+  },
+  {
+    "inputs": [],
     "name": "OpenVmVerifierAddressZero",
     "type": "error"
   },
@@ -402,6 +463,22 @@
       }
     ],
     "name": "StringsInsufficientHexLength",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "bytes32",
+        "name": "expected",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "actual",
+        "type": "bytes32"
+      }
+    ],
+    "name": "UnexpectedParamsHash",
     "type": "error"
   },
   {
@@ -550,6 +627,25 @@
       }
     ],
     "name": "L2ProgramSet",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "address",
+        "name": "previousOwner",
+        "type": "address"
+      },
+      {
+        "indexed": true,
+        "internalType": "address",
+        "name": "newOwner",
+        "type": "address"
+      }
+    ],
+    "name": "OwnershipTransferStarted",
     "type": "event"
   },
   {
@@ -751,6 +847,26 @@
     "type": "function"
   },
   {
+    "inputs": [],
+    "name": "acceptOwnership",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "allowMockDocuments",
+    "outputs": [
+      {
+        "internalType": "bool",
+        "name": "",
+        "type": "bool"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
     "inputs": [
       {
         "internalType": "contract IInterfold",
@@ -761,6 +877,25 @@
     "name": "bindInterfold",
     "outputs": [],
     "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "e3Id",
+        "type": "uint256"
+      }
+    ],
+    "name": "censusLimitOf",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
     "type": "function"
   },
   {
@@ -822,6 +957,19 @@
         "internalType": "uint256",
         "name": "",
         "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "expectedParamsHash",
+    "outputs": [
+      {
+        "internalType": "bytes32",
+        "name": "",
+        "type": "bytes32"
       }
     ],
     "stateMutability": "view",
@@ -995,7 +1143,33 @@
   },
   {
     "inputs": [],
+    "name": "outputPipelineBudget",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
     "name": "owner",
+    "outputs": [
+      {
+        "internalType": "address",
+        "name": "",
+        "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "pendingOwner",
     "outputs": [
       {
         "internalType": "address",

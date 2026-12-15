@@ -307,7 +307,7 @@ unconstrained fn cast_accepts_a_census_root_produced_by_enroll() {
     assert_eq(entry.slot, SLOT_1);
     assert_eq(entry.commitment, REVOTE.ct_commitment);
 
-    // The same three inputs give the input root the real CRISPProgram produced; closing is the shared one.
+    // The same input chain gives the root of the SDK's input tree (checked against the real CRISPProgram's); closing is the shared one.
     env.mine_block_at(INPUT_END);
     let root = env.call_public(voter, CrispAztecVotes::at(votes).close_round(ROUND_ID));
     assert_eq(root, APPEND_INPUT_ROOT);

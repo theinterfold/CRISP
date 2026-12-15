@@ -61,6 +61,7 @@ contract CRISPAztecVotesProgram is CRISPAztecTransport {
     IDataAvailabilityVerifier _dataAvailabilityVerifier,
     uint256 _minVotingDuration,
     uint256 _remoteFinalityWindow,
+    uint256 _outputPipelineBudget,
     IAztecInbox _inbox,
     IAztecOutbox _outbox,
     uint256 _rollupVersion
@@ -72,6 +73,7 @@ contract CRISPAztecVotesProgram is CRISPAztecTransport {
       _dataAvailabilityVerifier,
       _minVotingDuration,
       _remoteFinalityWindow,
+      _outputPipelineBudget,
       _inbox,
       _outbox,
       _rollupVersion

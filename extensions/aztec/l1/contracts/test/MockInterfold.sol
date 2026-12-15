@@ -54,7 +54,15 @@ contract MockInterfold {
     dkgWindow = dkg;
   }
 
-  function e3ProgramParams() public pure returns (bytes memory) {
+  bytes internal paramsOverride;
+
+  /// @dev Lets a test request with another parameter set than the default.
+  function setE3ProgramParams(bytes calldata params) external {
+    paramsOverride = params;
+  }
+
+  function e3ProgramParams() public view returns (bytes memory) {
+    if (paramsOverride.length != 0) return paramsOverride;
     uint256[] memory moduli = new uint256[](3);
     moduli[0] = 0x0000000007fffd81;
     moduli[1] = 0x0000000007fff801;

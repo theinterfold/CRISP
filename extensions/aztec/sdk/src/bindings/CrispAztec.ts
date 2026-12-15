@@ -47,13 +47,13 @@ export class CrispAztecContract extends ContractBase {
    * @param instantiation - Optional address-affecting parameters (salt, deployer / universalDeploy, publicKeys).
    *                       Salt defaults to a random value; the deployer is locked lazily from the first send-time `from`.
    */
-  public static deploy(wallet: Wallet, l1_program: EthAddressLike, interfold: EthAddressLike, ballot_domain_separator: (bigint | number)[], availability_domain_separator: (bigint | number)[], availability_signer_pubkey_x: (bigint | number)[], availability_signer_pubkey_y: (bigint | number)[], encryption_vk_hash: FieldLike, crisp_vk_hash: FieldLike, zkpassport_domain_hash: FieldLike, zkpassport_circuit_version: FieldLike, zkpassport_validity_period: (bigint | number), zkpassport_registry: AztecAddressLike, instantiation?: DeployInstantiationOptions) {
+  public static deploy(wallet: Wallet, l1_program: EthAddressLike, interfold: EthAddressLike, ballot_domain_separator: (bigint | number)[], availability_domain_separator: (bigint | number)[], availability_signer_pubkey_x: (bigint | number)[], availability_signer_pubkey_y: (bigint | number)[], encryption_vk_hash: FieldLike, crisp_vk_hash: FieldLike, zkpassport_domain_hash: FieldLike, zkpassport_circuit_version: FieldLike, zkpassport_validity_period: (bigint | number), zkpassport_registry: AztecAddressLike, allow_mock_documents: boolean, instantiation?: DeployInstantiationOptions) {
     return DeployMethod.create<CrispAztecContract>(
       wallet,
       {
         artifact: CrispAztecContractArtifact,
         postDeployCtor: (instance, wallet) => CrispAztecContract.at(instance.address, wallet),
-        args: [l1_program, interfold, ballot_domain_separator, availability_domain_separator, availability_signer_pubkey_x, availability_signer_pubkey_y, encryption_vk_hash, crisp_vk_hash, zkpassport_domain_hash, zkpassport_circuit_version, zkpassport_validity_period, zkpassport_registry],
+        args: [l1_program, interfold, ballot_domain_separator, availability_domain_separator, availability_signer_pubkey_x, availability_signer_pubkey_y, encryption_vk_hash, crisp_vk_hash, zkpassport_domain_hash, zkpassport_circuit_version, zkpassport_validity_period, zkpassport_registry, allow_mock_documents],
       },
       instantiation,
     );
@@ -95,45 +95,45 @@ export class CrispAztecContract extends ContractBase {
   }
   
 
-  public static get storage(): ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'input_ids'> {
+  public static get storage(): ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'slot_heads'> {
       return {
         config: {
       slot: new Fr(1n),
     },
 rounds: {
-      slot: new Fr(18n),
-    },
-committee_keys: {
       slot: new Fr(19n),
     },
-closed: {
+committee_keys: {
       slot: new Fr(20n),
     },
-census_count: {
+closed: {
       slot: new Fr(21n),
     },
-census_nodes: {
+census_count: {
       slot: new Fr(22n),
     },
-census_roots: {
+census_nodes: {
       slot: new Fr(23n),
     },
-registered_slots: {
+census_roots: {
       slot: new Fr(24n),
     },
-input_count: {
+registered_slots: {
       slot: new Fr(25n),
     },
-input_frontier: {
+input_count: {
       slot: new Fr(26n),
     },
-inputs: {
+input_frontier: {
       slot: new Fr(27n),
     },
-input_ids: {
+inputs: {
       slot: new Fr(28n),
+    },
+slot_heads: {
+      slot: new Fr(29n),
     }
-      } as ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'input_ids'>;
+      } as ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'slot_heads'>;
     }
     
 
@@ -146,8 +146,8 @@ input_ids: {
     /** close_round(round_id: field) */
     close_round: ((round_id: FieldLike) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
 
-    /** constructor(l1_program: struct, interfold: struct, ballot_domain_separator: array, availability_domain_separator: array, availability_signer_pubkey_x: array, availability_signer_pubkey_y: array, encryption_vk_hash: field, crisp_vk_hash: field, zkpassport_domain_hash: field, zkpassport_circuit_version: field, zkpassport_validity_period: integer, zkpassport_registry: struct) */
-    constructor: ((l1_program: EthAddressLike, interfold: EthAddressLike, ballot_domain_separator: (bigint | number)[], availability_domain_separator: (bigint | number)[], availability_signer_pubkey_x: (bigint | number)[], availability_signer_pubkey_y: (bigint | number)[], encryption_vk_hash: FieldLike, crisp_vk_hash: FieldLike, zkpassport_domain_hash: FieldLike, zkpassport_circuit_version: FieldLike, zkpassport_validity_period: (bigint | number), zkpassport_registry: AztecAddressLike) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
+    /** constructor(l1_program: struct, interfold: struct, ballot_domain_separator: array, availability_domain_separator: array, availability_signer_pubkey_x: array, availability_signer_pubkey_y: array, encryption_vk_hash: field, crisp_vk_hash: field, zkpassport_domain_hash: field, zkpassport_circuit_version: field, zkpassport_validity_period: integer, zkpassport_registry: struct, allow_mock_documents: boolean) */
+    constructor: ((l1_program: EthAddressLike, interfold: EthAddressLike, ballot_domain_separator: (bigint | number)[], availability_domain_separator: (bigint | number)[], availability_signer_pubkey_x: (bigint | number)[], availability_signer_pubkey_y: (bigint | number)[], encryption_vk_hash: FieldLike, crisp_vk_hash: FieldLike, zkpassport_domain_hash: FieldLike, zkpassport_circuit_version: FieldLike, zkpassport_validity_period: (bigint | number), zkpassport_registry: AztecAddressLike, allow_mock_documents: boolean) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
 
     /** get_census_count(round_id: field) */
     get_census_count: ((round_id: FieldLike) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
@@ -182,8 +182,8 @@ input_ids: {
     /** offchain_receive(messages: struct) */
     offchain_receive: ((messages: { ciphertext: FieldLike[], recipient: AztecAddressLike, tx_hash: OptionLike<FieldLike>, anchor_block_timestamp: (bigint | number) }[]) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
 
-    /** open_round(round_id: field, num_options: field, credits: field, input_start: integer, input_end: integer, input_limit: integer, scope_hash: field, min_age: integer, allow_mock_documents: boolean, nationality_mode: integer, nationality_commitment: field, leaf_index: field) */
-    open_round: ((round_id: FieldLike, num_options: FieldLike, credits: FieldLike, input_start: (bigint | number), input_end: (bigint | number), input_limit: (bigint | number), scope_hash: FieldLike, min_age: (bigint | number), allow_mock_documents: boolean, nationality_mode: (bigint | number), nationality_commitment: FieldLike, leaf_index: FieldLike) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
+    /** open_round(round_id: field, num_options: field, credits: field, input_start: integer, input_end: integer, census_limit: integer, scope_hash: field, min_age: integer, allow_mock_documents: boolean, nationality_mode: integer, nationality_commitment: field, leaf_index: field) */
+    open_round: ((round_id: FieldLike, num_options: FieldLike, credits: FieldLike, input_start: (bigint | number), input_end: (bigint | number), census_limit: (bigint | number), scope_hash: FieldLike, min_age: (bigint | number), allow_mock_documents: boolean, nationality_mode: (bigint | number), nationality_commitment: FieldLike, leaf_index: FieldLike) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
 
     /** public_dispatch(selector: field) */
     public_dispatch: ((selector: FieldLike) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;

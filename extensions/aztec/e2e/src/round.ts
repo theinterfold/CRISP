@@ -276,7 +276,7 @@ const runRound = async (): Promise<void> => {
       },
       { timeoutMs: 900_000, intervalMs: 5000 },
     )
-    log(`${stamp()} round open on Aztec: window ${opened.inputStart}..${opened.inputEnd}, limit ${opened.inputLimit}, scope ${opened.scopeHash}`)
+    log(`${stamp()} round open on Aztec: window ${opened.inputStart}..${opened.inputEnd}, census limit ${opened.censusLimit}, scope ${opened.scopeHash}`)
     if (opened.nationalityMode !== rules.nationalityMode || opened.nationalityCommitment !== rules.nationalityCommitment) {
       throw new Error(`The round opened on Aztec with other rules than requested: ${JSON.stringify(opened, (_, v) => (typeof v === 'bigint' ? v.toString() : v))}`)
     }

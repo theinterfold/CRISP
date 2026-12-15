@@ -36,7 +36,7 @@ describe('L1 message vectors', () => {
     credits: BigInt(f.credits as string),
     inputStart: BigInt(f.inputStart as string),
     inputEnd: BigInt(f.inputEnd as string),
-    inputLimit: BigInt(f.inputLimit as string),
+    censusLimit: BigInt(f.censusLimit as string),
     scopeHash: BigInt(f.scopeHash as string),
     minAge: BigInt(f.minAge as string),
     allowMockDocuments: f.allowMockDocuments as boolean,

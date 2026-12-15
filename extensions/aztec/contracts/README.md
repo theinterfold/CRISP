@@ -66,10 +66,10 @@ All maps are keyed by `round_id` first, so rounds never share state. `Interfold.
 which does not fit a field, so the contract names a round by `round_id = uint96(e3Id)` (one L1 program serves one Interfold, so this
 is injective); `Config.interfold` plus `full_e3_id` rebuild the full id wherever it is hashed or signed. Messages and logs carry the
 round id. `Config` (constructor) holds the L1 program and Interfold, both EIP-712 domain separators, the availability signer's
-secp256k1 key, the two base circuits' verification-key hashes and the ZKPassport settings; `RoundConfig` (`open_round`) the round's
-window, limit, credits, scope hash and age and nationality rules.
+secp256k1 key, the two base circuits' verification-key hashes, the ZKPassport settings and `allow_mock_documents`; `RoundConfig`
+(`open_round`) the round's window, census limit, credits, scope hash and age and nationality rules.
 
-Both trees take at most `MAX_LEAVES = 65536` leaves (depth 16), matching the cap L1 puts on `inputLimit`, hashed with circom
+Both trees take at most `MAX_LEAVES = 65536` leaves (depth 16), the cap L1 puts on `inputLimit` and `censusLimit`, hashed with circom
 Poseidon `hash_2`. The **input tree** is zk-kit `InternalLazyIMT` with `CRISPProgram`'s leaf; only the frontier is stored and the
 root is folded when the round closes. The **census tree** is zk-kit `InternalLeanIMT` with leaves `hash_2([slot, credits])`; every
 root after an insert is kept, so a ballot proved against an earlier census still counts.
@@ -78,12 +78,12 @@ root after an insert is kept, so a ballot proved against an earlier census still
 
 | Function                | Kind                    | What it does                                                                                                                                 |
 | ----------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `open_round`            | public                  | Rebuilds the ROUND message content from its arguments, consumes it (secret `0`, sender = L1 program), stores `RoundConfig`. Rejects `input_limit` 0 or > 65536, an empty window. |
+| `open_round`            | public                  | Rebuilds the ROUND message content from its arguments, consumes it (secret `0`, sender = L1 program), stores `RoundConfig`. Rejects `census_limit` 0 or > 65536, an empty window, and a round that accepts mock documents when `Config.allow_mock_documents` is false. |
 | `publish_key`           | public                  | Same for the KEY message; stores the committee public key.                                                                                   |
-| `register`, `register_with_age`, `register_with_nationality`, `register_with_age_and_nationality` | private | Verify a ZKPassport proof bound to the caller, the network and the round scope, spend the uniqueness nullifier, enqueue `_add_member`. One entry point per rule combination because a ZKPassport query's size is a compile-time constant. |
-| `_add_member`           | public, `#[only_self]`  | Registration window, slot uniqueness, census capacity, LeanIMT insert, new root, log.                                                        |
+| `register`, `register_with_age`, `register_with_nationality`, `register_with_age_and_nationality` | private | Verify a ZKPassport proof bound to the caller, the network and the round scope, spend the uniqueness nullifier, enqueue `_add_member`. One entry point per rule combination because a ZKPassport query's size is a compile-time constant. A slot of 2^160 or more (not an address, so it could never cast) is refused. |
+| `_add_member`           | public, `#[only_self]`  | Registration window, slot uniqueness, census limit, LeanIMT insert, new root, log.                                                           |
 | `cast`                  | private                 | Verifies the two base proofs, their verification-key hashes, the links between them and the availability attestation (ECDSA); enqueues `_append_input`. |
-| `_append_input`         | public, `#[only_self]`  | Window, attestation expiry, known census root, input limit, parent rule, replay (`inputId`), LazyIMT insert.                                |
+| `_append_input`         | public, `#[only_self]`  | Window, attestation expiry, known census root, tree capacity, slot head (the parent must be the slot's current head, which also rejects a replay), parent commitment, LazyIMT insert. |
 | `close_round`           | public                  | After `input_end`, once: folds the root, sends `(roundId, inputRoot, numInputs)` to L1.                                                      |
 | views                   | utility                 | `get_config`, `get_round`, `get_committee_key`, `is_closed`, `get_input_count`, `get_census_*`, `is_slot_registered`, `get_input`. |
 
@@ -96,14 +96,41 @@ Non-obvious points:
   `enqueue_incognito` (a hidden sender) cannot give. The public side never sees the voter's account.
 - **Registration is bound twice**: to `msg_sender` and the network's chain id (`bind_user_address`) and to the service scope `round.scope_hash`, which L1
   derives from `crisp-aztec:<chainId>:<lowercase program address>:<full e3Id, decimal>`. One document registers once per
-  contract (the uniqueness nullifier); `_add_member` also refuses a slot twice.
+  round (the uniqueness nullifier, scoped to the round); `_add_member` also refuses a slot twice.
 - **The attestation covers the ballot**: `cast` recomputes `inputId` and the EIP-712 `InputAvailability` digest from its arguments.
-- **Parent rule**: parent index plus one is `0` for a first ballot; otherwise the parent input must belong to the same slot and
-  carry `prev_commitment`.
+- **Slot head rule**: parent index plus one is `0` for a first ballot; otherwise it names the slot's current head (the latest
+  committed input of that slot) and carries its commitment as `prev_commitment`. The contract tracks the head per `(round, slot)`
+  and reverts an input that names anything else. Anyone can mask any slot, so a voter's input can lose a race to a mask; it
+  then reverts and the client re-reads the head and retries, instead of being committed and silently dropped by the tally (which
+  takes an entry only when its parent is the selected head of its slot, `program/src/lib.rs`; L1 `CRISPProgram` has the same
+  rule). The availability service attests only ciphertexts that re-commit to `ct_commitment`, so every committed input is
+  usable and the on-chain head is always the tally's head.
+- **Limits**: `census_limit` (`min(65536, (t - 1) / credits)`, from L1) caps registrations, so one selected input per slot can never
+  push an option total to `t`. Inputs (votes, updates, masks) are bounded only by the tree (65536) and there is no per-slot quota: a
+  few slots can consume the tree's capacity with successive updates, after which nobody can cast.
 - **Nationality.** `nationality_mode` 0 is no rule, 1 in the list, 2 not in it. The list itself is not on Aztec: ROUND carries
   `nationality_commitment` (`nationalityCommitment` in the SDK; exclusion lists are sorted first) and the nationality
   `register*` functions require the proof's subproof to carry exactly that commitment. `open_round` and L1 both refuse an
-  unknown mode, a commitment with no rule and a rule with no commitment.
+  unknown mode, a commitment with no rule and a rule with no commitment. L1 and L2 cannot tell whether the commitment is the one
+  of the advertised list: a creator can announce `RoundRules(countries=[…])` and commit to another list, and the round is then
+  registrable under those other rules. **Clients must recompute `nationalityCommitment(mode, countries)` from `RoundRules` and
+  compare it with L2 `get_round().nationality_commitment` before showing the rules or offering registration.**
+- **Mock documents.** ZKPassport mock documents cost nothing to mint, so a round that accepts them admits unlimited Sybil
+  registrations. `Config.allow_mock_documents` (constructor, immutable) is the deployment-wide switch: `open_round` refuses a round
+  with `allow_mock_documents` when it is false, and `CRISPAztecProgram.allowMockDocuments` refuses the request on L1 so no
+  unopenable E3 is left. Sepolia: true; mainnet: false (the L1 constructor refuses true on chain id 1). Apps must show
+  eligibility from L2 `get_round().allow_mock_documents`, which is authoritative.
+
+## Privacy
+
+The uniqueness nullifier and the slot are published in the same transaction: `register*` spends the document's nullifier
+(`NULLIFIER_TYPE_NON_SALTED`, a function of the document, the public domain and the round scope) and enqueues `_add_member` with
+the slot, which also appears in the `MEMBER_REGISTERED` log and in every `INPUT_COMMITTED` log of the round. Anyone able to compute
+a document's non-salted identifier (the issuing state, anyone who has read the chip) can therefore tell that the document
+registered in a round, and follow the input activity of that slot (timing and count; ballot contents stay encrypted). Moving to
+the salted identifier (ZKPassport offers it together with a strict face match) or to a two-step register / claim flow would
+remove the link; either needs a new `CrispAztec` and L1 program, so it is a planned redeploy, not a configuration change.
+Paying fees from the voter's own account instead of a shared fee-payment contract also links the account to the slot.
 
 ## The ballot proofs
 
@@ -120,6 +147,53 @@ inputs; its public-key commitment equals the round's committee key. That both ci
   the ZK flavour or the fold.
 - **One preset per deployment.** The two key hashes are fixed by the BFV preset (`insecure-64`, `secure-8192`);
   `pnpm base-vk-hashes <preset>` in `../sdk` prints them.
+
+## Deployment
+
+### Mainnet checklist
+
+Every item below is fixed for the life of the deployment (immutable on L2 and L1, or pinned in the L2 constructor). Verify each
+one against an independent source before deploying; `CrispAztec` cannot be changed afterwards.
+
+- **Registry** equals ZKPassport's `MAINNET_REGISTRY_ADDRESS` (`0x1478d067…e8fc`; compare the full address with
+  `@zkpassport/aztec`). A wrong registry admits arbitrary registrations; the registry's admin (after its update delay) is a
+  trust assumption of every deployment.
+- **Circuits release**: `zkpassport_circuit_version` is `0.23.0` packed (`0x0000001700…00`); the vendored verifier accepts only 0.23.x.
+- **Domain**: `zkpassport_domain_hash` is `scope_hash(<production hostname>)` (the SDK's `domainHash`), the hostname the app
+  requests proofs for.
+- **Validity period**: the constructor refuses 0 and more than 7 days.
+- **Verification keys**: `encryption_vk_hash` and `crisp_vk_hash` equal `pnpm base-vk-hashes secure-8192` (`../sdk`), the production
+  preset (Interfold param set 3). The L1 program pins the same set (`expectedParamsHash`).
+- **Signer key**: `availability_signer_pubkey_{x,y}` is the public key of the availability server's signer.
+- **EIP-712 separators**: `ballot_domain_separator` and `availability_domain_separator` are both
+  `domainSeparator(1, <L1 program>)` (`name: CRISP`, `version: 1`, chain id 1, verifying contract the L1 program).
+- **`l1_program`** is the deployed `CRISPAztecProgram` and **`interfold`** the mainnet Interfold proxy.
+- **`allow_mock_documents`** is `false`.
+
+### Order and recomputing the address
+
+`CrispAztec` takes the L1 program's address and the L1 program takes the L2 address afterwards (`setL2Program`, once). Nothing on
+L1 can verify what is at that address, so check it off-chain before `setL2Program`: the Aztec address is a function of the
+contract class id (the artifact hash), the constructor arguments (the initialization hash), the salt, the deployer and the
+public keys. Recompute it with the published artifact and the arguments above, and compare it with the deployed one:
+
+```ts
+import { getContractInstanceFromInstantiationParams } from '@aztec-labs/aztec.js/contracts'
+const instance = await getContractInstanceFromInstantiationParams(artifact, { constructorArgs, salt, deployer })
+// instance.address equals the deployed address; instance.currentContractClassId the published class id.
+```
+
+Then the owner calls `setL2Program(address)` and, in the same session, renounces (the L1 deploy script does so on mainnet).
+
+### Redeploy for a ZKPassport circuits release
+
+The contract is immutable and pinned to one circuits release, so when ZKPassport moves to a new minor (or the registry stops
+accepting 0.23), registrations stop for good and a new pair is needed:
+
+1. Vendor the new verifier, set the version in the constructor, recompile, regenerate the SDK bindings (`pnpm codegen`).
+2. Deploy a new `CRISPAztecProgram` (L1 owner binds Interfold; the old program keeps serving its in-flight rounds).
+3. Deploy `CrispAztec` with the new L1 address and the checklist above, then `setL2Program` on the new program.
+4. Register the new program with Interfold, point the app and the keeper at the new pair, and stop creating polls on the old one.
 
 ## Public logs
 

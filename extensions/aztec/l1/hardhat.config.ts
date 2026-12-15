@@ -25,6 +25,14 @@ const config: HardhatUserConfig = {
       chainType: 'l1',
       mining: { auto: true },
     },
+    // An in-process chain with mainnet's chain id, to test the constructor guards that apply only there. Never a deploy target.
+    mainnetSim: {
+      accounts: { mnemonic },
+      chainId: 1,
+      type: 'edr-simulated',
+      chainType: 'l1',
+      mining: { auto: true },
+    },
     // The anvil L1 of `aztec start --local-network`.
     localhost: {
       accounts,
@@ -41,6 +49,14 @@ const config: HardhatUserConfig = {
       chainType: 'l1',
       // Sepolia's base fee is a few wei, but ethers falls back to a 1 gwei tip; a fixed price in wei keeps a deploy affordable.
       ...(process.env.SEPOLIA_GAS_PRICE ? { gasPrice: BigInt(process.env.SEPOLIA_GAS_PRICE) } : {}),
+    },
+    // Ethereum mainnet. The RPC URL has no default: a deploy there is always deliberate (see `deploy/deploy.ts`).
+    mainnet: {
+      accounts,
+      chainId: 1,
+      type: 'http',
+      url: process.env.MAINNET_RPC_URL ?? 'http://localhost:0',
+      chainType: 'l1',
     },
   },
   paths: {

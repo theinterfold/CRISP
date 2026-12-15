@@ -24,6 +24,9 @@ export const programAbi = parseAbi([
   'event L1ToL2MessageSent(uint256 indexed e3Id, bytes32 content, bytes32 leaf, uint256 index)',
 ])
 
+/** The part of `CRISPAztecProgram` (not the votes program) this package reads, besides {@link programAbi}. */
+export const passportProgramAbi = parseAbi(['function censusLimitOf(uint256 e3Id) view returns (uint256)'])
+
 /** The part of the Interfold controller this package reads. */
 export const interfoldAbi = parseAbi([
   'function getE3Stage(uint256 e3Id) view returns (uint8)',
@@ -75,6 +78,7 @@ export const getRoundConfig = async (
     getL1Round(client, program, e3Id),
   ])
   const e3 = await client.readContract({ address: interfold, abi: interfoldAbi, functionName: 'getE3', args: [e3Id] })
+  const censusLimit = await client.readContract({ address: program, abi: passportProgramAbi, functionName: 'censusLimitOf', args: [e3Id] })
   const rules = decodeCustomParams(e3.customParams)
   const config: RoundConfig & { e3Id: bigint; rules: RoundRules } = {
     e3Id,
@@ -83,7 +87,7 @@ export const getRoundConfig = async (
     credits: rules.credits,
     inputStart: e3.inputWindow[0],
     inputEnd: e3.inputWindow[1],
-    inputLimit: round.inputLimit,
+    censusLimit,
     scopeHash,
     minAge: rules.minAge,
     allowMockDocuments: rules.allowMockDocuments,
