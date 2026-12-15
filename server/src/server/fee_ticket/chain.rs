@@ -19,10 +19,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The default slots of `CrispAztec`'s `census_count` and `input_count` (`FEE_CENSUS_COUNT_SLOT`,
-/// `FEE_INPUT_COUNT_SLOT`).
+/// The default slot of `CrispAztec`'s `census_count` (`FEE_CENSUS_COUNT_SLOT`); the server reads the
+/// configured one, tests use this.
 #[cfg(test)]
 const CENSUS_COUNT: u64 = 22;
+/// The default slot of `CrispAztec`'s `input_count` (`FEE_INPUT_COUNT_SLOT`).
 #[cfg(test)]
 const INPUT_COUNT: u64 = 26;
 /// `CrispFpc`'s `policy`.
