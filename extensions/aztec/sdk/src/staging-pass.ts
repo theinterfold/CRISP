@@ -30,6 +30,8 @@ const circuit = stagingPassCircuit as unknown as CompiledCircuit
  * Unlinkability holds as long as the slot public key stays unpublished: the registration binds only the address, and a
  * ballot's signature is a private input of its proof. A slot owner who shows a signature made with the key can be linked to
  * its tags.
+ * The key must therefore be a fresh per-round key (`generateRoundKey`), never a wallet key: any signature of the key over a
+ * known message gives its public key away, and with it every tag of every pass the key made.
  *
  * The circuit is `extensions/core/circuits/staging_pass`. Proofs use bb's default target (`evm`: keccak transcript, zero
  * knowledge), which is what the server's `bb verify` takes.
@@ -41,7 +43,10 @@ export type StagingPass = {
   publicInputs: Hex[]
 }
 
-/** Signs a raw 32-byte digest (no EIP-191 prefix) with a slot key: the 65-byte `r ‖ s ‖ v` signature. ZKPassport rounds' staging pass. */
+/**
+ * Signs a raw 32-byte digest (no EIP-191 prefix) with a slot key: the 65-byte `r ‖ s ‖ v` signature. ZKPassport rounds' staging pass.
+ * The key is a fresh per-round key (`generateRoundKey`), never a wallet key: its public key links all of its passes.
+ */
 export type DigestSigner = (digest: Hex) => Promise<Hex>
 
 /** The staging request a pass is bound to; every request has this shape, whether it carries a vote or a mask. */
@@ -130,7 +135,10 @@ const prover = stagingProver(circuit.bytecode)
 export const destroyStagingPassProver = prover.destroy
 
 export type BuildStagingPassInputs = {
-  /** Signs the request digest with the key of a slot registered in the census: the voter's OWN slot, for a vote and a mask alike. */
+  /**
+   * Signs the request digest with the key of a slot registered in the census: the voter's OWN slot, for a vote and a mask alike. The key
+   * must be a fresh per-round key (`generateRoundKey`): a recovered public key links every pass it made.
+   */
   signer: DigestSigner
   census: Census
   /** Credits every census member holds in this round (the census leaf is `Poseidon(slot, credits)`). */

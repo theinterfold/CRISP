@@ -65,6 +65,15 @@ contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` 
   counter). A pass takes about 6 s in Node and has its own bb.js instance: call `destroyStagingPassProver()` at shutdown, next to
   `destroyBBApi`. Never publish a signature made with a slot key outside the ballot proof. `server/tests/fixtures/staging_pass.json`
   is refreshed from the SDK test with `WRITE_STAGING_FIXTURE=1`.
+- **The staging-pass key must be a fresh per-round key, never a wallet key.** A pass reveals a one-time tag of the slot's public key
+  and a counter, and anyone who has seen any signature of that key over a known message (a transaction, a login, a ballot shown
+  outside its proof) recovers the public key, enumerates its `staging_max_requests` tags for the round and so links every pass the
+  key made or will make, and the same key in two rounds links them too. So the slot a voter registers, signs ballots with and stages
+  with is a key made for that one round and used for nothing else: `generateRoundKey()` returns one (`privateKey`, the `slot` to
+  register, `digestSigner` for `buildCast`'s `staging.signer`, `typedDataSigner` for `ballot.sign`). Keep it with the round's other
+  client secrets and back it up with the staging counters. Never pass a wallet's signer as `staging.signer`; the SDK cannot tell a
+  wallet key from a fresh one. (Votes rounds are different: their governance slot is public by nature, so their pass proves a
+  secret derived from the wallet's `StagingKey` signature, not the key.)
 - **The server attests the ciphertext.** `buildCast` stages it through `POST /voting/remote-input` and passes the server's 64-byte
   `r ‖ s` signature to the contract. The availability signer the contract trusts is fixed at deploy (`deployCrispAztec`,
   `signer_public_key` from `GET /voting/remote-input/config`); `buildCast` checks the signature before spending a transaction.
