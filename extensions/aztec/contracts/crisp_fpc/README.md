@@ -143,7 +143,41 @@ The public part dominates (a LeanIMT / LazyIMT insert, ~270k gas per Poseidon ha
 
 ### The proof on the testnet
 
-PROOF_PLACEHOLDER
+Deployed on the Aztec **testnet** (L1 Sepolia, rollup version 679261766), run on 2026-12-15 with `pnpm fpc prove`:
+
+| | |
+| --- | --- |
+| `CrispFpc` | `0x1bf1c7602fae4741b4013b97e4fd742afdedcff882f8f9b877c143ea08bbe76c`, admin `0x01f236ba…b9e4`, funded with 1000 Fee Juice (bridged from Sepolia through the FeeJuicePortal, claimed with `FeeJuice.claim`) |
+| a throwaway `CrispAztec` | `0x04aa4ceee4c9df201a20cb0606b39451eaac8aa1c41d98775f65de0f951852e7` (the "program" is a Sepolia key, so the test can send the ROUND message) |
+
+1. **Sponsored CrispAztec transaction.** `CrispAztec.open_round` (consumes a real L1→L2 ROUND message), sent by a fresh account with no Fee Juice,
+   paid by the FPC: tx `0x1a7ebef70197c05866f87cff196797b09b24bf4a1cac631bedd48b5ba48c7e52`, block 114444, fee 2.678 Fee Juice (FPC 1000 → 997.32).
+2. **A plain, non-CrispAztec transaction** (an empty call batch) with a valid ticket: tx `0x040863fe5a66f335e5f43c2d90ef33bf4dce557ffcdc2b958bda799605c17443`,
+   fee 0.590 Fee Juice, **also sponsored**. This is by design (see the decision above): the FPC cannot see the app call, so it sponsors what a valid
+   ticket covers, whatever the call is.
+3. **Refused** (nothing is charged to the FPC):
+   - a ticket signed by another key: `Assertion failed: invalid ticket`;
+   - a ticket made for another account: `Assertion failed: invalid ticket`;
+   - an expired ticket: the PXE refuses to build it (`Include-by timestamp must be greater than the anchor block timestamp`);
+   - the same ticket a second time, after it was spent: the node rejects it (`Invalid tx: Existing nullifier`);
+   - the same plain transaction with **no** valid ticket cannot be built at all, because the fee payer's `sponsor` call fails.
+
+So the FPC sponsors only holders of a fresh operator ticket, and "plain vs CrispAztec" is decided by the ticket issuer, not by the contract.
+
+The first testnet run (v1 of the contract) failed in `sponsor` with `Phase change detected on function with phase check`: a function that calls
+`end_setup` needs `#[allow_phase_change]`, which TXE cannot reveal (it never runs the account's setup). v2 (this commit) fixed it.
+
+### The policy delay and emergencies
+
+`policy` is a `DelayedPublicMutable` with the protocol's minimum delay, **one hour**. Consequences on mainnet:
+
+- A policy (signer, caps) takes effect one hour after the transaction that schedules it, and the first policy one hour after deployment.
+- **There is no instant on-chain pause.** The emergency stop is off-chain: stop the ticket issuer (unset `FEE_TICKET_KEY`; it answers 503). Tickets already
+  issued stay valid until their `expires_at` (30 minutes by default), so the exposure after the stop is at most 30 minutes of the tickets in flight.
+  To make the stop permanent, schedule a policy whose signer is a key nobody holds (effective in an hour).
+- A compromised signer key: stop the issuer, schedule a new signer with `set_policy`, and keep the old key's tickets in mind: they work until the new
+  policy takes effect (one hour) **or** their own expiry, whichever is first, and the issuer's TTL bounds the latter. Keep the TTL short.
+- Fee Juice is not withdrawable, so a bad FPC's balance is stranded; fund in steps.
 
 ## Mainnet checklist (for the deployers; this repo's tooling never sends to mainnet)
 
