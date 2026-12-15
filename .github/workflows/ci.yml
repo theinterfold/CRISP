@@ -107,6 +107,7 @@ jobs:
               - 'circuits/**'
               # The staging pass circuit builds on crisp_lib.
               - 'extensions/core/circuits/**'
+              - 'scripts/check-staging-pass-artifacts.sh'
               - '!**/*.md'
               - '!**/*.mdx'
             # `pnpm build:sdk` reads these paths: the SDK, the zk-inputs WASM crate and
@@ -231,6 +232,24 @@ jobs:
       - name: Run votes staging pass circuit tests
         working-directory: ./extensions/core/circuits/staging_pass_votes
         run: nargo test
+
+      # The server verifies passes against `compiled/*.vk` and the SDK proves with `compiled/*.json`.
+      # Rebuild both circuits and fail when a committed artifact is not what its source produces.
+      # The bb version is the one the verification keys and the server image are made with.
+      - name: Install Barretenberg
+        env:
+          BB_VERSION: 6.0.0
+          BB_SHA256: 6a310ede6457cf47e6dcf11f8d6b59dd709328c272a70c03afb1417c5a798b67
+        run: |
+          curl -fsSL --retry 5 --connect-timeout 30 -o bb.tar.gz \
+            "https://github.com/AztecProtocol/aztec-packages/releases/download/v${BB_VERSION}/barretenberg-amd64-linux.tar.gz"
+          echo "${BB_SHA256}  bb.tar.gz" | sha256sum --check
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf bb.tar.gz -C "$HOME/.local/bin" bb
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check the staging pass artifacts against their sources
+        run: scripts/check-staging-pass-artifacts.sh
 
   crisp_unit_rust:
     needs: [detect_changes]

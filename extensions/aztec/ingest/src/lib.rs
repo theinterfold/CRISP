@@ -263,10 +263,14 @@ impl RemoteInputSource for AztecInputSource {
                 cursor: position.render(),
             });
         }
+        // The clock of what was just read, for the release of staged bytes that outlived their
+        // attestation. Housekeeping must not stop the ingest: without it nothing is released yet.
+        let proven_timestamp = self.block_timestamp(json!(proven)).await.ok();
         Ok(InputPage {
             inputs,
             scanned_to,
             more: logs.len() >= PAGE_SIZE,
+            proven_timestamp,
         })
     }
 
@@ -303,17 +307,21 @@ impl RemoteInputSource for AztecInputSource {
     }
 
     async fn latest_timestamp(&self) -> Result<u64> {
-        let block = self
-            .node
-            .call("node_getBlockData", json!(["latest"]))
-            .await?;
+        self.block_timestamp(json!("latest")).await
+    }
+}
+
+impl AztecInputSource {
+    /// The timestamp of one block, named as the node takes it (`"latest"` or a block number).
+    async fn block_timestamp(&self, block: Value) -> Result<u64> {
+        let block = self.node.call("node_getBlockData", json!([block])).await?;
         let timestamp = &block["header"]["globalVariables"]["timestamp"];
         // The node writes a u64 as a decimal string.
         timestamp
             .as_str()
             .and_then(|text| text.parse().ok())
             .or_else(|| timestamp.as_u64())
-            .ok_or_else(|| eyre!("the latest Aztec block has no timestamp"))
+            .ok_or_else(|| eyre!("the Aztec block has no timestamp"))
     }
 }
 

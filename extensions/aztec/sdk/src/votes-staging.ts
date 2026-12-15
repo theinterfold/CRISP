@@ -135,36 +135,71 @@ export const buildVotesStagingPass = async (inputs: BuildVotesStagingPassInputs)
 // The CRISP server's refusals (`staging_pass.rs`) that another attempt gets past.
 const TAG_USED = 'The staging pass was already used'
 const UNKNOWN_ROOT = 'The staging pass names a census root this round has not had'
+const STALE_ROOT = 'The staging pass names a census root this round has superseded'
 /** How long, and how often, a pass whose root the server has not read yet is sent again, counted from its first refusal. The server reads new roots at most every 5 s. */
 const ROOT_WAIT_MS = 3 * 60_000
 const ROOT_RETRY_MS = 5_000
+/** How long a pass the server turned away to ration its work (429) is sent again, with a pause that doubles up to `RATE_MAX_MS`. */
+const RATE_WAIT_MS = 5 * 60_000
+const RATE_START_MS = 5_000
+const RATE_MAX_MS = 60_000
+/** How many times a pass is proved again for a newer census before the refusal is reported: each is a proof, and a census that keeps moving is not a race to run. */
+const STALE_RETRIES = 3
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /**
- * Stage with the first unused pass of a staging key, from `counter` up, and report the counter that staged. The server keeps the
- * tag of every pass it took: a used one costs a new pass with the next counter, not a new ballot. It checks the root before it takes
- * the tag, so a pass whose root it has not read from Aztec yet (a staging key bound a moment ago) is sent again unchanged.
+ * Stage with the first unused pass of a staging key, from `counter` up, and report the counter that staged. What the server
+ * refuses a pass for decides what is sent next, and only a spent tag costs a counter:
+ *
+ * - the tag is spent (`TAG_USED`): prove the pass with the next counter, not a new ballot;
+ * - the root is not read yet (`UNKNOWN_ROOT`, a key bound a moment ago): send the same pass again, for three minutes;
+ * - the root is superseded (`STALE_ROOT`, a member registered since the census was read): `refresh` the census, prove the pass
+ *   again with the SAME counter (the server checks the root before it takes the tag), and send it. Without `refresh` the
+ *   refusal is reported;
+ * - the server is rationing its work (429): send the same pass again after a pause that grows, for five minutes. The refusal
+ *   came before anything was spent.
+ *
+ * Any other refusal is reported.
  */
 export const stageWithNextPass = async (args: {
   counter: number
   maxRequests: number
   prove: (counter: number) => Promise<StagingPass>
   stage: (pass: StagingPass) => Promise<InputAttestation>
+  /** Replace what `prove` proves against with the newest census, after the server named the root of the pass superseded. */
+  refresh?: () => Promise<void>
   onWait?: () => void
 }): Promise<{ attestation: InputAttestation; counter: number }> => {
   for (let counter = args.counter; counter < args.maxRequests; counter++) {
-    const pass = await args.prove(counter)
-    let deadline: number | undefined
+    let pass = await args.prove(counter)
+    let rootDeadline: number | undefined
+    let rateDeadline: number | undefined
+    let ratePause = RATE_START_MS
+    let reproved = 0
     for (;;) {
       try {
         return { attestation: await args.stage(pass), counter }
       } catch (error) {
         const refusal = error instanceof Error ? error.message : ''
         if (refusal.includes(TAG_USED)) break
-        if (!refusal.includes(UNKNOWN_ROOT)) throw error
-        deadline ??= Date.now() + ROOT_WAIT_MS
-        if (Date.now() >= deadline) throw error
-        args.onWait?.()
-        await new Promise((resolve) => setTimeout(resolve, ROOT_RETRY_MS))
+        if (refusal.includes(STALE_ROOT) && args.refresh && reproved < STALE_RETRIES) {
+          reproved++
+          await args.refresh()
+          pass = await args.prove(counter)
+        } else if (refusal.includes(UNKNOWN_ROOT)) {
+          rootDeadline ??= Date.now() + ROOT_WAIT_MS
+          if (Date.now() >= rootDeadline) throw error
+          args.onWait?.()
+          await sleep(ROOT_RETRY_MS)
+        } else if ((error as { status?: number }).status === 429) {
+          rateDeadline ??= Date.now() + RATE_WAIT_MS
+          if (Date.now() >= rateDeadline) throw error
+          await sleep(ratePause)
+          ratePause = Math.min(ratePause * 2, RATE_MAX_MS)
+        } else {
+          throw error
+        }
       }
     }
   }

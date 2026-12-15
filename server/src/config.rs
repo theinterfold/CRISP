@@ -188,6 +188,53 @@ pub struct Config {
     /// network and no writable home to verify a pass.
     #[serde(default)]
     pub bb_crs_path: Option<String>,
+    /// Whether to stage ciphertexts of rounds that accept mock documents (`allowMockDocuments`, a
+    /// custom parameter of `CRISPAztecProgram`). Any account can request such a round, and its
+    /// census costs nothing, so staging for it hands out storage to anyone. Absent: only on a
+    /// local chain (`staging_allows_mock_rounds`).
+    #[serde(default)]
+    pub staging_allow_mock_rounds: Option<bool>,
+    /// The share of `DATA_AVAILABILITY_MAX_PENDING_BYTES`, in percent, that one round may fill
+    /// with staged ciphertexts. The staged bytes of all rounds share that one allowance, so a
+    /// round that could fill all of it would stop every other round from staging.
+    #[serde(default = "default_staging_round_share_percent")]
+    pub staging_round_share_percent: u8,
+    /// How long a census root stays acceptable after a newer one was seen. A pass names the root
+    /// it was proved against, which tells the server how large the sender's census was, so only the
+    /// newest root is accepted outright: every honest sender then names the same one. The grace
+    /// covers a sender that proved against the previous root while another member registered; it
+    /// must exceed the time to prove a pass in the slowest client.
+    #[serde(default = "default_staging_root_grace_seconds")]
+    pub staging_root_grace_seconds: u64,
+    /// How long a census root that only an unproven Aztec block shows stays acceptable after the
+    /// last read of that block. The node drops the blocks of an epoch that is never proven, and a
+    /// registration in one must not stay a valid root for good.
+    #[serde(default = "default_staging_unproven_root_ttl_seconds")]
+    pub staging_unproven_root_ttl_seconds: u64,
+    /// Release staged ciphertexts that no accepted input uses once their attestation has expired,
+    /// instead of keeping them until their round ends. Off by default. The release trusts that the
+    /// logs the ingest read cover the proven block whose timestamp it compares with the expiry,
+    /// which holds for `AZTEC_NODE_URL` naming ONE node you operate (or sticky routing to one), and
+    /// is not verified for a load-balanced public provider. Before turning it on, check on that node
+    /// that `node_getPublicLogsByTags` with `toBlock = proven + 1` covers the proven tip, also while
+    /// the node syncs. Off, the per-round quota is what bounds the bytes of one round.
+    #[serde(default)]
+    pub staging_release_expired: bool,
+    /// With `STAGING_RELEASE_EXPIRED`: how long after its attestation expired a staged ciphertext that no accepted input uses is
+    /// kept, counted on the clock of the newest proven Aztec block the ingest read through. The
+    /// clock comes from calls that a load-balanced `AZTEC_NODE_URL` can answer from backends at
+    /// different heights, so a backend that lags on the logs must not be able to hide an accepted
+    /// input behind an expiry: this margin is the lag it takes to be hidden. 0 releases at once.
+    #[serde(default = "default_staging_release_margin_seconds")]
+    pub staging_release_margin_seconds: u64,
+    /// Staging passes verified per minute across all rounds. A verification (`bb verify`) takes a
+    /// processor for a moment and needs only public data to force, so it is rationed before it runs.
+    #[serde(default = "default_staging_verify_per_minute")]
+    pub staging_verify_per_minute: u32,
+    /// Staging passes verified per minute for one round, so a flood aimed at one round leaves the
+    /// others their share of `STAGING_VERIFY_PER_MINUTE`.
+    #[serde(default = "default_staging_verify_per_round_per_minute")]
+    pub staging_verify_per_round_per_minute: u32,
 }
 
 impl Config {
@@ -219,6 +266,13 @@ impl Config {
     /// from L1.
     pub fn is_aztec_votes(&self) -> bool {
         self.program_kind == ProgramKind::AztecVotes
+    }
+
+    /// Whether this instance stages ciphertexts of rounds that accept mock documents:
+    /// `STAGING_ALLOW_MOCK_ROUNDS`, which is on by default only on a local chain.
+    pub fn staging_allows_mock_rounds(&self) -> bool {
+        self.staging_allow_mock_rounds
+            .unwrap_or_else(|| self.is_local_chain())
     }
 
     /// The `CrispAztec` contract address of an Aztec instance. `from_env` refuses a missing or
@@ -261,6 +315,21 @@ impl Config {
         if self.aztec_attestation_ttl_seconds == 0 {
             return Err(invalid(
                 "AZTEC_ATTESTATION_TTL_SECONDS must be greater than zero",
+            ));
+        }
+        if !(1..=100).contains(&self.staging_round_share_percent) {
+            return Err(invalid(
+                "STAGING_ROUND_SHARE_PERCENT must be between 1 and 100",
+            ));
+        }
+        if self.staging_unproven_root_ttl_seconds == 0 {
+            return Err(invalid(
+                "STAGING_UNPROVEN_ROOT_TTL_SECONDS must be greater than zero",
+            ));
+        }
+        if self.staging_verify_per_minute == 0 || self.staging_verify_per_round_per_minute == 0 {
+            return Err(invalid(
+                "STAGING_VERIFY_PER_MINUTE and STAGING_VERIFY_PER_ROUND_PER_MINUTE must be greater than zero",
             ));
         }
         Ok(())
@@ -578,6 +647,30 @@ const fn default_staging_max_requests_per_slot() -> u32 {
     16
 }
 
+const fn default_staging_round_share_percent() -> u8 {
+    10
+}
+
+pub(crate) const fn default_staging_root_grace_seconds() -> u64 {
+    180
+}
+
+pub(crate) const fn default_staging_unproven_root_ttl_seconds() -> u64 {
+    300
+}
+
+pub(crate) const fn default_staging_release_margin_seconds() -> u64 {
+    3_600
+}
+
+pub(crate) const fn default_staging_verify_per_minute() -> u32 {
+    600
+}
+
+pub(crate) const fn default_staging_verify_per_round_per_minute() -> u32 {
+    240
+}
+
 fn default_bb_binary_path() -> String {
     "bb".to_owned()
 }
@@ -849,5 +942,78 @@ mod tests {
         assert!(valid.is_aztec());
         assert_eq!(valid.staging_max_requests_per_slot, 16);
         assert_eq!(valid.bb_binary_path, "bb");
+    }
+
+    #[test]
+    fn staging_abuse_limits_have_defaults_and_refuse_values_that_disable_them() {
+        let contract = format!("0x{}", "ab".repeat(32));
+        let aztec = |extra: serde_json::Value| {
+            let mut program = serde_json::json!({
+                "program_kind": "aztec",
+                "aztec_node_url": "http://127.0.0.1:8080",
+                "aztec_contract_address": contract,
+                "staging_pass_vk_path": "staging_pass.vk",
+            });
+            program
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            config_with(program)
+        };
+
+        let defaults = aztec(serde_json::json!({}));
+        assert!(defaults.validate_program().is_ok());
+        assert_eq!(defaults.staging_round_share_percent, 10);
+        assert_eq!(defaults.staging_root_grace_seconds, 180);
+        assert_eq!(defaults.staging_unproven_root_ttl_seconds, 300);
+        assert_eq!(defaults.staging_release_margin_seconds, 3_600);
+        // Expired staged bytes are kept until their round ends unless the operator asks otherwise.
+        assert!(!defaults.staging_release_expired);
+        assert!(
+            aztec(serde_json::json!({ "staging_release_expired": true })).staging_release_expired
+        );
+        assert_eq!(defaults.staging_verify_per_minute, 600);
+        assert_eq!(defaults.staging_verify_per_round_per_minute, 240);
+
+        for invalid in [
+            serde_json::json!({ "staging_round_share_percent": 0 }),
+            serde_json::json!({ "staging_round_share_percent": 101 }),
+            serde_json::json!({ "staging_unproven_root_ttl_seconds": 0 }),
+            serde_json::json!({ "staging_verify_per_minute": 0 }),
+            serde_json::json!({ "staging_verify_per_round_per_minute": 0 }),
+        ] {
+            assert!(aztec(invalid).validate_program().is_err());
+        }
+        // No margin is allowed: staged bytes are then released as soon as the proven chain passes them.
+        assert!(
+            aztec(serde_json::json!({ "staging_release_margin_seconds": 0 }))
+                .validate_program()
+                .is_ok()
+        );
+        // No grace is allowed: only the newest root then passes.
+        assert!(
+            aztec(serde_json::json!({ "staging_root_grace_seconds": 0 }))
+                .validate_program()
+                .is_ok()
+        );
+    }
+
+    /// A round that accepts mock documents is staged for on a local chain, and elsewhere only when
+    /// the operator says so.
+    #[test]
+    fn mock_rounds_are_staged_for_only_on_a_local_chain_unless_enabled() {
+        let on = |chain_id: u64, setting: Option<bool>| {
+            let mut program = serde_json::json!({ "chain_id": chain_id });
+            if let Some(allow) = setting {
+                program["staging_allow_mock_rounds"] = serde_json::json!(allow);
+            }
+            config_with(program).staging_allows_mock_rounds()
+        };
+
+        assert!(on(31_337, None));
+        assert!(!on(1, None));
+        assert!(!on(11_155_111, None));
+        assert!(on(11_155_111, Some(true)));
+        assert!(!on(31_337, Some(false)));
     }
 }

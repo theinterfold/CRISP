@@ -62,6 +62,14 @@ The CRISP server runs Aztec rounds with `PROGRAM_KIND=aztec`. One instance serve
 | `AZTEC_START_BLOCK`             | First Aztec block scanned for inputs. Unset scans from the first block.                                   |
 | `STAGING_PASS_VK_PATH`          | Verification key of the staging pass circuit (`extensions/core/circuits/staging_pass/compiled/staging_pass.vk`). Required. |
 | `STAGING_MAX_REQUESTS_PER_SLOT` | Staging passes one slot key may use per round: its ciphertext stagings, votes and masks together. Default 16. |
+| `STAGING_ALLOW_MOCK_ROUNDS`     | Stage for rounds requested with `allowMockDocuments`. Default: only on a local chain (31337, 1337). A mock round's census is free to fill, so a public server leaves this off; a testnet server that serves mock rounds sets it to `true`. |
+| `STAGING_ROUND_SHARE_PERCENT`   | The share of `DATA_AVAILABILITY_MAX_PENDING_BYTES` one round may fill with staged bytes, 1 to 100. Default 10. A round is also capped by its registrations times `STAGING_MAX_REQUESTS_PER_SLOT` times 1 MiB. |
+| `STAGING_ROOT_GRACE_SECONDS`    | How long a census root stays acceptable after a newer one was first seen. Default 180; it must cover the time to prove a pass in the slowest client. 0 accepts only the newest root. |
+| `STAGING_UNPROVEN_ROOT_TTL_SECONDS` | How long a root that only an unproven Aztec block shows stays acceptable after the last read that confirmed it. Default 300. |
+| `STAGING_RELEASE_EXPIRED`       | Release uncast staged ciphertexts once their attestation expired, before their round ends. Default `false`: they stay until round cleanup, and the per-round quota bounds one round. Turn it on only with `AZTEC_NODE_URL` naming one node you operate (see Risks). |
+| `STAGING_RELEASE_MARGIN_SECONDS` | With `STAGING_RELEASE_EXPIRED`: how long past its attestation's expiry an uncast staged ciphertext is kept, on the clock of the newest proven Aztec block the ingest read through. Default 3600. 0 releases at once. |
+| `STAGING_VERIFY_PER_MINUTE`     | Staging passes verified per minute across all rounds. Default 600. Passes over the limit get 429 and are not spent. |
+| `STAGING_VERIFY_PER_ROUND_PER_MINUTE` | The same for one round, so a flood aimed at one round leaves the others their share. Default 240. |
 | `BB_BINARY_PATH`                | The Barretenberg CLI that verifies passes, `bb` 6.0.0 exactly (checked at startup). Default `bb` on the `PATH`; the Docker image ships it. |
 | `BB_CRS_PATH`                   | `bb`'s reference-string directory. Unset: `~/.bb-crs`, which `bb` fills from the internet on first use. The Docker image ships it. |
 | `PRIVATE_KEY`                   | Signs the attestations. The Aztec contract must be deployed with its public key (`GET /voting/remote-input/config`). |
@@ -109,10 +117,32 @@ neither slot nor key. Its public inputs are `census_root`, `round_id`, `request_
 be replayed for other bytes), `max_requests` and a one-time `tag` of the slot public key and a counter `k < max_requests`. Every
 staging, vote or mask, spends one tag; a mask is staged with the masker's own slot's pass.
 
-The server checks the public inputs, `max_requests`, a known `census_root` and a fresh `tag`, then the proof (`bb verify`). A tag
-stays spent when the request is refused for what the caller sent. Census roots come from the `MEMBER_REGISTERED` logs: a pass naming
-a root registered within the last seconds may be refused (`names a census root this round has not had`) and should be retried.
+The server checks the public inputs, `max_requests`, an acceptable `census_root` and a fresh `tag`, then the proof (`bb verify`). A
+tag stays spent when the request is refused for what the caller sent. Census roots come from the `MEMBER_REGISTERED` logs.
 Tags are unlinkable to slots only while the slot public key stays unpublished; the pass limits a key, not a person.
+
+What a client does with a refusal (`stageWithNextPass`, used by `buildCast` for both circuits) depends on whether the pass was spent:
+
+| Refusal (`POST /voting/remote-input`) | Status | Spent? | The client |
+| --- | --- | --- | --- |
+| `The staging pass names a census root this round has not had` | 400 | no | **Resends the same pass** every 5 s for 3 minutes: the server has not read that registration yet. |
+| `The staging pass names a census root this round has superseded; prove against the newest census` | 400 | no | **Re-proves** the pass against a fresh census (`refreshStagingCensus`) with the **same counter**, at most 3 times; the ballot is not rebuilt. |
+| `The staging pass was already used` | 400 | yes | **Re-proves** with the **next counter**. |
+| `This round is receiving too many staging passes, try again shortly` or `The server is checking too many staging passes, try again shortly` | 429 | no | **Resends the same pass** after a pause of 5 s that doubles to 60 s, for 5 minutes; no new counter. |
+| Any other (`...proof is invalid`, `...not made for this request`, ...) | 400 | the caller's | Reports it. |
+
+**Which roots are accepted.** The root a pass names says how large the sender's census was, so a sender with a stale view, or one
+that stages right after registering, would stand out from the others by the root it names. The server therefore accepts the round's
+newest root, and an older one only for `STAGING_ROOT_GRACE_SECONDS` after it first saw a newer one (an honest sender that proved
+against the previous root while another member registered still passes). The history of a round the server reads for the first time,
+for instance after a restart, is not accepted: only its newest root is. Roots that only unproven Aztec blocks show are kept apart,
+lapse after `STAGING_UNPROVEN_ROOT_TTL_SECONDS` without a read that confirms them, and become permanent once a proven block shows
+them. Clients must prove against the newest census, and a client that stages for a small census still tells the server that the
+census is small.
+
+**Rationing.** A junk proof of the right length costs one `bb verify` and needs only public data, so verifications are counted
+before they run: `STAGING_VERIFY_PER_MINUTE` overall and `STAGING_VERIFY_PER_ROUND_PER_MINUTE` per round. A request over a limit
+gets 429, spends nothing and can be sent again. Rounds that accept mock documents are refused (`STAGING_ALLOW_MOCK_ROUNDS`).
 
 The `INPUT_COMMITTED` log layout is in `contracts/README.md`; its first field is the tag and must stay the literal `1`. The ingest
 is built with `INTERFOLD_ADDRESS` and maps each log's 96-bit `round_id` to the full `e3Id`.
@@ -120,7 +150,22 @@ is built with `INTERFOLD_ADDRESS` and maps each log's 96-bit `round_id` to the f
 ### Risks to know
 
 - **Staged bytes are not ballot-backed**: a registered slot can stage up to `STAGING_MAX_REQUESTS_PER_SLOT` ciphertexts that are
-  never cast; they stay until the round ends. `DATA_AVAILABILITY_MAX_PENDING_BYTES` and the per-caller rate limit bound the total.
+  never cast. They are bounded by `DATA_AVAILABILITY_MAX_PENDING_BYTES` overall and `STAGING_ROUND_SHARE_PERCENT` of it per
+  round (and no more than the round's registrations could stage), and with `STAGING_RELEASE_EXPIRED` on also by time: bytes whose
+  attestation expired before the newest proven Aztec block, and that no accepted input uses, are released by the ingest loop; the
+  rest, and all of them by default, stay until the round ends. The
+  server keeps running byte counters, so a request reads two numbers rather than the store. Accounts can still request rounds
+  directly on Interfold, and each costs a registration per staged key: the program contracts, not the server, decide who may open
+  a round, and a server that does not trust that sets `STAGING_ALLOW_MOCK_ROUNDS=false` (the default off a local chain).
+- **Releasing expired staged bytes is opt-in** (`STAGING_RELEASE_EXPIRED`, default off). The release deletes bytes on the strength
+  of the timestamp of the newest proven Aztec block, and is safe only if the logs the ingest read cover that block. The ingest reads
+  the proven tip, the logs and that timestamp in separate calls, and a load-balanced `AZTEC_NODE_URL` (a public provider) can answer
+  them from backends at different heights, so coverage is not guaranteed there. The sweep has defences (the clock of a page is for
+  the block its logs were asked up to, a pass counts as read only through the oldest page, the clock never goes backward, and bytes
+  stay `STAGING_RELEASE_MARGIN_SECONDS` past their expiry), but none of them proves coverage. Turn it on only with `AZTEC_NODE_URL`
+  naming one node you operate, or sticky routing to one, and after checking on it that `node_getPublicLogsByTags` with
+  `toBlock = proven + 1` returns the logs through the proven tip (`node_getChainTips`), also while the node syncs. Off, staged bytes
+  stay until their round ends and `STAGING_ROUND_SHARE_PERCENT` bounds what one round can hold.
 - **One signer.** The attestation key is the server's `PRIVATE_KEY`. Rotating it requires a new Aztec deployment, and two servers
   cannot both serve one Aztec round.
 - **Chain clocks.** `expires_at` is compared with the Aztec block time, which lags the wall clock on an idle chain; the server uses
@@ -131,4 +176,8 @@ is built with `INTERFOLD_ADDRESS` and maps each log's 96-bit `round_id` to the f
 ```sh
 cargo test -p crisp-remote-input -p crisp-aztec-ingest
 cargo test -p crisp
+scripts/check-staging-pass-artifacts.sh   # needs nargo 1.0.0-rc.3 and bb 6.0.0; CI runs it
 ```
+
+The check rebuilds both staging pass circuits and fails when `compiled/*.vk` or the bytecode and ABI of `compiled/*.json` differ
+from what the source produces (nargo's `hash` field depends on the build environment and is ignored).

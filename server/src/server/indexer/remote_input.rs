@@ -70,6 +70,16 @@ fn round_params(custom_params: &[u8]) -> eyre::Result<CustomParams> {
     })
 }
 
+/// Whether a round of `PROGRAM_KIND=aztec` was requested with `allowMockDocuments`: it then takes
+/// registrations that carry no real passport, so anyone can build its census for free. The remote
+/// contract enforces the flag; the server reads it to decide whether to spend storage on the round.
+pub(in crate::server) fn allows_mock_documents(custom_params: &[u8]) -> eyre::Result<bool> {
+    let (_, _, _, allow_mock_documents, ..) =
+        <RemoteCustomParams as SolType>::abi_decode_params(custom_params)
+            .context("Failed to decode custom params from E3 event")?;
+    Ok(allow_mock_documents)
+}
+
 /// The custom parameters of a votes round (`PROGRAM_KIND=aztec-votes`) are `CRISPProgram`'s seven
 /// flat words: `abi.encode(token, minVotingPower, numOptions, creditMode, credits, censusMode,
 /// requestedDivisor)`. The L1 program accepts only CUSTOM credits with the ONCHAIN census.
@@ -357,6 +367,9 @@ struct Ingested {
     stored: usize,
     /// The first input the server cannot store because it holds no bytes for it.
     missing: Option<(u64, B256)>,
+    /// The clock of the proven block the last page was read through: every input committed in a
+    /// block stamped at or before it is stored or `missing`.
+    read_through: Option<u64>,
 }
 
 /// Store the inputs the remote chain accepted for a round, with the bytes this server staged.
@@ -383,9 +396,21 @@ where
         .map_err(|error| eyre!("Could not read the ingest cursor at '{cursor_key}': {error}"))?;
     let mut repo = CrispE3Repository::new(store.clone(), e3_id);
     let mut outcome = Ingested::default();
+    let mut first_page = true;
 
     loop {
         let page = source.fetch_inputs(e3_value, cursor.as_deref()).await?;
+        // A pass has read the chain through the oldest block any of its pages read: a page served by
+        // a backend that lags can end the pass before logs that a later page would have shown.
+        outcome.read_through = if first_page {
+            page.proven_timestamp
+        } else {
+            outcome
+                .read_through
+                .zip(page.proven_timestamp)
+                .map(|(held, page)| held.min(page))
+        };
+        first_page = false;
         let mut last_stored: Option<&str> = None;
         for input in &page.inputs {
             let Some(ciphertext) = staged(input)? else {
@@ -436,9 +461,17 @@ async fn ingest_round<S: DataStore>(
         .await?;
     let params = decode_bfv_params_arc(&e3.e3_params)?;
     ingest_inputs(store, e3_id, &params, source, |input| {
-        availability
+        let bytes = availability
             .remote_object(e3_value, input.ciphertext_hash)
-            .map_err(report)
+            .map_err(report)?;
+        if bytes.is_some() {
+            // The remote chain accepted this input, so its bytes no longer depend on the
+            // attestation that was signed for them.
+            availability
+                .keep_remote_object(e3_value, input.ciphertext_hash)
+                .map_err(report)?;
+        }
+        Ok(bytes)
     })
     .await
 }
@@ -485,6 +518,7 @@ pub(super) async fn run_ingest<S: DataStore>(
     let mut last_compute = HashMap::<String, Instant>::new();
     let mut reported_missing = HashMap::<String, (u64, B256)>::new();
     let mut last_liveness = HashMap::<String, Instant>::new();
+    let mut release_clock = ReleaseClock::default();
     let interfold =
         InterfoldContractFactory::create_read(&CONFIG.http_rpc_url, &CONFIG.interfold_address)
             .await?;
@@ -539,9 +573,28 @@ pub(super) async fn run_ingest<S: DataStore>(
             }
 
             match ingest_round(&e3_id, store.clone(), &availability, source.as_ref()).await {
-                Ok(Ingested { stored, missing }) => {
+                Ok(Ingested {
+                    stored,
+                    missing,
+                    read_through,
+                }) => {
                     if stored > 0 {
                         info!("[e3_id={e3_id}] Ingested {stored} remote input(s)");
+                    }
+                    // The inputs are stored up to the block the ingest read through, so bytes whose
+                    // attestation expired (and the release margin) before it can never be needed.
+                    // A read that is behind one already seen came from a lagging backend: skip it.
+                    let clock = read_through
+                        .filter(|_| availability.releases_expired())
+                        .and_then(|read| release_clock.observe(read));
+                    if read_through.is_some() && availability.releases_expired() && clock.is_none()
+                    {
+                        warn!(
+                            "[e3_id={e3_id}] The proven Aztec clock went backward; not releasing staged inputs on this pass"
+                        );
+                    }
+                    if let (None, Some(clock)) = (&missing, clock) {
+                        release_expired(&e3_id, clock, &availability);
                     }
                     match missing {
                         Some(missing) if reported_missing.get(&e3_id) != Some(&missing) => {
@@ -589,6 +642,44 @@ fn release_staged(e3_id: &str, availability: &AvailabilityService) {
         Ok(0) => {}
         Ok(released) => info!("[e3_id={e3_id}] Released {released} staged input(s)"),
         Err(error) => warn!("[e3_id={e3_id}] Could not release staged inputs: {error:#}"),
+    }
+}
+
+/// The newest proven-block clock the ingest has read through, so that the release of staged bytes
+/// never runs on a clock older than one already seen.
+///
+/// The proven tip and the logs come from separate calls, and a load-balanced node can answer them
+/// from backends at different heights. A page whose clock is below the highest seen shows such a
+/// lagging backend: its logs may be missing inputs the earlier read had, so the sweep skips that pass.
+#[derive(Default)]
+struct ReleaseClock {
+    highest: u64,
+}
+
+impl ReleaseClock {
+    /// Record a clock the ingest read through, and give it back only when it is not behind the
+    /// highest seen: the clock to release against.
+    fn observe(&mut self, clock: u64) -> Option<u64> {
+        if clock < self.highest {
+            return None;
+        }
+        self.highest = clock;
+        Some(clock)
+    }
+}
+
+/// Staged bytes whose attestation expired before the proven tip and that no accepted input uses
+/// can never be cast, and would otherwise take storage until the round ends.
+fn release_expired(e3_id: &str, proven_clock: u64, availability: &AvailabilityService) {
+    let Ok(e3_value) = e3_id_to_u256(e3_id) else {
+        return;
+    };
+    match availability.release_expired_remote_objects(e3_value, proven_clock) {
+        Ok(0) => {}
+        Ok(released) => {
+            info!("[e3_id={e3_id}] Released {released} staged input(s) that were never cast")
+        }
+        Err(error) => warn!("[e3_id={e3_id}] Could not release expired staged inputs: {error:#}"),
     }
 }
 
@@ -656,6 +747,25 @@ mod tests {
         let old = (U256::from(4), U256::from(10), U256::from(18), true).abi_encode_params();
         assert!(round_params(&old).is_err());
         assert!(round_params(&[0u8; 31]).is_err());
+    }
+
+    #[test]
+    fn the_mock_document_flag_is_the_fourth_word_of_a_remote_round() {
+        let with = |allow: bool| {
+            <RemoteCustomParams as SolType>::abi_encode_params(&(
+                U256::from(4),
+                U256::from(10),
+                U256::from(18),
+                allow,
+                0u8,
+                Vec::<String>::new(),
+                U256::ZERO,
+            ))
+        };
+
+        assert!(allows_mock_documents(&with(true)).unwrap());
+        assert!(!allows_mock_documents(&with(false)).unwrap());
+        assert!(allows_mock_documents(&[0u8; 31]).is_err());
     }
 
     #[test]
@@ -739,6 +849,8 @@ mod tests {
         inputs: Vec<RemoteInput>,
         page_size: usize,
         requested_after: Mutex<Vec<Option<String>>>,
+        /// The clock each page reports, by the order the pages are served; the last one repeats.
+        clocks: Vec<Option<u64>>,
     }
 
     impl Pages {
@@ -758,6 +870,7 @@ mod tests {
                 inputs,
                 page_size,
                 requested_after: Mutex::new(Vec::new()),
+                clocks: Vec::new(),
             }
         }
     }
@@ -781,10 +894,17 @@ mod tests {
                 .take(self.page_size)
                 .cloned()
                 .collect();
+            let served = self.requested_after.lock().unwrap().len() as u64;
             Ok(InputPage {
                 scanned_to: page.last().map(|input| input.cursor.clone()),
                 more: page.len() == self.page_size,
                 inputs: page,
+                proven_timestamp: self
+                    .clocks
+                    .get(served as usize - 1)
+                    .or(self.clocks.last())
+                    .copied()
+                    .flatten(),
             })
         }
 
@@ -835,7 +955,8 @@ mod tests {
             outcome,
             Ingested {
                 stored: 5,
-                missing: None
+                missing: None,
+                read_through: None
             }
         );
         let snapshot = repo.get_input_snapshot().await.unwrap();
@@ -849,6 +970,52 @@ mod tests {
         assert_eq!(snapshot.slots[3], [4u8; 20]);
         // 5 inputs in pages of 2: a third page, short, ends the pass.
         assert_eq!(source.requested_after.lock().unwrap().len(), 3);
+    }
+
+    /// The pass has read the chain through the oldest block any page read: a page from a backend
+    /// that lags can end the pass before logs that a later page would have shown.
+    #[tokio::test]
+    async fn the_pass_reports_the_oldest_clock_of_the_pages_it_read() {
+        let pass = |clocks: Vec<Option<u64>>| async {
+            let store = store();
+            round(&store).await;
+            let mut source = Pages::new(5, 2);
+            source.clocks = clocks;
+            ingest_inputs(store.clone(), "1", &bfv(), &source, staged_all)
+                .await
+                .unwrap()
+                .read_through
+        };
+
+        // Three pages, each at a newer block.
+        assert_eq!(
+            pass(vec![Some(1_000), Some(1_010), Some(1_020)]).await,
+            Some(1_000)
+        );
+        // The middle page came from a backend that lagged: the pass is only as new as it.
+        assert_eq!(
+            pass(vec![Some(1_000), Some(900), Some(1_020)]).await,
+            Some(900)
+        );
+        // A page that cannot say how far it read leaves the pass without a clock.
+        assert_eq!(pass(vec![Some(1_000), None, Some(1_020)]).await, None);
+        assert_eq!(pass(vec![]).await, None);
+    }
+
+    /// The release never runs on a clock older than one already seen.
+    #[test]
+    fn the_release_clock_never_goes_backward() {
+        let mut clock = ReleaseClock::default();
+
+        assert_eq!(clock.observe(1_000), Some(1_000));
+        assert_eq!(clock.observe(1_000), Some(1_000));
+        assert_eq!(clock.observe(1_500), Some(1_500));
+        // A read behind the highest seen is a lagging backend: no release on it, and it does not
+        // lower what later reads are held to.
+        assert_eq!(clock.observe(1_200), None);
+        assert_eq!(clock.observe(1_499), None);
+        assert_eq!(clock.observe(1_500), Some(1_500));
+        assert_eq!(clock.observe(2_000), Some(2_000));
     }
 
     #[tokio::test]
@@ -890,7 +1057,8 @@ mod tests {
             outcome,
             Ingested {
                 stored: 2,
-                missing: Some((2, hole))
+                missing: Some((2, hole)),
+                read_through: None
             }
         );
         assert_eq!(
@@ -907,7 +1075,8 @@ mod tests {
             outcome,
             Ingested {
                 stored: 2,
-                missing: None
+                missing: None,
+                read_through: None
             }
         );
         assert_eq!(
