@@ -121,7 +121,7 @@ impl RoundDirectory for Directory {
     }
 }
 
-/// The settings of the tests: a round budget of 30 Fee Juice, a day of 300, a third kept back, no slack.
+/// The settings of the tests: a round budget of 30 Fee Juice, a day of 300, 30 % of the round kept for registrations, no slack.
 pub(in crate::server) fn settings() -> FeeSettings {
     FeeSettings {
         fpc: U256::from(0x1111),
@@ -1600,13 +1600,16 @@ async fn the_self_check_looks_on_for_a_tree_it_could_not_verify() {
 #[tokio::test(start_paused = true)]
 async fn the_self_check_latches_only_on_two_disagreements_in_a_row() {
     use Pass::{Agree, Disagree, Unread};
-    // The node says 40 leaves in both trees. A pass that `Agree`s finds the server's index at 40 too (and
-    // verifies both trees, which ends the check); `Disagree` finds the census index at 0.
+    // The node says 40 leaves in the census and 3 in the inputs. A pass that `Agree`s finds the server's
+    // index at 40 and 3, which verifies the census and leaves the inputs (below the slack of 8) unverifiable,
+    // so an agreeing pass does not end the check and every step of the script runs; `Disagree` finds the
+    // census index at 0. With both trees large the first agreeing pass would end the check and the steps
+    // after it would never be seen.
     let run = |script: Vec<Pass>| async move {
         let directory = Arc::new(Directory::accepting(tag()));
-        *directory.indexed.lock().unwrap() = (Some(40), Some(40));
+        *directory.indexed.lock().unwrap() = (Some(40), Some(3));
         directory.passes.lock().unwrap().extend(script);
-        let mut service = shared(directory, None, 40, 40);
+        let mut service = shared(directory, None, 40, 3);
         service.settings.index_slack = 8;
         let service = Arc::new(service);
         service
