@@ -116,6 +116,8 @@ is a recorded mock, or whose `imageId()` is not `OPENVM_IMAGE_ID`, and always de
 
 A rerun reuses the program recorded in `deployed_contracts.json` only if its on-chain constructor immutables (verifiers, image id,
 timing, bridge, mock flag, parameter hash) and bound Interfold match what the run requests; otherwise it fails listing the
-differences, and `REDEPLOY=true` deploys a new program. The programs recorded for Sepolia predate the audit fixes (no
-`outputPipelineBudget`, `allowMockDocuments` or `expectedParamsHash` getters), so `pnpm deploy:sepolia` needs `REDEPLOY=true` until
-those records are replaced. On mainnet the deployer must not be the public Hardhat test account.
+differences, and `REDEPLOY=true` deploys a new program. The `CRISPAztecProgram` recorded for Sepolia is the audited one (mock documents
+on, parameter set 4); `CRISPAztecVotesProgram` there still predates the audit fixes (no `outputPipelineBudget`, `allowMockDocuments` or
+`expectedParamsHash` getters). The testnet pair is `CRISPAztecProgram` `0x512499F3e42174771b3De2a0dE73549c854F1400` with `CrispAztec`
+`0x2ce63b8420957081819abd11084d3e6a7be6bed0990dd22e939e4b4f0fcba05b` (ZKPassport domain `poll-testnet.theinterfold.com`, insecure-64 keys,
+mock documents allowed); `poll.theinterfold.com` is reserved for mainnet. On mainnet the deployer must not be the public Hardhat test account.
