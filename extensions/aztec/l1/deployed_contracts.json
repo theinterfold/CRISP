@@ -1,8 +1,8 @@
 {
   "sepolia": {
     "CRISPAztecProgram": {
-      "address": "0xA2b8C15F4CC09ad61Bd10f5C4573A1327a3D2986",
-      "blockNumber": 12268629,
+      "address": "0x512499F3e42174771b3De2a0dE73549c854F1400",
+      "blockNumber": 12342033,
       "constructorArgs": {
         "initialOwner": "0x8837e47c4Bb520ADE83AAB761C3B60679443af1B",
         "openVmVerifier": "0xA3E42546Bc343ef68dd9DB78798D87861BE8e1A5",
@@ -10,9 +10,12 @@
         "dataAvailabilityVerifier": "0x7a692d2417449FC8f232DF368564A6B0A25D0B23",
         "minVotingDuration": "3600",
         "remoteFinalityWindow": "10800",
+        "outputPipelineBudget": "3600",
         "inbox": "0x7cdC32Dd7d008870A95f1837Ffd7229ef676EF8A",
         "outbox": "0xA5A0f7a7BDAf280964a1922A68C83462E5F6E15b",
-        "rollupVersion": "679261766"
+        "rollupVersion": "679261766",
+        "allowMockDocuments": true,
+        "expectedParamsHash": "0x2898f8a9fbc317e2812695161febb2c738bf0548327f4805d0329c6f6bb3a844"
       }
     },
     "CRISPAztecVotesProgram": {
