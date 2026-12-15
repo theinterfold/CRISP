@@ -197,13 +197,15 @@ describe('stageWithNextPass', () => {
     // the last send is at 176 s, its refusal arrives at 179 s and the pause is cut to the 4 s left.
     const { sentAt, result, start } = timed(() => new Error(UNKNOWN_ROOT), 0, 3_000)
     const ended = result.then(
-      () => -1,
-      () => Date.now() - start,
+      () => ({ at: -1, message: '' }),
+      (error: Error) => ({ at: Date.now() - start, message: error.message }),
     )
     await vi.advanceTimersByTimeAsync(10 * 60_000)
     expect(Math.max(...sentAt)).toBe(176_000)
+    const { at, message } = await ended
+    expect(message).toMatch(/has not had/)
     // Without the clamp the pause runs to 184 s.
-    expect(await ended).toBe(183_000)
+    expect(at).toBe(183_000)
   })
 
   it('does not send a pass proved again after its window closed', async () => {

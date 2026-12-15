@@ -230,7 +230,10 @@ export async function deploy(): Promise<void> {
       try {
         return await reused[getter]()
       } catch (error) {
-        if (ethers.isError(error, 'CALL_EXCEPTION') || ethers.isError(error, 'BAD_DATA')) {
+        // Through hardhat-ethers a reverting `eth_call` surfaces as the provider's error (code 3, 'execution reverted'),
+        // not as ethers' CALL_EXCEPTION.
+        const reverted = (error as { code?: unknown }).code === 3 || /revert/i.test(error instanceof Error ? error.message : String(error))
+        if (reverted || ethers.isError(error, 'CALL_EXCEPTION') || ethers.isError(error, 'BAD_DATA')) {
           return 'getter missing: deployed from an older contract'
         }
         throw error
