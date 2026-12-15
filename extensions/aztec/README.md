@@ -80,7 +80,7 @@ The CRISP server runs Aztec rounds with `PROGRAM_KIND=aztec`. One instance serve
 | `FEE_FPC_ADDRESS`               | The `CrispFpc` that pays (32-byte Aztec address). |
 | `FEE_L1_CHAIN_ID`, `FEE_ROLLUP_VERSION` | The L1 chain the Aztec network settles on and its rollup version: 11155111 / 679261766 (testnet), 1 / 2070860440 (mainnet). |
 | `FEE_ROUND_BUDGET_FJ`, `FEE_DAILY_BUDGET_FJ` | Hard budgets of Fee Juice per round and per UTC day, decimal; each must cover one maximal ticket. |
-| `FEE_RESERVED_SHARE_PERCENT`    | The part of a round budget kept for registrations and first ballots. Default 30. |
+| `FEE_RESERVED_SHARE_PERCENT`    | The part of a round budget kept for registrations only. Default 30. Registration tickets are also refused for a document already registered (checked on re-issue); `PROGRAM_KIND=aztec-votes` refuses `FEE_TICKET_KEY`: it cannot issue tickets. |
 | `FEE_MAX_FEE_PER_L2_GAS`, `FEE_MAX_FEE_PER_DA_GAS` | Wei per unit of gas a ticket is counted at. Default: the policy's caps. |
 | `FEE_REISSUES_PER_PASS`, `FEE_REISSUES_PER_IDENTIFIER` | Tickets beyond the first a staging pass tag (default 2) or a ZKPassport document (default 1) may get. |
 | `FEE_INDEX_SLACK`               | Leaves a tree may gain between a ticket's issue and its use, which its gas limits cover. Default 32. |

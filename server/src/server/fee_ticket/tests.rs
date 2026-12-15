@@ -16,6 +16,7 @@ use super::{
 };
 use crate::config::Config;
 use alloy::primitives::Signature;
+use std::sync::atomic::AtomicUsize;
 
 /// The round of the tests: its id is `ROUND_ID`.
 const ROUND: u64 = ROUND_ID;
@@ -31,6 +32,8 @@ pub(in crate::server) struct Directory {
     pub tags: Mutex<HashMap<(U256, B256), TagFacts>>,
     /// What the server's own index holds: the census size and the next input index.
     pub indexed: Mutex<(Option<u32>, Option<u32>)>,
+    /// How many reads of the index fail before they work.
+    pub failing_reads: AtomicUsize,
 }
 
 impl Directory {
@@ -41,6 +44,7 @@ impl Directory {
             allow_mock_documents: false,
             tags: Mutex::default(),
             indexed: Mutex::default(),
+            failing_reads: AtomicUsize::new(0),
         };
         directory.add(tag);
         directory
@@ -82,6 +86,13 @@ impl RoundDirectory for Directory {
     }
 
     async fn indexed_count(&self, tree: Tree, _: U256) -> eyre::Result<Option<u32>> {
+        let failing = self.failing_reads.load(Ordering::Relaxed);
+        if failing > 0 {
+            if failing != usize::MAX {
+                self.failing_reads.store(failing - 1, Ordering::Relaxed);
+            }
+            eyre::bail!("the index is not readable");
+        }
         let indexed = self.indexed.lock().unwrap();
         Ok(match tree {
             Tree::Census => indexed.0,
@@ -391,10 +402,10 @@ async fn a_pass_gets_one_ticket_and_another_only_after_it_expired_unused() {
         "{outstanding}"
     );
     // Expired, so unused: another, and one more, and then no more.
-    let second = ask(expiry).await.unwrap();
+    let second = ask(expiry + 1).await.unwrap();
     let expiry: u64 = second.expires_at.parse().unwrap();
     assert!(expiry > first.expires_at.parse::<u64>().unwrap());
-    let third = ask(expiry).await.unwrap();
+    let third = ask(expiry + 1).await.unwrap();
     let expiry: u64 = third.expires_at.parse().unwrap();
     let fourth = failure(ask(expiry + 1).await);
     assert!(
@@ -657,7 +668,7 @@ async fn a_registration_proof_gets_a_ticket_and_one_more_after_it_expired() {
         again.starts_with("429:") && again.contains("still valid"),
         "{again}"
     );
-    let later = first.expires_at.parse::<u64>().unwrap();
+    let later = first.expires_at.parse::<u64>().unwrap() + 1;
     let second = service
         .issue_at(later, CALLER, &register_body(FIXTURE_ACCOUNT))
         .await
@@ -926,6 +937,12 @@ fn the_issuer_refuses_to_start_half_configured() {
     );
     // It serves Aztec programs only.
     assert!(refused(serde_json::json!({ "program_kind": "crisp" })).contains("PROGRAM_KIND"));
+    // `aztec-votes` keeps its trees another way: the issuer refuses to start with it, naming why.
+    let votes = refused(serde_json::json!({ "program_kind": "aztec-votes" }));
+    assert!(
+        votes.contains("PROGRAM_KIND=aztec") && votes.contains("CrispAztecVotes"),
+        "{votes}"
+    );
 }
 
 /// A budget below one ticket at the policy's ceiling could never issue the dearest ticket.
@@ -1187,14 +1204,14 @@ async fn a_cast_ticket_that_was_used_is_not_issued_again() {
     let expiry: u64 = first.expires_at.parse().unwrap();
 
     // Expired and not used: another.
-    let second = service.issue_at(expiry, CALLER, &body).await.unwrap();
+    let second = service.issue_at(expiry + 1, CALLER, &body).await.unwrap();
     // The second is used: its nullifier is in the tree.
     let spent = ticket::spent_ticket_nullifier(
         service.settings.fpc,
         U256::from_str_radix(&second.ticket_id, 10).unwrap(),
     );
     node.nullifiers.lock().unwrap().insert(spent);
-    let later: u64 = second.expires_at.parse().unwrap();
+    let later: u64 = second.expires_at.parse::<u64>().unwrap() + 1;
     let refused = failure(service.issue_at(later, CALLER, &body).await);
     assert!(
         refused.starts_with("403:") && refused.contains("was used"),
@@ -1216,8 +1233,10 @@ async fn a_cast_ticket_that_was_used_is_not_issued_again() {
     );
 }
 
+/// A registration whose ticket was spent but that did not register (it was included and reverted) gets
+/// its second ticket; a document that did register gets none.
 #[tokio::test]
-async fn a_registration_is_not_ticketed_again_once_its_ticket_or_its_document_is_on_chain() {
+async fn a_registration_is_not_ticketed_again_once_its_document_is_on_chain() {
     let at = FIXTURE_DATE + 100;
     let ticketed = || {
         let directory = Arc::new(Directory {
@@ -1226,7 +1245,8 @@ async fn a_registration_is_not_ticketed_again_once_its_ticket_or_its_document_is
         });
         built(directory, Some(gate(Verdict::Valid, policy())), 0, 0)
     };
-    // The ticket was used.
+    // The ticket was used and the registration reverted: only the ticket's nullifier is on chain, and
+    // the document still has to register.
     let (service, node) = ticketed();
     let first = service
         .issue_at(at, CALLER, &register_body(FIXTURE_ACCOUNT))
@@ -1239,16 +1259,11 @@ async fn a_registration_is_not_ticketed_again_once_its_ticket_or_its_document_is
             service.settings.fpc,
             U256::from_str_radix(&first.ticket_id, 10).unwrap(),
         ));
-    let later = first.expires_at.parse::<u64>().unwrap();
-    let refused = failure(
-        service
-            .issue_at(later, CALLER, &register_body(FIXTURE_ACCOUNT))
-            .await,
-    );
-    assert!(
-        refused.starts_with("403:") && refused.contains("was used"),
-        "{refused}"
-    );
+    let later = first.expires_at.parse::<u64>().unwrap() + 1;
+    service
+        .issue_at(later, CALLER, &register_body(FIXTURE_ACCOUNT))
+        .await
+        .unwrap();
 
     // The document registered, with another ticket or none of ours: the contract would refuse it.
     let (service, node) = ticketed();
@@ -1263,7 +1278,7 @@ async fn a_registration_is_not_ticketed_again_once_its_ticket_or_its_document_is
             CRISP,
             fixture().scoped_nullifier(),
         ));
-    let later = first.expires_at.parse::<u64>().unwrap();
+    let later = first.expires_at.parse::<u64>().unwrap() + 1;
     let refused = failure(
         service
             .issue_at(later, CALLER, &register_body(FIXTURE_ACCOUNT))
@@ -1282,12 +1297,127 @@ async fn a_registration_is_not_ticketed_again_once_its_ticket_or_its_document_is
         .unwrap();
     service
         .issue_at(
-            first.expires_at.parse::<u64>().unwrap(),
+            first.expires_at.parse::<u64>().unwrap() + 1,
             CALLER,
             &register_body(FIXTURE_ACCOUNT),
         )
         .await
         .unwrap();
+}
+
+/// A ticket is spendable until a block is stamped past its expiry, and blocks trail the wall clock: "expired"
+/// by the server's clock is not enough to issue another, and the absence of its nullifier means nothing
+/// until the chain's clock has passed it too.
+#[tokio::test]
+async fn a_second_ticket_waits_for_the_chains_clock_to_pass_the_first_ones_expiry() {
+    let body = cast_body(tag(), &account());
+    let (service, node) = built(Arc::new(Directory::accepting(tag())), None, 0, 0);
+    let first = service.issue_at(NOW, CALLER, &body).await.unwrap();
+    let expiry: u64 = first.expires_at.parse().unwrap();
+
+    // The server's clock is past the expiry, the chain's newest block is not: the ticket may still land.
+    *node.timestamp.lock().unwrap() = Some(expiry - 5);
+    let early = failure(service.issue_at(expiry + 30, CALLER, &body).await);
+    assert!(
+        early.starts_with("429:") && early.contains("still valid"),
+        "{early}"
+    );
+    // At the expiry exactly it is still spendable (the block may be stamped at it).
+    *node.timestamp.lock().unwrap() = Some(expiry);
+    assert!(failure(service.issue_at(expiry + 30, CALLER, &body).await).starts_with("429:"));
+    // A block stamped past it settles that the ticket cannot be used any more.
+    *node.timestamp.lock().unwrap() = Some(expiry + 1);
+    service.issue_at(expiry + 30, CALLER, &body).await.unwrap();
+
+    // A node that cannot tell its clock stops a re-issue (503) and nothing else: a first ticket needs no clock.
+    let (service, node) = built(Arc::new(Directory::accepting(tag())), None, 0, 0);
+    *node.failing_clock.lock().unwrap() = true;
+    let first = service.issue_at(NOW, CALLER, &body).await.unwrap();
+    let down = failure(
+        service
+            .issue_at(first.expires_at.parse::<u64>().unwrap() + 30, CALLER, &body)
+            .await,
+    );
+    assert!(down.starts_with("503:"), "{down}");
+}
+
+/// A read that fails says nothing about the slots: it is retried, and it never suspends the issuance.
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_is_not_a_disagreement() {
+    let build = |failures: usize| {
+        let directory = Arc::new(Directory::accepting(tag()));
+        *directory.indexed.lock().unwrap() = (Some(40), Some(40));
+        directory.failing_reads.store(failures, Ordering::Relaxed);
+        Arc::new(shared(directory, None, 40, 40))
+    };
+    let service = build(1);
+    // One failed read is `Unread`, not a mismatch.
+    let first = service.check_slots(U256::from(ROUND)).await;
+    assert!(matches!(first, Err(SlotCheck::Unread(_))), "{first:?}");
+    assert_eq!(service.check_slots(U256::from(ROUND)).await, Ok(true));
+
+    // The self-check retries after failed reads and then verifies, with the issuance on throughout.
+    let service = build(3);
+    service
+        .clone()
+        .run_self_check(vec![ROUND.to_string()])
+        .await;
+    assert!(!service.degraded.load(Ordering::Relaxed));
+    service
+        .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
+        .await
+        .unwrap();
+
+    // Reads that never work leave it unverified and the issuance on: no restart is needed after the node comes back.
+    let service = build(usize::MAX);
+    service
+        .clone()
+        .run_self_check(vec![ROUND.to_string()])
+        .await;
+    assert!(!service.degraded.load(Ordering::Relaxed));
+
+    // A start with a named round that cannot be read is refused, with a message about the read.
+    let mut named = build(usize::MAX);
+    Arc::get_mut(&mut named).unwrap().settings.selfcheck = Some(U256::from(ROUND));
+    let refusal = named.require_slots_match().await.unwrap_err().to_string();
+    assert!(
+        refusal.contains("could not be read") && !refusal.contains("do not match"),
+        "{refusal}"
+    );
+}
+
+/// A tree whose counts are within the slack verifies nothing: a slot that reads 0 passes it.
+#[tokio::test]
+async fn only_a_tree_with_more_leaves_than_the_slack_verifies_the_slots() {
+    let with = |raw: u32, indexed: u32| {
+        let directory = Arc::new(Directory::accepting(tag()));
+        *directory.indexed.lock().unwrap() = (Some(indexed), Some(indexed));
+        let mut service = shared(directory, None, raw, raw);
+        service.settings.index_slack = 8;
+        service
+    };
+    let round = U256::from(ROUND);
+    // 5 leaves against a slot that reads nothing: no disagreement within the slack, and no evidence either.
+    assert_eq!(with(0, 5).check_slots(round).await, Ok(false));
+    assert_eq!(with(5, 5).check_slots(round).await, Ok(false));
+    assert_eq!(with(8, 8).check_slots(round).await, Ok(false));
+    // More than the slack on both sides, agreeing: verified.
+    assert_eq!(with(9, 9).check_slots(round).await, Ok(true));
+    assert_eq!(with(20, 12).check_slots(round).await, Ok(true));
+    // A slot that reads 0 on a round that has 50 is caught.
+    assert!(matches!(
+        with(0, 50).check_slots(round).await,
+        Err(SlotCheck::Disagree(_))
+    ));
+
+    // The start names a round and demands the evidence.
+    let mut small = with(5, 5);
+    small.settings.selfcheck = Some(round);
+    let refusal = small.require_slots_match().await.unwrap_err().to_string();
+    assert!(refusal.contains("name a round with more"), "{refusal}");
+    let mut enough = with(30, 30);
+    enough.settings.selfcheck = Some(round);
+    enough.require_slots_match().await.unwrap();
 }
 
 #[test]

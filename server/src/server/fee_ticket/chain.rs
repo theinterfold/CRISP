@@ -96,6 +96,11 @@ impl ChainView {
         self.crisp
     }
 
+    /// The timestamp of the node's newest block.
+    pub async fn latest_timestamp(&self) -> eyre::Result<u64> {
+        self.storage.latest_timestamp().await
+    }
+
     /// Whether a siloed nullifier is in the nullifier tree.
     pub async fn nullifier_exists(&self, nullifier: U256) -> eyre::Result<bool> {
         self.storage.nullifier_exists(nullifier).await

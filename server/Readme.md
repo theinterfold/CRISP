@@ -104,7 +104,7 @@ The server exposes several RESTful API endpoints:
   They issue the fee tickets that `CrispFpc` sponsors, against a staging pass tag (cast) or a ZKPassport proof (register). See
   "Fee tickets" below.
 
-## Fee tickets (`CrispFpc`, `PROGRAM_KIND=aztec` or `aztec-votes`)
+## Fee tickets (`CrispFpc`, `PROGRAM_KIND=aztec` only)
 
 An Aztec network without a SponsoredFPC pays for the transactions of a round through `CrispFpc`
 (`../extensions/aztec/contracts/crisp_fpc`), which sponsors any transaction that carries a
@@ -145,8 +145,10 @@ tree's depth (the `lean_insert` stores of new nodes). The limit covers the deare
 `FEE_INDEX_SLACK` leaves (default 32, at least 8: the server refuses to start with less), because others add
 leaves between the issue and the inclusion and a transaction that finds more than the limit covers runs out of gas
 in its public part (it is still paid for, and its ticket is spent). DA gas is `1 200 + 64` per zero bit of the
-census index for a registration, `1 200` for a cast. An empty input tree costs 0.96 M L2 gas, an empty census
-1.6 M, the last leaf of a 65 536-voter round 6.26 M. A test pins the model at census indices 32 767, 32 768, 32 769,
+census index for a registration, `1 200` for a cast. The model for a single index is 0.96 M L2 gas for an empty
+input tree, 1.6 M for an empty census and 6.26 M at the last leaf of a 65 536-voter round, but a ticket covers the
+whole window, so **with the default slack no ticket is below about 2.6 M L2 gas (a cast) or 3.05 M (a
+registration)**: budget with those, not with the empty-tree figures. A test pins the model at census indices 32 767, 32 768, 32 769,
 32 771 and 65 535 and at the extremes of a cast.
 
 **The counts are checked twice.** The index a ticket is sized by is the larger of two counts: the node's
@@ -156,22 +158,31 @@ proven blocks). The slots belong to the deployed contract version and can move w
 slot reads too little and tickets would be sized too small, so: a request is refused with a 503, and an
 `ALERT fee tickets: round <id>` line is logged (the round only, no credential), when the two disagree by more than
 the slack: the census either way, the inputs when the index is *ahead* of the node (the index may lag a whole
-epoch behind it, which is not a disagreement). At startup the server also compares them on a known round: with
-`FEE_SELFCHECK_E3_ID` set the round must have leaves and **the start is refused** if the counts disagree; without
-it a background check takes the newest stored round that has leaves once the index has it (it retries for twenty
-minutes), logs an `ALERT` on a disagreement and suspends the issuance until the server is restarted. Set the
-slots right (`FEE_CENSUS_COUNT_SLOT`, `FEE_INPUT_COUNT_SLOT`) after every redeploy of `CrispAztec`.
+epoch behind it, which is not a disagreement). At startup the server also compares them on a known round, and a
+tree counts as *verifying* the slots only with more than `FEE_INDEX_SLACK` leaves on both sides: a slot that reads
+0, or the wrong thing, would pass a smaller one within the tolerance. So **name a round with more than
+`FEE_INDEX_SLACK` leaves in a tree for `FEE_SELFCHECK_E3_ID`**: the start is then refused if the round cannot be
+read, has too few leaves to verify anything, or the counts disagree. Without it a background check takes the
+newest stored rounds once the index has one that verifies (it retries for twenty minutes), and logs an `ALERT` and
+suspends the issuance until the server is restarted on a *disagreement* only: a read that fails (the node, the
+index) is retried and suspends nothing, and a census that was never read is unread, not empty. Set the slots right
+(`FEE_CENSUS_COUNT_SLOT`, `FEE_INPUT_COUNT_SLOT`) after every redeploy of `CrispAztec`.
 
 **`kind: cast`** (a vote, a re-vote or a mask). The `tag` is the one-time tag of a staging pass this
 server accepted for the round (`POST /voting/remote-input`: the proof verified and the tag was taken). A
 pass proves, without revealing the slot, that its sender holds the key of some registered slot, and a slot key
 has `STAGING_MAX_REQUESTS_PER_SLOT` passes a round, so a tag is a credential that costs a registration. A tag
-gets **one ticket**, and another only when the last one has **expired**, was **not used** (its nullifier, which the
+gets **one ticket**, and another only when the last one has **expired** (see below), was **not used** (its nullifier, which the
 ledger keeps, is not in the node's nullifier tree) and the input it staged is **not committed**
 (`FEE_REISSUES_PER_PASS`, default 2, at most). "Committed" is what the server's ingest has read:
 it follows the proven blocks of the node, so it lags a cast by an epoch. The round must still take inputs, and
 a round that accepts mock documents gets cast tickets only with `FEE_ALLOW_MOCK_DOCUMENTS=true` and never on
 Ethereum mainnet (the census of such a round is free, so its passes prove nothing about a person).
+
+"Expired" is judged by the chain's clock as well as the server's: a ticket is spendable until a block is stamped
+past its `expires_at`, and blocks trail the wall clock, so the server asks the node for its newest block's
+timestamp (`node_getBlock`) and treats the absence of a nullifier as conclusive only once that is past the expiry;
+before it the answer is 429 "still valid". A re-issue therefore needs a node that serves `node_getBlock`.
 
 **`kind: register`** (`PROGRAM_KIND=aztec` with `FEE_ZKPASSPORT_DOMAIN`). The `proof` is the capsule the
 registration transaction will load: the fields `vk(115) ‖ proof(458) ‖ public inputs(K + 6) ‖
@@ -211,16 +222,18 @@ first, and refuses the first failure with a 403 (a malformed capsule is a 400):
 The registry is read through `AZTEC_NODE_URL` (`node_getPublicStorageAt`) from the newest block: its
 values are `DelayedPublicMutable`s, read as the contract reads them (`pre` before the change's timestamp,
 `post` from it), and cached for a minute (at most 1 024 values: a caller naming roots that do not exist cannot
-grow it). A document gets **one ticket** a round, and one more once it expired and was not used
-(`FEE_REISSUES_PER_IDENTIFIER`, default 1), and not when its uniqueness nullifier (`Poseidon2(UNIQUENESS_NULLIFIER_DOMAIN,
-identifier)` silo'd by `CrispAztec`) is already on chain: the document registered, the contract would refuse it
-and the ticket would pay for nothing. The ticket is counted under the document's scoped nullifier, which is its
+grow it). A document gets **one ticket** a round, and one more once it expired (`FEE_REISSUES_PER_IDENTIFIER`, default 1),
+and not when its uniqueness nullifier (`Poseidon2(UNIQUENESS_NULLIFIER_DOMAIN, identifier)` silo'd by `CrispAztec`)
+is already on chain: the document registered, the contract would refuse it and the ticket would pay for nothing.
+Only that nullifier decides, not whether the first ticket was spent: a registration that was included and reverted
+(it ran out of gas in its public part) spent its ticket without registering, and the document must get its second. The ticket is counted under the document's scoped nullifier, which is its
 identifier for this round and reveals nothing across rounds. The cap is the document's, not the account's: a throwaway account does not renew it.
 
 *What this does not verify.* The contract's minimum circuits release (`zkpassport_version`; the
 registry's enabled releases decide which keys exist); whether the document's nullifier is already
-registered in `CrispAztec` (a document that registered gets its tickets, and its transaction fails at
-the nullifier, which the per-identifier cap bounds); the OPRF key, which only salted identifiers
+registered in `CrispAztec` (the first ticket of a document that registered elsewhere is issued, and its
+transaction fails at the nullifier; the nullifier is checked only when a *second* ticket is asked for, where it
+refuses it); the OPRF key, which only salted identifiers
 carry; and the contract's own domain and validity period, which are configuration here
 (`FEE_ZKPASSPORT_DOMAIN`, `FEE_ZKPASSPORT_VALIDITY_SECONDS`) and must equal the deployment's. The registry is
 read from the newest block while the contract reads it from the transaction's anchor block, so a change
@@ -261,8 +274,11 @@ adding instances to a round.
 **Privacy.** The server logs no account, no caller address, no ticket id, no tag and no proof for these
 routes. The access log holds only the route template (`access_log.rs`), the handlers log nothing per
 request (only failures of the server itself and the spent budgets, without the request), and the ledger stores
-counts under a credential, never a ticket id, so the issuer cannot compute the nullifiers its tickets spend
-and find the transactions it sponsored. A test (`access_log_lines_hold_the_route_and_not_the_caller_or_the_path`)
+counts under a credential and, for the credential's last ticket, the siloed **nullifier** that ticket spends (a
+hash of its id; the ledger never holds an id, an account or an address). The nullifier is what lets the issuer ask
+the chain whether a ticket was used before it issues another, and it means the issuer *can* find the transaction
+that used a given tag's or document's last ticket; it cannot link it to an address or an account, which it does not
+keep. A test (`access_log_lines_hold_the_route_and_not_the_caller_or_the_path`)
 asserts that no line of any log holds the account, tag, ticket id or caller of a request served through the
 real routes. Callers are held in memory only, as a rate-limit bucket (an IPv4 address, or the /64 of an IPv6
 one) for a minute (30 requests a minute, a registration counts three) and in the queue for a verification slot.
@@ -281,7 +297,7 @@ log, or have voters reach them through an **Oblivious HTTP relay** (RFC 9458), w
 server and the request from the relay; that is the mitigation to move to, and the routes take plain JSON
 bodies that fit it.
 
-**Configuration.** The issuer is off, and the routes answer 503, unless `FEE_TICKET_KEY` is set.
+**Configuration.** The issuer is off, and the routes answer 503, unless `FEE_TICKET_KEY` is set. The server **refuses to start** with `FEE_TICKET_KEY` and `PROGRAM_KIND=aztec-votes`: `CrispAztecVotes` keeps its counts in one packed map entry, which the sizing here does not read, and it registers without a proof.
 
 | Variable | |
 | --- | --- |

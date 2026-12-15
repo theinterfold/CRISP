@@ -144,8 +144,8 @@ impl TicketSigner {
     }
 
     /// Sign a fresh ticket of the facts given, with a new random id (the `ticket_id` of `facts` is
-    /// replaced). The server keeps no copy of the id: an issuer that knew it could compute the
-    /// nullifier that the ticket spends and so find the transaction it sponsored.
+    /// replaced). The server keeps no copy of the id, only the siloed nullifier the ticket spends
+    /// (`spent_ticket_nullifier`, in the ledger): enough to ask the chain whether it was used.
     pub fn issue(&self, facts: TicketFacts) -> eyre::Result<IssuedTicket> {
         let facts = TicketFacts {
             ticket_id: random_ticket_id(),

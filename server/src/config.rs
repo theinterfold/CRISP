@@ -264,8 +264,7 @@ pub struct Config {
     /// The most Fee Juice the tickets of one UTC day may cost, across rounds. Required.
     #[serde(default)]
     pub fee_daily_budget_fj: Option<String>,
-    /// The share of a round's budget that masks and re-votes may not use: it is kept for
-    /// registrations alone.
+    /// The share of a round's budget that no cast may use: it is kept for registrations alone.
     #[serde(default = "default_fee_reserved_share_percent")]
     pub fee_reserved_share_percent: u8,
     /// Prices (wei per unit of gas) to count a ticket at, instead of the fee payer's policy's caps.

@@ -68,6 +68,9 @@ pub trait PublicStorage: Send + Sync {
     /// Whether `nullifier` (already siloed by its contract) is in the nullifier tree at the node's
     /// newest block: the transaction that pushed it is included.
     async fn nullifier_exists(&self, nullifier: U256) -> eyre::Result<bool>;
+
+    /// The timestamp of the node's newest block: the clock a transaction's expiry is judged by.
+    async fn latest_timestamp(&self) -> eyre::Result<u64>;
 }
 
 /// `node_getPublicStorageAt` and `node_getNullifierMembershipWitness` of an Aztec node.
@@ -157,6 +160,35 @@ impl PublicStorage for NodeStorage {
         Ok(response
             .get("result")
             .is_some_and(|result| !result.is_null()))
+    }
+
+    async fn latest_timestamp(&self) -> eyre::Result<u64> {
+        let response: Value = self
+            .http
+            .post(&self.url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "node_getBlock",
+                "params": ["latest"],
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(error) = response.get("error") {
+            eyre::bail!("the Aztec node rejected node_getBlock: {error}");
+        }
+        let timestamp = &response["result"]["header"]["globalVariables"]["timestamp"];
+        timestamp
+            .as_str()
+            .and_then(|text| match text.strip_prefix("0x") {
+                Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                None => text.parse().ok(),
+            })
+            .or_else(|| timestamp.as_u64())
+            .ok_or_else(|| eyre::eyre!("the Aztec node answered a block without a timestamp"))
     }
 }
 
@@ -380,6 +412,10 @@ pub(super) mod tests {
         pub reads: Mutex<usize>,
         /// The nullifiers on chain, siloed.
         pub nullifiers: Mutex<std::collections::HashSet<U256>>,
+        /// The newest block's timestamp: far ahead of every test clock unless a test sets it.
+        pub timestamp: Mutex<Option<u64>>,
+        /// Fail the reads of the timestamp.
+        pub failing_clock: Mutex<bool>,
     }
 
     #[async_trait]
@@ -395,6 +431,11 @@ pub(super) mod tests {
 
         async fn nullifier_exists(&self, nullifier: U256) -> eyre::Result<bool> {
             Ok(self.nullifiers.lock().unwrap().contains(&nullifier))
+        }
+
+        async fn latest_timestamp(&self) -> eyre::Result<u64> {
+            eyre::ensure!(!*self.failing_clock.lock().unwrap(), "the node is down");
+            Ok(self.timestamp.lock().unwrap().unwrap_or(u64::MAX))
         }
     }
 

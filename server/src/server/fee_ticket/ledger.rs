@@ -14,7 +14,7 @@
 //!   of a ZKPassport proof (register). A credential gets one ticket; it gets another only when the
 //!   last one has expired (the caller did not use it), and at most `reissues` more;
 //! - the budget of the round, in wei of Fee Juice. A share of it is kept for registrations
-//!   (`priority`): the other tickets (masks, re-votes) are counted against the rest only;
+//!   (`priority`): every other ticket (a cast, whatever it is) is counted against the rest only;
 //! - the budget of the UTC day.
 //!
 //! The ledger holds counts and credentials, never an account, a ticket id or a caller address.
@@ -75,6 +75,10 @@ pub struct Claim {
     pub priority: bool,
     /// Unix seconds now: its UTC day is the day the ticket is counted in.
     pub now: u64,
+    /// The clock a ticket's expiry is judged by: the earlier of now and the timestamp of the chain's
+    /// newest block. A ticket is spendable until a block is stamped past its `expires_at`, so a credential's
+    /// last ticket has lapsed only once this is past it.
+    pub chain_time: u64,
     /// When the ticket expires.
     pub expires_at: u64,
     /// The nullifier (siloed) that the ticket puts in the tree when it is used. Kept, with nothing else
@@ -197,7 +201,7 @@ impl FeeLedger {
                     if last.issued > claim.reissues {
                         return Ok(Err(Refusal::CredentialLimit));
                     }
-                    if claim.now < last.expires_at {
+                    if claim.chain_time <= last.expires_at {
                         return Ok(Err(Refusal::Outstanding));
                     }
                 }
@@ -282,6 +286,7 @@ mod tests {
             daily_budget: 3_000,
             priority: true,
             now: NOW,
+            chain_time: NOW,
             expires_at: NOW + LIFE,
             nullifier: U256::from(0x99),
         }
@@ -298,6 +303,7 @@ mod tests {
         // The ticket is still valid: use it.
         let soon = Claim {
             now: NOW + LIFE - 1,
+            chain_time: NOW + LIFE - 1,
             ..claim(pass(1))
         };
         assert_eq!(ledger.take(soon).unwrap(), Err(Refusal::Outstanding));
@@ -313,6 +319,7 @@ mod tests {
         for round in 1..=2u64 {
             let later = Claim {
                 now: NOW + LIFE * round,
+                chain_time: NOW + LIFE * round + 1,
                 expires_at: NOW + LIFE * (round + 1),
                 ..claim(pass(1))
             };
@@ -320,6 +327,7 @@ mod tests {
         }
         let last = Claim {
             now: NOW + LIFE * 9,
+            chain_time: NOW + LIFE * 9,
             ..claim(pass(1))
         };
         assert_eq!(ledger.take(last).unwrap(), Err(Refusal::CredentialLimit));
@@ -334,6 +342,30 @@ mod tests {
             ..claim(pass(1))
         };
         assert_eq!(ledger.take(other).unwrap(), Ok(()));
+    }
+
+    /// Expiry is judged by the chain's clock too: the server's being past it is not enough.
+    #[test]
+    fn a_ticket_has_lapsed_only_when_the_chain_is_past_its_expiry() {
+        let ledger = ledger();
+        assert_eq!(ledger.take(claim(pass(1))).unwrap(), Ok(()));
+        let asked = |now: u64, chain_time: u64| Claim {
+            now,
+            chain_time,
+            expires_at: now + LIFE,
+            ..claim(pass(1))
+        };
+        // The server's clock is well past the expiry, the chain's newest block is at it or before it.
+        for chain_time in [NOW + LIFE - 10, NOW + LIFE] {
+            assert_eq!(
+                ledger.take(asked(NOW + LIFE + 60, chain_time)).unwrap(),
+                Err(Refusal::Outstanding)
+            );
+        }
+        assert_eq!(
+            ledger.take(asked(NOW + LIFE + 60, NOW + LIFE + 1)).unwrap(),
+            Ok(())
+        );
     }
 
     #[test]

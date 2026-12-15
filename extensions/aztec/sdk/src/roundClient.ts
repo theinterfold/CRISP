@@ -130,7 +130,7 @@ export abstract class RoundClient {
   protected async send(call: ContractFunctionInteraction, capsules?: Capsule[]): Promise<SentTx> {
     let receipt
     try {
-      ;({ receipt } = await call.send({ from: this.session.address, fee: await this.session.nextFee(), capsules }))
+      ;({ receipt } = await call.send({ from: this.session.address, fee: (await this.session.nextFee?.()) ?? this.session.fee, capsules }))
     } finally {
       // The send spends the account's fee ticket, whether or not the transaction succeeded: the next one needs a new one.
       this.session.ticketSpent?.()

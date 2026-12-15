@@ -572,6 +572,15 @@ impl StagingPasses {
         Some(roots.census_size() as u64).filter(|size| *size > 0)
     }
 
+    /// How many registrations the round's census has, `None` while it was never read from the chain
+    /// (as opposed to read and empty).
+    pub(super) fn census_count(&self, e3_id: U256) -> Option<u64> {
+        let round = lock(&self.roots).get(&e3_id).cloned()?;
+        let roots = lock(&round.roots);
+        roots.refreshed_at?;
+        Some(roots.census_size() as u64)
+    }
+
     /// Everything the pass states that is a function of the request and the configuration:
     /// well-formed public inputs, the digest of this request, this round and this limit.
     fn screen(
@@ -814,11 +823,12 @@ impl AvailabilityService {
         let Some(value) = self.staging_tags.get(tag_key(e3_id, tag))? else {
             return Ok(None);
         };
-        // A tag taken before the hash was recorded is known, and not known to be committed.
-        if value.len() != 32 {
+        // A tag taken before the hash was recorded is known, and not known to be committed. A longer value
+        // (an earlier release also recorded the slot) starts with the hash.
+        if value.len() < 32 {
             return Ok(Some(TagState { committed: false }));
         }
-        let content_hash = B256::from_slice(&value);
+        let content_hash = B256::from_slice(&value[..32]);
         let committed = self
             .staging_expiry
             .get(remote_input::staging_key(e3_id, content_hash))?
@@ -829,7 +839,7 @@ impl AvailabilityService {
 
     /// How many registrations the census of the round is known to have, read from the logs of the
     /// remote chain (the unproven tail included) as the staging passes read them, at most every few
-    /// seconds for a round. Zero for a round with none.
+    /// seconds for a round. Zero for a round with none; an error for one that could not be read.
     pub(in crate::server) async fn indexed_census_size(&self, e3_id: U256) -> anyhow::Result<u64> {
         let remote = self
             .remote
@@ -840,7 +850,11 @@ impl AvailabilityService {
             .passes
             .has_root(remote.source.as_ref(), e3_id, U256::ZERO)
             .await?;
-        Ok(remote.passes.census_size(e3_id).unwrap_or(0))
+        // A round whose census was never read is unread, not empty: a read that failed leaves it so,
+        // and a second request within the refresh interval would otherwise see zero.
+        remote.passes.census_count(e3_id).ok_or_else(|| {
+            anyhow::anyhow!("the census of the round has not been read from the node yet")
+        })
     }
 
     /// Drop the tags and census roots of a finished round, and the fee tickets counted against them.

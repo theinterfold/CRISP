@@ -28,8 +28,9 @@
 //!
 //! **Privacy.** The server logs no account, caller address, ticket id, tag or proof for these routes:
 //! the access log names only the route template (`access_log`), the handlers log nothing per request,
-//! and the ledger stores counts under credentials, never the ticket ids it signed, so the issuer cannot
-//! compute the nullifiers its tickets spend. The caller's address is held in memory for the rate window
+//! and the ledger stores, per credential, a count and the siloed nullifier that its last ticket spends
+//! (a hash of the ticket id, which is all that is needed to ask the chain whether it was used), never
+//! the ticket ids it signed, an account or an address. The caller's address is held in memory for the rate window
 //! and nowhere else. The credential reaches the server anyway (it is the point), and with it comes a
 //! trust assumption that `server/Readme.md` states: whoever operates the server, or its reverse
 //! proxy, can join the addresses of registration-ticket and staging requests.
@@ -173,7 +174,7 @@ pub struct FeeSettings {
     /// Budgets, in wei of Fee Juice.
     pub round_budget: u128,
     pub daily_budget: u128,
-    /// The percentage of a round budget that masks and re-votes may not use.
+    /// The percentage of a round budget that no cast may use: it is for registrations.
     pub reserved_percent: u8,
     /// Tickets a pass tag or a document may have after its first, each once the last expired.
     pub reissues_per_pass: u32,
@@ -241,8 +242,9 @@ impl FeeSettings {
             return Ok(None);
         };
         anyhow::ensure!(
-            config.is_aztec(),
-            "FEE_TICKET_KEY needs PROGRAM_KIND=aztec or aztec-votes: the issuer serves Aztec rounds"
+            config.program_kind == crate::config::ProgramKind::Aztec,
+            "FEE_TICKET_KEY needs PROGRAM_KIND=aztec: the issuer sizes tickets by the trees of `CrispAztec`, \
+             which `CrispAztecVotes` (PROGRAM_KIND=aztec-votes) does not keep the same way"
         );
         let ticket_signer: PrivateKeySigner = key
             .trim()
@@ -320,10 +322,6 @@ impl FeeSettings {
         {
             None => None,
             Some(domain) => {
-                anyhow::ensure!(
-                    config.program_kind == crate::config::ProgramKind::Aztec,
-                    "FEE_ZKPASSPORT_DOMAIN needs PROGRAM_KIND=aztec: only that program registers with a ZKPassport proof"
-                );
                 anyhow::ensure!(
                     rollup_version <= u64::from(u32::MAX),
                     "FEE_ROLLUP_VERSION must fit in 4 bytes: it is the chain id of the ZKPassport bind"
@@ -410,7 +408,7 @@ impl FeeSettings {
         self.allow_mock_documents && self.l1_chain_id != 1
     }
 
-    /// The part of the round budget that masks and re-votes may not use.
+    /// The part of the round budget that casts may use: the rest is for registrations.
     fn ordinary_round_budget(&self) -> u128 {
         self.round_budget - self.round_budget / 100 * u128::from(self.reserved_percent)
     }
@@ -517,8 +515,6 @@ pub trait RoundDirectory: Send + Sync {
 pub struct ServerRounds {
     availability: Arc<AvailabilityService>,
     store: AppData,
-    /// Whether this server is `PROGRAM_KIND=aztec-votes`, whose rounds have no registration proof.
-    votes: bool,
     /// Rounds do not change once requested: one read of Interfold serves every ticket, and the
     /// closing of the window.
     rounds: Mutex<HashMap<U256, OpenRound>>,
@@ -559,11 +555,10 @@ impl RefusalCache {
 }
 
 impl ServerRounds {
-    pub fn new(availability: Arc<AvailabilityService>, store: AppData, votes: bool) -> Self {
+    pub fn new(availability: Arc<AvailabilityService>, store: AppData) -> Self {
         Self {
             availability,
             store,
-            votes,
             rounds: Mutex::default(),
             refused: Mutex::new(RefusalCache::new(
                 NEGATIVE_ROUND_TTL,
@@ -615,19 +610,15 @@ impl RoundDirectory for ServerRounds {
                 )
             }
         };
-        let (terms, allow_mock_documents) = if self.votes {
-            (None, false)
-        } else {
-            let rules =
-                indexer::round_rules(&facts.custom_params).map_err(RoundRefusal::Unavailable)?;
-            (
-                Some(RoundTerms {
-                    scope_hash: facts.scope_hash,
-                    rules,
-                }),
-                rules.allow_mock_documents,
-            )
-        };
+        let rules =
+            indexer::round_rules(&facts.custom_params).map_err(RoundRefusal::Unavailable)?;
+        let (terms, allow_mock_documents) = (
+            Some(RoundTerms {
+                scope_hash: facts.scope_hash,
+                rules,
+            }),
+            rules.allow_mock_documents,
+        );
         let round = OpenRound {
             input_end: facts.input_end,
             terms,
@@ -824,11 +815,7 @@ impl FeeTicketService {
             settings,
             signer,
             ledger,
-            Arc::new(ServerRounds::new(
-                availability,
-                store,
-                config.is_aztec_votes(),
-            )),
+            Arc::new(ServerRounds::new(availability, store)),
             chain,
             passport,
         );
@@ -998,7 +985,9 @@ impl FeeTicketService {
 
         // A second ticket is for a transaction that did not happen: not one whose ticket was used, and
         // not a registration of a document that is registered already.
-        self.ensure_unused(e3_id, credential, document, now).await?;
+        let clock = self.expiry_clock(e3_id, credential, now).await?;
+        self.ensure_unused(e3_id, credential, document, clock)
+            .await?;
 
         // Signed before it is counted: a ticket that fails to sign costs nothing, and one that is
         // counted always has a signature to send.
@@ -1019,7 +1008,7 @@ impl FeeTicketService {
                 FeeError::Unavailable("The ticket could not be signed".to_owned())
             })?;
         let nullifier = ticket::spent_ticket_nullifier(self.settings.fpc, issued.ticket_id);
-        let claim = self.claim(
+        let mut claim = self.claim(
             e3_id,
             credential,
             (reissues, priority),
@@ -1027,6 +1016,7 @@ impl FeeTicketService {
             &sizing,
             nullifier,
         );
+        claim.chain_time = clock;
         let taken = self.ledger.take(claim).map_err(|error| {
             log::error!("Fee tickets: the ledger could not be written: {error}");
             FeeError::Unavailable("The ticket ledger is unavailable".to_owned())
@@ -1124,81 +1114,117 @@ impl FeeTicketService {
         Ok(raw.max(indexed))
     }
 
-    /// Refuse a second ticket for a transaction that happened: the credential's last ticket is spent
-    /// (its nullifier is in the tree), or, for a document, it registered already (the contract's
-    /// uniqueness nullifier is there, so the contract would refuse it and the ticket would pay for
-    /// nothing). Asked only of a credential that has a ticket already and whose last one expired:
-    /// before that the ledger refuses it anyway.
+    /// The clock the expiry of a credential's last ticket is judged by: the earlier of the server's
+    /// and the chain's. A ticket stays spendable until a block is stamped past its `expires_at`, and a
+    /// block's timestamp trails the wall clock by up to a slot, so "expired" by the server's clock alone
+    /// is not yet "can no longer be used". Only a credential that has a ticket asks the node.
+    async fn expiry_clock(
+        &self,
+        e3_id: U256,
+        credential: Credential,
+        now: u64,
+    ) -> Result<u64, FeeError> {
+        let held = self.ledger.last(e3_id, credential).map_err(|error| {
+            log::error!("Fee tickets: the ledger could not be read: {error}");
+            FeeError::Unavailable("The ticket ledger is unavailable".to_owned())
+        })?;
+        if held.is_none() {
+            return Ok(now);
+        }
+        let block = self.chain.latest_timestamp().await.map_err(|error| {
+            log::error!("Fee tickets: the chain's clock could not be read: {error:#}");
+            FeeError::Unavailable("The Aztec network cannot be read right now".to_owned())
+        })?;
+        Ok(now.min(block))
+    }
+
+    /// Refuse a second ticket for a transaction that happened. For a pass, the last ticket is spent
+    /// (its nullifier is in the tree). For a document, it registered already: the contract's uniqueness
+    /// nullifier is there, so the contract would refuse it and the ticket would pay for nothing. A
+    /// document's last *ticket* being spent says nothing: a registration that was included and reverted
+    /// spent its ticket without registering, and must get another.
+    ///
+    /// Asked only of a credential that has a ticket and whose last one has lapsed on the chain's clock
+    /// (`clock`, from `expiry_clock`): before that the ledger refuses it as outstanding anyway.
     async fn ensure_unused(
         &self,
         e3_id: U256,
         credential: Credential,
         document: Option<U256>,
-        now: u64,
+        clock: u64,
     ) -> Result<(), FeeError> {
         let held = self.ledger.last(e3_id, credential).map_err(|error| {
             log::error!("Fee tickets: the ledger could not be read: {error}");
             FeeError::Unavailable("The ticket ledger is unavailable".to_owned())
         })?;
-        let Some(last) = held.filter(|last| now >= last.expires_at) else {
+        let Some(last) = held.filter(|last| clock > last.expires_at) else {
             return Ok(());
         };
         let unavailable = |error: eyre::Report| {
             log::error!("Fee tickets: the nullifier tree could not be read: {error:#}");
             FeeError::Unavailable("The Aztec network cannot be read right now".to_owned())
         };
-        if self
-            .chain
-            .nullifier_exists(last.nullifier)
-            .await
-            .map_err(unavailable)?
-        {
-            return Err(FeeError::Refused(
-                "The previous ticket of this credential was used: it needs no other".to_owned(),
-            ));
-        }
-        if let Some(document) = document {
-            if self
-                .chain
-                .nullifier_exists(document)
-                .await
-                .map_err(unavailable)?
-            {
-                return Err(FeeError::Refused(
-                    "This document is registered in this round already".to_owned(),
-                ));
+        match (credential, document) {
+            (Credential::Identifier(_), Some(document)) => {
+                if self
+                    .chain
+                    .nullifier_exists(document)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    return Err(FeeError::Refused(
+                        "This document is registered in this round already".to_owned(),
+                    ));
+                }
+            }
+            _ => {
+                if self
+                    .chain
+                    .nullifier_exists(last.nullifier)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    return Err(FeeError::Refused(
+                        "The previous ticket of this credential was used: it needs no other"
+                            .to_owned(),
+                    ));
+                }
             }
         }
         Ok(())
     }
 
-    /// Whether the count slots match the server's own index of a round, as one request would find
-    /// them. `Ok(false)` when the round has no leaves to compare, `Err` when they disagree.
-    async fn check_slots(&self, e3_id: U256) -> Result<bool, String> {
+    /// Compare the count slots with the server's own index of a round, as one request would find them.
+    /// `Ok(true)` when a tree has more than `FEE_INDEX_SLACK` leaves on both sides and they agree: a
+    /// slot that reads 0, or the wrong thing, would pass a smaller one within the slack, so only such a
+    /// tree *verifies* the slots. `Ok(false)` when no tree has that many yet. A disagreement is
+    /// `Err(Disagree)`; a failed read is `Err(Unread)` and says nothing about the slots.
+    async fn check_slots(&self, e3_id: U256) -> Result<bool, SlotCheck> {
         let round_id = e3_id & ((U256::from(1) << 96usize) - U256::from(1));
-        let mut compared = false;
+        let slack = self.settings.index_slack;
+        let mut verified = false;
         for tree in [Tree::Census, Tree::Inputs] {
             let raw = self
                 .chain
                 .next_index(tree, round_id)
                 .await
-                .map_err(|error| format!("{error:#}"))?;
+                .map_err(|error| SlotCheck::Unread(format!("{error:#}")))?;
             let indexed = self
                 .rounds
                 .indexed_count(tree, e3_id)
                 .await
-                .map_err(|error| format!("{error:#}"))?;
+                .map_err(|error| SlotCheck::Unread(format!("{error:#}")))?;
             self.agreement(tree, raw, indexed)
-                .map_err(|message| format!("{tree:?}: {message}"))?;
-            compared |= raw > 0 || indexed.unwrap_or(0) > 0;
+                .map_err(|message| SlotCheck::Disagree(format!("{tree:?}: {message}")))?;
+            verified |= indexed.is_some_and(|indexed| raw.min(indexed) > slack);
         }
-        Ok(compared)
+        Ok(verified)
     }
 
-    /// The startup check of the count slots, against `FEE_SELFCHECK_E3_ID` when set (it must have
-    /// leaves, and the start is refused if the two disagree), else against the newest of `round_ids`
-    /// that has some, retried while the server's index fills (a disagreement is logged as an ALERT and
-    /// suspends the issuance).
+    /// The check of the count slots in the background, against `FEE_SELFCHECK_E3_ID` when set, else
+    /// against the newest of `round_ids` that has leaves, retried while the server's index fills and
+    /// after a failed read. Only a disagreement of the two counts is logged as an ALERT and suspends
+    /// the issuance (until the server is restarted); a read that fails is retried and suspends nothing.
     pub async fn run_self_check(self: Arc<Self>, round_ids: Vec<String>) {
         let mut candidates: Vec<U256> = round_ids
             .iter()
@@ -1209,37 +1235,50 @@ impl FeeTicketService {
         if let Some(chosen) = self.settings.selfcheck {
             candidates = vec![chosen];
         }
+        let round = |e3_id: &U256| e3_id & ((U256::from(1) << 96usize) - U256::from(1));
         for attempt in 0..40 {
+            let mut unread = false;
             for e3_id in &candidates {
                 match self.check_slots(*e3_id).await {
                     Ok(true) => {
                         log::info!(
                             "Fee tickets: the count slots match the server's index (round {})",
-                            e3_id & ((U256::from(1) << 96usize) - U256::from(1))
+                            round(e3_id)
                         );
                         return;
                     }
                     Ok(false) => {}
-                    Err(message) => {
+                    Err(SlotCheck::Unread(error)) => {
+                        unread = true;
+                        log::warn!(
+                            "Fee tickets: the count slots could not be checked against round {}, trying again: {error}",
+                            round(e3_id)
+                        );
+                    }
+                    Err(SlotCheck::Disagree(message)) => {
                         log::error!(
                             "ALERT fee tickets: the count slots do not match the server's index of round {}: {message}; \
                              tickets are suspended, check FEE_CENSUS_COUNT_SLOT and FEE_INPUT_COUNT_SLOT",
-                            e3_id & ((U256::from(1) << 96usize) - U256::from(1))
+                            round(e3_id)
                         );
                         self.degraded.store(true, Ordering::Relaxed);
                         return;
                     }
                 }
             }
-            if attempt == 0 {
-                log::warn!("Fee tickets: no round with leaves to check the count slots against yet; each ticket is still checked");
+            if attempt == 0 && !unread {
+                log::warn!(
+                    "Fee tickets: no round with more than {} leaves in a tree to check the count slots against yet; each ticket is still checked",
+                    self.settings.index_slack
+                );
             }
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
+        log::warn!("Fee tickets: the count slots were never checked against a round; each ticket is still checked");
     }
 
     /// The same check, once and now, for the round the operator named: the start is refused if it
-    /// has no leaves or the two disagree.
+    /// cannot be read, has too few leaves to verify anything, or the two counts disagree.
     pub async fn require_slots_match(&self) -> anyhow::Result<()> {
         let Some(e3_id) = self.settings.selfcheck else {
             return Ok(());
@@ -1247,9 +1286,14 @@ impl FeeTicketService {
         match self.check_slots(e3_id).await {
             Ok(true) => Ok(()),
             Ok(false) => anyhow::bail!(
-                "FEE_SELFCHECK_E3_ID names a round with no leaves in its trees: nothing to check the count slots against"
+                "FEE_SELFCHECK_E3_ID names a round with no more than FEE_INDEX_SLACK ({}) leaves in a tree: \
+                 a wrong slot would pass it, name a round with more",
+                self.settings.index_slack
             ),
-            Err(message) => anyhow::bail!(
+            Err(SlotCheck::Unread(error)) => anyhow::bail!(
+                "the round of FEE_SELFCHECK_E3_ID could not be read to check the count slots: {error}"
+            ),
+            Err(SlotCheck::Disagree(message)) => anyhow::bail!(
                 "the count slots (FEE_CENSUS_COUNT_SLOT, FEE_INPUT_COUNT_SLOT) do not match the server's index of round FEE_SELFCHECK_E3_ID: {message}"
             ),
         }
@@ -1274,6 +1318,7 @@ impl FeeTicketService {
             daily_budget: self.settings.daily_budget,
             priority,
             now,
+            chain_time: now,
             expires_at: sizing.expires_at,
             nullifier,
         }
@@ -1325,6 +1370,15 @@ impl FeeTicketService {
         }
         FeeError::Limited(message.to_owned())
     }
+}
+
+/// Why the count slots could not be checked against a round.
+#[derive(Debug, PartialEq, Eq)]
+enum SlotCheck {
+    /// A read failed (the node, the server's index): nothing is known about the slots.
+    Unread(String),
+    /// The node's count and the server's index of the round disagree.
+    Disagree(String),
 }
 
 /// What a ticket is sized to.

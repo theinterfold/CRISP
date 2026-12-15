@@ -74,8 +74,9 @@ fee configuration. `GET /voting/remote-input/fee-ticket/config` returns `{ fpc, 
 
 - **Budgets**, in the server's store: per round (`FEE_ROUND_BUDGET_FJ`) and per UTC day (`FEE_DAILY_BUDGET_FJ`), each a decimal number of whole Fee Juice that
   must cover one maximal ticket; a ticket is charged at its own gas limits times the fee bid (`FEE_MAX_FEE_PER_L2_GAS` / `FEE_MAX_FEE_PER_DA_GAS`, default
-  the policy's caps), and `FEE_RESERVED_SHARE_PERCENT` (default 30) of a round budget is kept for registrations and first ballots. So the budget bounds what the
-  FPC can lose to this issuer. There is **no unauthenticated global
+  the policy's caps), and `FEE_RESERVED_SHARE_PERCENT` (default 30) of a round budget is kept for **registrations only** (ballots draw on the rest). So the budget bounds what the
+  FPC can lose to this issuer. A registration ticket is also refused when the document is **already registered** in the round, checked again on every re-issue. The
+  `aztec-votes` program kind cannot issue tickets: the server refuses `FEE_TICKET_KEY` there. There is **no unauthenticated global
   quota**: a ticket is never issued without a credential, and a credential's allowance is its own.
 - **The pass is anonymous.** A staging pass proves the sender holds some registered slot key without saying which one, and is rate-limited
   per slot key; the tag it exposes is what the tickets are keyed by. A registration proof's unique identifier is scoped to the round
@@ -149,7 +150,7 @@ census index is the all-ones one (65,535), where there are no zero bits: 5,127,8
 zero bits) costs 787,793 + 271,251 + 15 × 33,140 = 1,556,144, which a model counting hashes alone would put at 1.06M. (The fee-per-hash points above were all measured
 at indices whose lower bits are all ones, so they carry no zero-bit term.)
 
-`max_l2_gas(register, index) = 800,000 + 276,000 × set bits + 34,000 × zero bits`, `max_l2_gas(cast, index) = 800,000 + 276,000 × trailing ones`, then +20% margin
+`max_l2_gas(register, index) = 800,000 + 276,000 × set bits + 33,140 × zero bits` with the depth fixed at 16 (zero bits = 16 − set bits, an upper bound for a smaller tree), `max_l2_gas(cast, index) = 800,000 + 276,000 × trailing ones`, then +20% margin
 (round up), capped at the policy's 6.5M: ~1.0M for a ballot or a registration at an index with no hashes, up to ~6.3M at 16 hashes (the policy ceiling cuts it only above that). `max_da_gas` = 1,200 + 64 × (zero bits of the
 index below the tree depth) for a registration, 1,200 for a ballot, capped at 2,560. A ticket sized to its action costs the FPC nothing extra when the transaction
 is cheap (gas is charged as used) but bounds a stolen or leaked ticket to that action's price instead of the ceiling. The issuer needs the index, which it
