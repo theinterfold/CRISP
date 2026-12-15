@@ -1116,8 +1116,9 @@ impl FeeTicketService {
 
     /// The clock the expiry of a credential's last ticket is judged by: the earlier of the server's
     /// and the chain's. A ticket stays spendable until a block is stamped past its `expires_at`, and a
-    /// block's timestamp trails the wall clock by up to a slot, so "expired" by the server's clock alone
-    /// is not yet "can no longer be used". Only a credential that has a ticket asks the node.
+    /// block's timestamp is not the wall clock (it can be behind it or, stamped by the sequencer,
+    /// ahead of it), so "expired" by the server's clock alone is not yet "can no longer be used". Only a
+    /// credential that has a ticket asks the node.
     async fn expiry_clock(
         &self,
         e3_id: U256,
@@ -1195,14 +1196,16 @@ impl FeeTicketService {
     }
 
     /// Compare the count slots with the server's own index of a round, as one request would find them.
-    /// `Ok(true)` when a tree has more than `FEE_INDEX_SLACK` leaves on both sides and they agree: a
-    /// slot that reads 0, or the wrong thing, would pass a smaller one within the slack, so only such a
-    /// tree *verifies* the slots. `Ok(false)` when no tree has that many yet. A disagreement is
-    /// `Err(Disagree)`; a failed read is `Err(Unread)` and says nothing about the slots.
-    async fn check_slots(&self, e3_id: U256) -> Result<bool, SlotCheck> {
+    /// Each tree the issuer reads (the census and the inputs) is checked for agreement, and a tree
+    /// *verifies* its slot only with more than `FEE_INDEX_SLACK` leaves on both sides: a slot that reads
+    /// 0, or the wrong thing, would pass a smaller count within the tolerance. So the result says,
+    /// per tree, whether the round could verify it; a tree whose counts disagree is
+    /// `Err(Disagree)` whatever the other says, and a failed read is `Err(Unread)` and says nothing
+    /// about the slots.
+    async fn check_slots(&self, e3_id: U256) -> Result<Verified, SlotCheck> {
         let round_id = e3_id & ((U256::from(1) << 96usize) - U256::from(1));
         let slack = self.settings.index_slack;
-        let mut verified = false;
+        let mut verified = Verified::default();
         for tree in [Tree::Census, Tree::Inputs] {
             let raw = self
                 .chain
@@ -1216,15 +1219,22 @@ impl FeeTicketService {
                 .map_err(|error| SlotCheck::Unread(format!("{error:#}")))?;
             self.agreement(tree, raw, indexed)
                 .map_err(|message| SlotCheck::Disagree(format!("{tree:?}: {message}")))?;
-            verified |= indexed.is_some_and(|indexed| raw.min(indexed) > slack);
+            let enough = indexed.is_some_and(|indexed| raw.min(indexed) > slack);
+            match tree {
+                Tree::Census => verified.census = enough,
+                Tree::Inputs => verified.inputs = enough,
+            }
         }
         Ok(verified)
     }
 
     /// The check of the count slots in the background, against `FEE_SELFCHECK_E3_ID` when set, else
-    /// against the newest of `round_ids` that has leaves, retried while the server's index fills and
-    /// after a failed read. Only a disagreement of the two counts is logged as an ALERT and suspends
-    /// the issuance (until the server is restarted); a read that fails is retried and suspends nothing.
+    /// against the newest of `round_ids`, retried while the server's index fills and after a failed
+    /// read. Each tree is verified by the first round that has more than `FEE_INDEX_SLACK` leaves in it
+    /// (the census and the inputs may be verified by different rounds); the check ends when both are,
+    /// and says in the log which tree was verified, by which round, and which could not be. Only a
+    /// disagreement of the two counts is logged as an ALERT and suspends the issuance (until the
+    /// server is restarted); a read that fails is retried and suspends nothing.
     pub async fn run_self_check(self: Arc<Self>, round_ids: Vec<String>) {
         let mut candidates: Vec<U256> = round_ids
             .iter()
@@ -1236,20 +1246,29 @@ impl FeeTicketService {
             candidates = vec![chosen];
         }
         let round = |e3_id: &U256| e3_id & ((U256::from(1) << 96usize) - U256::from(1));
-        for attempt in 0..40 {
-            let mut unread = false;
+        let mut verified = Verified::default();
+        for _ in 0..40 {
             for e3_id in &candidates {
                 match self.check_slots(*e3_id).await {
-                    Ok(true) => {
-                        log::info!(
-                            "Fee tickets: the count slots match the server's index (round {})",
-                            round(e3_id)
-                        );
-                        return;
+                    Ok(found) => {
+                        for (tree, newly) in [
+                            ("census", found.census && !verified.census),
+                            ("inputs", found.inputs && !verified.inputs),
+                        ] {
+                            if newly {
+                                log::info!(
+                                    "Fee tickets: the {tree} count slot matches the server's index (verified on round {})",
+                                    round(e3_id)
+                                );
+                            }
+                        }
+                        verified.census |= found.census;
+                        verified.inputs |= found.inputs;
+                        if verified.both() {
+                            return;
+                        }
                     }
-                    Ok(false) => {}
                     Err(SlotCheck::Unread(error)) => {
-                        unread = true;
                         log::warn!(
                             "Fee tickets: the count slots could not be checked against round {}, trying again: {error}",
                             round(e3_id)
@@ -1266,27 +1285,36 @@ impl FeeTicketService {
                     }
                 }
             }
-            if attempt == 0 && !unread {
-                log::warn!(
-                    "Fee tickets: no round with more than {} leaves in a tree to check the count slots against yet; each ticket is still checked",
-                    self.settings.index_slack
-                );
-            }
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
-        log::warn!("Fee tickets: the count slots were never checked against a round; each ticket is still checked");
+        log::warn!(
+            "Fee tickets: the count slots could not be verified for {} (no round with more than {} leaves in it was found); each ticket is still checked",
+            verified.missing(),
+            self.settings.index_slack
+        );
     }
 
     /// The same check, once and now, for the round the operator named: the start is refused if it
-    /// cannot be read, has too few leaves to verify anything, or the two counts disagree.
+    /// cannot be read, if no tree of it has leaves enough to verify a slot, or if the counts disagree.
+    /// A round that verifies only one tree starts the server and says which tree could not be verified.
     pub async fn require_slots_match(&self) -> anyhow::Result<()> {
         let Some(e3_id) = self.settings.selfcheck else {
             return Ok(());
         };
         match self.check_slots(e3_id).await {
-            Ok(true) => Ok(()),
-            Ok(false) => anyhow::bail!(
-                "FEE_SELFCHECK_E3_ID names a round with no more than FEE_INDEX_SLACK ({}) leaves in a tree: \
+            Ok(verified) if verified.any() => {
+                log::info!("Fee tickets: the count slots of {} match the server's index of FEE_SELFCHECK_E3_ID", verified.present());
+                if !verified.both() {
+                    log::warn!(
+                        "Fee tickets: the count slot of {} could not be verified: FEE_SELFCHECK_E3_ID has no more than FEE_INDEX_SLACK ({}) leaves in it; name a round with more in both trees",
+                        verified.missing(),
+                        self.settings.index_slack
+                    );
+                }
+                Ok(())
+            }
+            Ok(_) => anyhow::bail!(
+                "FEE_SELFCHECK_E3_ID names a round with no more than FEE_INDEX_SLACK ({}) leaves in either tree: \
                  a wrong slot would pass it, name a round with more",
                 self.settings.index_slack
             ),
@@ -1369,6 +1397,44 @@ impl FeeTicketService {
             }
         }
         FeeError::Limited(message.to_owned())
+    }
+}
+
+/// Which trees a round verified the count slot of (it had more than `FEE_INDEX_SLACK` leaves in them,
+/// and the two counts agreed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Verified {
+    census: bool,
+    inputs: bool,
+}
+
+impl Verified {
+    fn any(self) -> bool {
+        self.census || self.inputs
+    }
+
+    fn both(self) -> bool {
+        self.census && self.inputs
+    }
+
+    /// The trees verified, for the log.
+    fn present(self) -> &'static str {
+        match (self.census, self.inputs) {
+            (true, true) => "the census and the inputs",
+            (true, false) => "the census",
+            (false, true) => "the inputs",
+            (false, false) => "no tree",
+        }
+    }
+
+    /// The trees not verified, for the log.
+    fn missing(self) -> &'static str {
+        match (self.census, self.inputs) {
+            (true, true) => "no tree",
+            (true, false) => "the inputs",
+            (false, true) => "the census",
+            (false, false) => "the census and the inputs",
+        }
     }
 }
 

@@ -1138,10 +1138,19 @@ async fn a_count_slot_that_disagrees_with_the_index_suspends_the_issuance() {
     let mismatch = service_with(0, 0, (Some(50), Some(50)));
     assert!(mismatch.check_slots(U256::from(ROUND)).await.is_err());
     let matching = service_with(50, 50, (Some(50), Some(50)));
-    assert_eq!(matching.check_slots(U256::from(ROUND)).await, Ok(true));
+    assert_eq!(
+        matching.check_slots(U256::from(ROUND)).await,
+        Ok(Verified {
+            census: true,
+            inputs: true
+        })
+    );
     // A round with nothing in it gives nothing to compare.
     let empty = service_with(0, 0, (Some(0), Some(0)));
-    assert_eq!(empty.check_slots(U256::from(ROUND)).await, Ok(false));
+    assert_eq!(
+        empty.check_slots(U256::from(ROUND)).await,
+        Ok(Verified::default())
+    );
     // The operator's round is demanded to have leaves; a mismatch refuses the start.
     let mut named = service_with(0, 0, (Some(50), Some(50)));
     named.settings.selfcheck = Some(U256::from(ROUND));
@@ -1305,7 +1314,7 @@ async fn a_registration_is_not_ticketed_again_once_its_document_is_on_chain() {
         .unwrap();
 }
 
-/// A ticket is spendable until a block is stamped past its expiry, and blocks trail the wall clock: "expired"
+/// A ticket is spendable until a block is stamped past its expiry, and a block's stamp is not the wall clock: "expired"
 /// by the server's clock is not enough to issue another, and the absence of its nullifier means nothing
 /// until the chain's clock has passed it too.
 #[tokio::test]
@@ -1354,7 +1363,13 @@ async fn a_failed_read_is_not_a_disagreement() {
     // One failed read is `Unread`, not a mismatch.
     let first = service.check_slots(U256::from(ROUND)).await;
     assert!(matches!(first, Err(SlotCheck::Unread(_))), "{first:?}");
-    assert_eq!(service.check_slots(U256::from(ROUND)).await, Ok(true));
+    assert_eq!(
+        service.check_slots(U256::from(ROUND)).await,
+        Ok(Verified {
+            census: true,
+            inputs: true
+        })
+    );
 
     // The self-check retries after failed reads and then verifies, with the issuance on throughout.
     let service = build(3);
@@ -1398,12 +1413,24 @@ async fn only_a_tree_with_more_leaves_than_the_slack_verifies_the_slots() {
     };
     let round = U256::from(ROUND);
     // 5 leaves against a slot that reads nothing: no disagreement within the slack, and no evidence either.
-    assert_eq!(with(0, 5).check_slots(round).await, Ok(false));
-    assert_eq!(with(5, 5).check_slots(round).await, Ok(false));
-    assert_eq!(with(8, 8).check_slots(round).await, Ok(false));
+    assert_eq!(with(0, 5).check_slots(round).await, Ok(Verified::default()));
+    assert_eq!(with(5, 5).check_slots(round).await, Ok(Verified::default()));
+    assert_eq!(with(8, 8).check_slots(round).await, Ok(Verified::default()));
     // More than the slack on both sides, agreeing: verified.
-    assert_eq!(with(9, 9).check_slots(round).await, Ok(true));
-    assert_eq!(with(20, 12).check_slots(round).await, Ok(true));
+    assert_eq!(
+        with(9, 9).check_slots(round).await,
+        Ok(Verified {
+            census: true,
+            inputs: true
+        })
+    );
+    assert_eq!(
+        with(20, 12).check_slots(round).await,
+        Ok(Verified {
+            census: true,
+            inputs: true
+        })
+    );
     // A slot that reads 0 on a round that has 50 is caught.
     assert!(matches!(
         with(0, 50).check_slots(round).await,
@@ -1441,4 +1468,109 @@ fn the_slack_has_a_floor() {
             .unwrap()
             .unwrap();
     assert_eq!(named.selfcheck, Some(U256::from(5)));
+}
+
+/// Each tree verifies its own slot, by its own counts: a census that verifies says nothing of the inputs.
+#[tokio::test]
+async fn each_tree_is_verified_by_its_own_counts() {
+    let with = |census: (u32, u32), inputs: (u32, u32)| {
+        let directory = Arc::new(Directory::accepting(tag()));
+        *directory.indexed.lock().unwrap() = (Some(census.1), Some(inputs.1));
+        let mut service = shared(directory, None, census.0, inputs.0);
+        service.settings.index_slack = 8;
+        (service, directory_round())
+    };
+    fn directory_round() -> U256 {
+        U256::from(ROUND)
+    }
+    let verified = |census, inputs| Verified { census, inputs };
+
+    // A census with leaves verifies its slot; the inputs are too few to verify theirs.
+    let (service, round) = with((30, 30), (3, 3));
+    assert_eq!(service.check_slots(round).await, Ok(verified(true, false)));
+    // The other way round.
+    let (service, round) = with((2, 2), (30, 28));
+    assert_eq!(service.check_slots(round).await, Ok(verified(false, true)));
+    // Both large: both verified.
+    let (service, round) = with((30, 30), (30, 30));
+    assert_eq!(service.check_slots(round).await, Ok(verified(true, true)));
+    // The census verifies, and the inputs slot reads 0 where five leaves are indexed: within the slack, so
+    // nothing disproves it, and nothing proves it either: the inputs are reported unverified.
+    let (service, round) = with((30, 30), (0, 5));
+    assert_eq!(service.check_slots(round).await, Ok(verified(true, false)));
+
+    // Both large, one slot wrong: a failure whichever it is. (An inputs index that lags the node is not one:
+    // it follows proven blocks.)
+    for (census, inputs) in [
+        ((30, 30), (0, 50)),
+        ((0, 50), (30, 30)),
+        ((50, 0), (30, 30)),
+    ] {
+        let (service, round) = with(census, inputs);
+        assert!(
+            matches!(
+                service.check_slots(round).await,
+                Err(SlotCheck::Disagree(_))
+            ),
+            "{census:?} {inputs:?}"
+        );
+    }
+    // A wrong slot of a small tree is caught as soon as the other count is past the slack.
+    let (service, round) = with((30, 30), (0, 9));
+    assert!(matches!(
+        service.check_slots(round).await,
+        Err(SlotCheck::Disagree(_))
+    ));
+
+    // The start: one verified tree is enough to start, none is not, and a wrong one refuses it.
+    let named = |census, inputs| {
+        let (mut service, round) = with(census, inputs);
+        service.settings.selfcheck = Some(round);
+        service
+    };
+    named((30, 30), (3, 3)).require_slots_match().await.unwrap();
+    named((30, 30), (30, 30))
+        .require_slots_match()
+        .await
+        .unwrap();
+    assert!(named((3, 3), (3, 3)).require_slots_match().await.is_err());
+    let wrong = named((30, 30), (0, 50))
+        .require_slots_match()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        wrong.contains("do not match") && wrong.contains("Inputs"),
+        "{wrong}"
+    );
+}
+
+/// The background check ends when both trees are verified, keeps looking while one is not, and never
+/// suspends the issuance for a tree it merely could not verify.
+#[tokio::test(start_paused = true)]
+async fn the_self_check_looks_on_for_a_tree_it_could_not_verify() {
+    let run = |census: u32, inputs: u32| async move {
+        let directory = Arc::new(Directory::accepting(tag()));
+        *directory.indexed.lock().unwrap() = (Some(census), Some(inputs));
+        let mut service = shared(directory, None, census, inputs);
+        service.settings.index_slack = 8;
+        let service = Arc::new(service);
+        let started = tokio::time::Instant::now();
+        service
+            .clone()
+            .run_self_check(vec![ROUND.to_string()])
+            .await;
+        (service, started.elapsed())
+    };
+    // Both verified at once: done without waiting.
+    let (service, took) = run(30, 30).await;
+    assert!(took < Duration::from_secs(1) && !service.degraded.load(Ordering::Relaxed));
+    // The inputs too few: it tries for the twenty minutes (40 passes of 30 s), then gives up, issuance on.
+    let (service, took) = run(30, 3).await;
+    assert!(took >= Duration::from_secs(39 * 30), "{took:?}");
+    assert!(!service.degraded.load(Ordering::Relaxed));
+    service
+        .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
+        .await
+        .unwrap();
 }
