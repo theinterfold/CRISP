@@ -290,7 +290,11 @@ async fn a_page_reports_the_timestamp_of_the_proven_block_it_was_read_through() 
     ])
     .await;
 
-    let page = source(chain, None).fetch_inputs(e3(7), None).await.unwrap();
+    let page = source(chain, None)
+        .with_proven_timestamps()
+        .fetch_inputs(e3(7), None)
+        .await
+        .unwrap();
 
     assert_eq!(page.proven_timestamp, Some(1_794_870_000));
     let requests = requests.lock().unwrap();
@@ -303,10 +307,36 @@ async fn a_page_reports_the_timestamp_of_the_proven_block_it_was_read_through() 
 async fn a_missing_proven_clock_does_not_stop_the_inputs() {
     let (chain, _) = node(vec![proven(42), answer(vec![log(7, 0, (10, 0, 0))])]).await;
 
+    let page = source(chain, None)
+        .with_proven_timestamps()
+        .fetch_inputs(e3(7), None)
+        .await
+        .unwrap();
+
+    assert_eq!(page.inputs.len(), 1);
+    assert_eq!(page.proven_timestamp, None);
+}
+
+/// Without the release of expired bytes nothing reads the clock, so the node is not asked for it.
+#[tokio::test]
+async fn the_proven_clock_is_not_fetched_unless_asked_for() {
+    // The node has a clock to give: a source that asked for it would get it, and record a third request.
+    let (chain, requests) = node(vec![
+        proven(42),
+        answer(vec![log(7, 0, (10, 0, 0))]),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "header": { "globalVariables": { "blockNumber": 42, "timestamp": "1794870000" } } },
+        }),
+    ])
+    .await;
+
     let page = source(chain, None).fetch_inputs(e3(7), None).await.unwrap();
 
     assert_eq!(page.inputs.len(), 1);
     assert_eq!(page.proven_timestamp, None);
+    assert_eq!(requests.lock().unwrap().len(), 2);
 }
 
 #[test]

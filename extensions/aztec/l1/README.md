@@ -113,3 +113,9 @@ Governance-owned Interfold deployments need their owner to call `registerE3Progr
 `CRISP_REMOTE_FINALITY_WINDOW`, `CRISP_OUTPUT_PIPELINE_BUDGET` and `CRISP_INITIAL_OWNER`; it refuses a verifier that has no code,
 is a recorded mock, or whose `imageId()` is not `OPENVM_IMAGE_ID`, and always deploys with mock documents off. Run the checklist in
 [`../contracts/README.md`](../contracts/README.md#mainnet-checklist) first.
+
+A rerun reuses the program recorded in `deployed_contracts.json` only if its on-chain constructor immutables (verifiers, image id,
+timing, bridge, mock flag, parameter hash) and bound Interfold match what the run requests; otherwise it fails listing the
+differences, and `REDEPLOY=true` deploys a new program. The programs recorded for Sepolia predate the audit fixes (no
+`outputPipelineBudget`, `allowMockDocuments` or `expectedParamsHash` getters), so `pnpm deploy:sepolia` needs `REDEPLOY=true` until
+those records are replaced. On mainnet the deployer must not be the public Hardhat test account.

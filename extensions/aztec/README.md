@@ -132,6 +132,7 @@ What a client does with a refusal (`stageWithNextPass`, used by `buildCast` for 
 | `The staging pass names a census root this round has superseded; prove against the newest census` | 400 | no | **Re-proves** the pass against a fresh census (`refreshStagingCensus`) with the **same counter**, at most 3 times; the ballot is not rebuilt. |
 | `The staging pass was already used` | 400 | yes | **Re-proves** with the **next counter**. |
 | `This round is receiving too many staging passes, try again shortly` or `The server is checking too many staging passes, try again shortly` | 429 | no | **Resends the same pass** after a pause of 5 s that doubles to 60 s, for 5 minutes; no new counter. |
+| `The availability service is temporarily unavailable` | 503 | no | **Reports it.** This is the answer to any server-side failure, including a round at its share of the staging storage (`the staged inputs of this round are at its quota of N bytes`) or at what its registrations could stage (`...at what its registrations could stage, N bytes`); the server log names which. The share and census checks run before the tag is taken and the proof verified, so the pass is not spent. |
 | Any other (`...proof is invalid`, `...not made for this request`, ...) | 400 | the caller's | Reports it. |
 
 **Which roots are accepted.** The root a pass names says how large the sender's census was, so a sender with a stale view, or one

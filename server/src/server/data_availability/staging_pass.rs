@@ -723,6 +723,7 @@ impl AvailabilityService {
         &self,
         e3_id: U256,
         request: &RemoteInputRequest,
+        ciphertext_hash: B256,
     ) -> anyhow::Result<StagingTicket> {
         let remote = self
             .remote
@@ -741,11 +742,7 @@ impl AvailabilityService {
         }
         // The census is known now. A round that stages as much as it could, refuses here, before
         // a tag is taken or a proof is verified, so the pass is not lost and `bb` does not run.
-        self.ensure_census_capacity(
-            e3_id,
-            keccak256(&request.ciphertext),
-            request.ciphertext.len(),
-        )?;
+        self.ensure_census_capacity(e3_id, ciphertext_hash, request.ciphertext.len())?;
         let key = tag_key(e3_id, statement.tag);
         if self.staging_tags.contains_key(key)? {
             return Err(reject_input(TAG_USED));
@@ -950,14 +947,18 @@ mod tests {
         let (verdict, service) = accepting();
 
         service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
         assert_eq!(verdict.1.load(Ordering::SeqCst), 1);
 
         // The same pass again, whatever the bytes: its tag is spent, and the proof is not checked twice.
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             TAG_USED
         );
         assert_eq!(verdict.1.load(Ordering::SeqCst), 1);
@@ -970,28 +971,44 @@ mod tests {
         let mut other_bytes = request();
         other_bytes.commitment = B256::repeat_byte(0x99);
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &other_bytes).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &other_bytes, keccak256(&other_bytes.ciphertext))
+                    .await
+            ),
             NOT_FOR_REQUEST
         );
 
         let mut other_slot = request();
         other_slot.slot = Address::repeat_byte(0x42);
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &other_slot).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &other_slot, keccak256(&other_slot.ciphertext))
+                    .await
+            ),
             NOT_FOR_REQUEST
         );
 
         let mut other_parent = request();
         other_parent.parent_index_plus_one += 1;
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &other_parent).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &other_parent, keccak256(&other_parent.ciphertext))
+                    .await
+            ),
             NOT_FOR_REQUEST
         );
 
         // Another round of the same program: the digest and the round id are the round's.
         let other_round = e3_id() + U256::from(1);
         assert_eq!(
-            refused(service.admit_staging_pass(other_round, &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(other_round, &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             NOT_FOR_REQUEST
         );
 
@@ -1002,14 +1019,18 @@ mod tests {
             StagingPasses::new(verdict.clone(), 16, CHAIN_ID, Address::repeat_byte(0x11)),
         ));
         assert_eq!(
-            refused(other_program.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                other_program
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             NOT_FOR_REQUEST
         );
 
         // Nothing was verified or spent.
         assert_eq!(verdict.1.load(Ordering::SeqCst), 0);
         service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
     }
@@ -1021,7 +1042,11 @@ mod tests {
         let service = service_with(Chain::with(vec![census_root()]), verdict.clone(), 8);
 
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             WRONG_LIMIT
         );
         assert_eq!(verdict.1.load(Ordering::SeqCst), 0);
@@ -1034,21 +1059,33 @@ mod tests {
         let mut short = request();
         short.staging_pass.public_inputs.pop();
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &short).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &short, keccak256(&short.ciphertext))
+                    .await
+            ),
             MALFORMED
         );
 
         let mut not_hex = request();
         not_hex.staging_pass.proof = "0xnothex".into();
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &not_hex).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &not_hex, keccak256(&not_hex.ciphertext))
+                    .await
+            ),
             MALFORMED
         );
 
         let mut empty = request();
         empty.staging_pass.proof = "0x".into();
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &empty).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &empty, keccak256(&empty.ciphertext))
+                    .await
+            ),
             MALFORMED
         );
 
@@ -1059,20 +1096,32 @@ mod tests {
             .proof
             .truncate(wrong_size.staging_pass.proof.len() - 2);
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &wrong_size).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &wrong_size, keccak256(&wrong_size.ciphertext))
+                    .await
+            ),
             MALFORMED
         );
         let mut padded = request();
         padded.staging_pass.proof.push_str("00");
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &padded).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &padded, keccak256(&padded.ciphertext))
+                    .await
+            ),
             MALFORMED
         );
 
         let mut not_a_field = request();
         not_a_field.staging_pass.public_inputs[5] = format!("0x{}", "ff".repeat(32));
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &not_a_field).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &not_a_field, keccak256(&not_a_field.ciphertext))
+                    .await
+            ),
             MALFORMED
         );
     }
@@ -1085,7 +1134,11 @@ mod tests {
         let service = service_with(chain.clone(), verdict.clone(), 16);
 
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             UNKNOWN_ROOT
         );
         assert!(chain.reads() >= 2);
@@ -1094,7 +1147,7 @@ mod tests {
         // A member registers: the next pass reads only what is new and finds its root.
         lock(&chain.roots).push(census_root());
         service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
         assert!(chain.reads() >= 3);
@@ -1112,13 +1165,17 @@ mod tests {
         ));
 
         service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
         let reads = chain.reads();
         // The tag is spent, which is checked after the root: the root came from memory.
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             TAG_USED
         );
         assert_eq!(chain.reads(), reads);
@@ -1130,12 +1187,20 @@ mod tests {
         let service = service_with(Chain::with(vec![census_root()]), verdict.clone(), 16);
 
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             BAD_PROOF
         );
         // Refused again for the proof, not for a spent tag: a bad proof does not use up the tag.
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             BAD_PROOF
         );
         assert_eq!(verdict.1.load(Ordering::SeqCst), 2);
@@ -1147,8 +1212,8 @@ mod tests {
 
         let (one, two) = (request(), request());
         let (first, second) = tokio::join!(
-            service.admit_staging_pass(e3_id(), &one),
-            service.admit_staging_pass(e3_id(), &two)
+            service.admit_staging_pass(e3_id(), &one, keccak256(&one.ciphertext)),
+            service.admit_staging_pass(e3_id(), &two, keccak256(&two.ciphertext))
         );
 
         assert_eq!(
@@ -1165,22 +1230,26 @@ mod tests {
         let (_, service) = accepting();
 
         let ticket = service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
         service.return_staging_tag(&ticket).unwrap();
         let ticket = service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             TAG_USED
         );
 
         service.release_remote_objects(ticket.e3_id).unwrap();
         service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
     }
@@ -1203,7 +1272,7 @@ mod tests {
         let service = service_with(chain.clone(), verdict, 16);
 
         service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
 
@@ -1215,7 +1284,9 @@ mod tests {
         other_root[0] = format!("0x{}", hex::encode(U256::from(2).to_be_bytes::<32>()));
         later.staging_pass.public_inputs = other_root;
         // Not for this request: it is only here to make the server look for the root.
-        let _ = service.admit_staging_pass(e3_id(), &later).await;
+        let _ = service
+            .admit_staging_pass(e3_id(), &later, keccak256(&later.ciphertext))
+            .await;
 
         for (after, proven_only) in lock(&chain.reads).iter() {
             if *proven_only {
@@ -1247,7 +1318,11 @@ mod tests {
         ));
 
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             UNKNOWN_ROOT
         );
         let reads = chain.reads();
@@ -1257,7 +1332,11 @@ mod tests {
         lock(&chain.roots).push(census_root());
         for _ in 0..5 {
             assert_eq!(
-                refused(service.admit_staging_pass(e3_id(), &request()).await),
+                refused(
+                    service
+                        .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                        .await
+                ),
                 UNKNOWN_ROOT
             );
         }
@@ -1270,7 +1349,7 @@ mod tests {
         let verdict = Arc::new(Verdict(true, AtomicUsize::new(0)));
         let service = service_with(Chain::with(vec![census_root()]), verdict, 16);
         service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
 
@@ -1487,7 +1566,11 @@ mod tests {
         // Another member registers; with no grace the pass's root is stale at once.
         lock(&chain.roots).push(U256::from(99));
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             STALE_ROOT
         );
         assert_eq!(verdict.1.load(Ordering::SeqCst), 0);
@@ -1507,7 +1590,7 @@ mod tests {
         lock(&chain.roots).push(U256::from(99));
 
         service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
     }
@@ -1521,7 +1604,11 @@ mod tests {
         let service = service_with(chain, verdict.clone(), 16);
 
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             STALE_ROOT
         );
         assert_eq!(verdict.1.load(Ordering::SeqCst), 0);
@@ -1544,12 +1631,16 @@ mod tests {
 
         for _ in 0..2 {
             assert_eq!(
-                refused(service.admit_staging_pass(e3_id(), &request()).await),
+                refused(
+                    service
+                        .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                        .await
+                ),
                 BAD_PROOF
             );
         }
         let error = service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .err()
             .expect("the third verification was started");
@@ -1661,7 +1752,11 @@ mod tests {
 
         // The census is read, and it is empty: the pass is refused for its root, not for storage.
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             UNKNOWN_ROOT
         );
         assert_eq!(passes.census_size(e3_id()), None);
@@ -1675,7 +1770,7 @@ mod tests {
         // The first member registers: the same request is admitted.
         lock(&chain.roots).push(census_root());
         service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
         assert_eq!(passes.census_size(e3_id()), Some(1));
@@ -1751,7 +1846,7 @@ mod tests {
         }
 
         let error = service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .err()
             .expect("the round is at its census bound");
@@ -1910,12 +2005,16 @@ mod tests {
         proof[100] ^= 1;
         tampered.staging_pass.proof = format!("0x{}", hex::encode(proof));
         assert_eq!(
-            refused(service.admit_staging_pass(e3_id(), &tampered).await),
+            refused(
+                service
+                    .admit_staging_pass(e3_id(), &tampered, keccak256(&tampered.ciphertext))
+                    .await
+            ),
             BAD_PROOF
         );
 
         service
-            .admit_staging_pass(e3_id(), &request())
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
             .await
             .unwrap();
     }
@@ -1948,17 +2047,33 @@ mod tests {
     async fn each_kind_takes_only_the_pass_of_its_own_circuit() {
         let votes = votes_service(Arc::new(Verdict(true, AtomicUsize::new(0))));
         assert_eq!(
-            refused(votes.admit_staging_pass(e3_id(), &request()).await),
+            refused(
+                votes
+                    .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
             MALFORMED
         );
         votes
-            .admit_staging_pass(e3_id(), &votes_request())
+            .admit_staging_pass(
+                e3_id(),
+                &votes_request(),
+                keccak256(&votes_request().ciphertext),
+            )
             .await
             .unwrap();
 
         let (_, passport) = accepting();
         assert_eq!(
-            refused(passport.admit_staging_pass(e3_id(), &votes_request()).await),
+            refused(
+                passport
+                    .admit_staging_pass(
+                        e3_id(),
+                        &votes_request(),
+                        keccak256(&votes_request().ciphertext)
+                    )
+                    .await
+            ),
             MALFORMED
         );
     }
@@ -1972,7 +2087,11 @@ mod tests {
         );
         let service = votes_service(Arc::new(BbVerifier::new(&bb(), vk, None).unwrap()));
         service
-            .admit_staging_pass(e3_id(), &votes_request())
+            .admit_staging_pass(
+                e3_id(),
+                &votes_request(),
+                keccak256(&votes_request().ciphertext),
+            )
             .await
             .unwrap();
     }

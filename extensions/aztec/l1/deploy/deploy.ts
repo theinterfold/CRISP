@@ -101,6 +101,10 @@ export async function deploy(): Promise<void> {
   if (chain === 'mainnet' && !process.env.PRIVATE_KEY?.trim() && !process.env.MNEMONIC?.trim()) {
     throw new Error('PRIVATE_KEY or MNEMONIC is required on mainnet')
   }
+  // The first account of the public Hardhat test mnemonic: anyone can sign as it.
+  if (chain === 'mainnet' && deployerAddress.toLowerCase() === '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266') {
+    throw new Error('The public Hardhat test account cannot deploy on mainnet; set PRIVATE_KEY or MNEMONIC to your own signer')
+  }
   const mainnet = chain === 'mainnet'
 
   const bridge: AztecBridge = mainnet
@@ -212,23 +216,51 @@ export async function deploy(): Promise<void> {
         'function outputPipelineBudget() view returns (uint256)',
         'function allowMockDocuments() view returns (bool)',
         'function expectedParamsHash() view returns (bytes32)',
+        'function inbox() view returns (address)',
+        'function outbox() view returns (address)',
+        'function rollupVersion() view returns (uint256)',
+        'function interfold() view returns (address)',
       ],
       deployer,
     )
     const mismatches: string[] = []
-    const differs = (what: string, onChain: unknown, requested: unknown) => {
-      if (String(onChain).toLowerCase() !== String(requested).toLowerCase())
-        mismatches.push(`${what}: on-chain ${onChain}, requested ${requested}`)
+    // A program deployed before a getter existed reverts on it: report that as a mismatch instead of a bare call exception.
+    // Any other failure (a timeout, a rate limit) says nothing about the program and is not reported as one.
+    const read = async (getter: string): Promise<unknown> => {
+      try {
+        return await reused[getter]()
+      } catch (error) {
+        // Through hardhat-ethers a reverting `eth_call` surfaces as the provider's error (code 3, 'execution reverted'),
+        // not as ethers' CALL_EXCEPTION.
+        const reverted = (error as { code?: unknown }).code === 3 || /revert/i.test(error instanceof Error ? error.message : String(error))
+        if (reverted || ethers.isError(error, 'CALL_EXCEPTION') || ethers.isError(error, 'BAD_DATA')) {
+          return 'getter missing: deployed from an older contract'
+        }
+        throw error
+      }
     }
-    differs('openVmVerifier', await reused.openVmVerifier(), verifier)
-    differs('imageId', await reused.imageId(), imageId)
-    differs('dataAvailabilityVerifier', await reused.dataAvailabilityVerifier(), dataAvailability)
-    differs('minVotingDuration', await reused.minVotingDuration(), minVotingDuration)
-    differs('remoteFinalityWindow', await reused.remoteFinalityWindow(), remoteFinalityWindow)
-    differs('outputPipelineBudget', await reused.outputPipelineBudget(), outputPipelineBudget)
+    const differs = async (getter: string, requested: unknown) => {
+      const onChain = await read(getter)
+      if (String(onChain).toLowerCase() !== String(requested).toLowerCase())
+        mismatches.push(`${getter}: on-chain ${onChain}, requested ${requested}`)
+    }
+    await differs('openVmVerifier', verifier)
+    await differs('imageId', imageId)
+    await differs('dataAvailabilityVerifier', dataAvailability)
+    await differs('minVotingDuration', minVotingDuration)
+    await differs('remoteFinalityWindow', remoteFinalityWindow)
+    await differs('outputPipelineBudget', outputPipelineBudget)
+    await differs('inbox', bridge.inbox)
+    await differs('outbox', bridge.outbox)
+    await differs('rollupVersion', bridge.rollupVersion)
     if (kind === 'zkpassport') {
-      differs('allowMockDocuments', await reused.allowMockDocuments(), allowMockDocuments)
-      differs('expectedParamsHash', await reused.expectedParamsHash(), expectedParamsHash)
+      await differs('allowMockDocuments', allowMockDocuments)
+      await differs('expectedParamsHash', expectedParamsHash)
+    }
+    // Unbound is fine (the wiring below binds it); bound to another Interfold is not.
+    const bound = String(await read('interfold'))
+    if (bound !== ethers.ZeroAddress && bound.toLowerCase() !== interfoldAddress.toLowerCase()) {
+      mismatches.push(`interfold: on-chain ${bound}, requested ${interfoldAddress}`)
     }
     if (mismatches.length > 0) {
       throw new Error(

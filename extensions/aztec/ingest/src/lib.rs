@@ -131,6 +131,8 @@ pub struct AztecInputSource {
     start_block: Option<u64>,
     /// The tag of the log a staging pass takes its roots from.
     root_tag: u64,
+    /// Whether a page also reports the timestamp of the proven block it was read through (one more node call per page).
+    proven_timestamps: bool,
 }
 
 impl AztecInputSource {
@@ -146,6 +148,7 @@ impl AztecInputSource {
             interfold,
             start_block,
             root_tag: MEMBER_REGISTERED_TAG,
+            proven_timestamps: false,
         }
     }
 
@@ -153,6 +156,13 @@ impl AztecInputSource {
     /// membership of a bound staging key, and the census is not in it.
     pub fn with_staging_roots(mut self) -> Self {
         self.root_tag = STAGING_KEY_BOUND_TAG;
+        self
+    }
+
+    /// Have each page report the timestamp of the proven block it was read through, for the release of staged bytes whose
+    /// attestation lapsed. Off by default: it is one more node call per page, and nothing else reads it.
+    pub fn with_proven_timestamps(mut self) -> Self {
+        self.proven_timestamps = true;
         self
     }
 }
@@ -265,7 +275,11 @@ impl RemoteInputSource for AztecInputSource {
         }
         // The clock of what was just read, for the release of staged bytes that outlived their
         // attestation. Housekeeping must not stop the ingest: without it nothing is released yet.
-        let proven_timestamp = self.block_timestamp(json!(proven)).await.ok();
+        let proven_timestamp = if self.proven_timestamps {
+            self.block_timestamp(json!(proven)).await.ok()
+        } else {
+            None
+        };
         Ok(InputPage {
             inputs,
             scanned_to,
