@@ -991,6 +991,19 @@ impl<S: DataStore> CrispE3Repository<S> {
         )))
     }
 
+    /// The index the next input of the round gets, as far as the ingest has read the inputs: one past
+    /// the highest it holds.
+    pub async fn next_input_index(&self) -> Result<u32> {
+        let e3_crisp = self.get_crisp().await?;
+        let next = e3_crisp
+            .input_slots
+            .iter()
+            .map(|(index, _)| index + 1)
+            .max()
+            .unwrap_or(0);
+        Ok(u32::try_from(next).unwrap_or(u32::MAX))
+    }
+
     /// Whether the slot holds any committed entry that this server has the bytes for.
     ///
     /// Deliberately not "has this address voted": the server cannot know that. Anyone can mask any

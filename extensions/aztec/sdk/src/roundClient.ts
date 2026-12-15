@@ -128,7 +128,13 @@ export abstract class RoundClient {
   }
 
   protected async send(call: ContractFunctionInteraction, capsules?: Capsule[]): Promise<SentTx> {
-    const { receipt } = await call.send({ from: this.session.address, fee: this.session.fee, capsules })
+    let receipt
+    try {
+      ;({ receipt } = await call.send({ from: this.session.address, fee: (await this.session.nextFee?.()) ?? this.session.fee, capsules }))
+    } finally {
+      // The send spends the account's fee ticket, whether or not the transaction succeeded: the next one needs a new one.
+      this.session.ticketSpent?.()
+    }
 
     return { txHash: receipt.txHash.toString(), blockNumber: receipt.blockNumber === undefined ? undefined : Number(receipt.blockNumber) }
   }

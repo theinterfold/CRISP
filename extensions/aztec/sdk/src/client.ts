@@ -56,7 +56,7 @@ export const deployCrispAztec = async (session: AztecSession, params: DeployPara
     params.zkpassportValiditySeconds,
     params.zkpassportRegistry,
     params.allowMockDocuments,
-  ).send({ from: session.address, fee: session.fee })
+  ).send({ from: session.address, fee: (await session.nextFee?.()) ?? session.fee })
 
   return new CrispAztec(session, contract, getAddress(params.interfold))
 }

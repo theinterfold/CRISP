@@ -40,6 +40,12 @@ ark-ff = "=0.4.2"
 light-poseidon = "=0.1.0"
 num-bigint = "0.5.1"
 lean-imt = "=0.1.2"
+# The fee ticket issuer reads ZKPassport's registry and checks its proofs: Aztec's Poseidon2 (`taceo-poseidon2` is the BN254
+# permutation; it and `ark-*` 0.5 are not the `ark-*` 0.4 that `light-poseidon` uses) and SHA-256 for the ticket digest.
+taceo-poseidon2 = { version = "=0.2.1", default-features = false, features = ["bn254", "t4"] }
+ark-bn254-v05 = { package = "ark-bn254", version = "=0.5.0" }
+ark-ff-v05 = { package = "ark-ff", version = "=0.5.0" }
+sha2 = "=0.10.9"
 
 # Local dependencies
 e3-compute-provider.workspace = true

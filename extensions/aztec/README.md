@@ -1,13 +1,13 @@
 # CRISP on Aztec
 
 Voters register with ZKPassport and cast CRISP ballots on Aztec v6; Interfold, the committee and the compute stay on Ethereum.
-The poll creator makes one L1 transaction (`Interfold.request`); voter transactions are paid by Aztec's SponsoredFPC; every relay
+The poll creator makes one L1 transaction (`Interfold.request`); voter transactions are paid by Aztec's SponsoredFPC on the testnet and by `CrispFpc` (single-use tickets the CRISP server issues against a credential) where there is none; every relay
 step is permissionless (`keeper/`). See `../README.md` for the cross-chain flow.
 
 | Path | Contents |
 | --- | --- |
 | `l1/` | `CRISPAztecProgram`: Inbox (ROUND, KEY) and Outbox (ROOT) adapter over `CRISPRemoteProgram`. |
-| `contracts/` | aztec-nr `CrispAztec`: ZKPassport registration (age, nationality), census LeanIMT, ballot verification, input LazyIMT, close. Vendored ZKPassport Aztec verifier/registry. |
+| `contracts/` | aztec-nr `CrispFpc` (`contracts/crisp_fpc`: the fee payer of mainnet, with its design, funding and ops notes) and `CrispAztec`: ZKPassport registration (age, nationality), census LeanIMT, ballot verification, input LazyIMT, close. Vendored ZKPassport Aztec verifier/registry. |
 | `sdk/` | `@crisp-e3/aztec`: voter client, deploy, L1 helpers, round rules and nationality commitments, log readers, generated bindings. |
 | `keeper/` | Relay service: open round, relay and publish key, close round, submit root. |
 | `ingest/` | Rust crate the CRISP server uses to read `INPUT_COMMITTED` logs. |
@@ -29,7 +29,7 @@ SDK does not either, so applications must recompute it from `RoundRules` and ref
 `credits` is at least 1. `allowMockDocuments` is refused unless the deployment
 allows mock documents (testnets only). Only the creator needs an Ethereum wallet.
 
-The voter submits the ZKPassport proof from an Aztec account (fees by SponsoredFPC) to `CrispAztec.register*`, which verifies it
+The voter submits the ZKPassport proof from an Aztec account (fees by SponsoredFPC or `CrispFpc`) to `CrispAztec.register*`, which verifies it
 in private and inserts the slot into the census; the SDK's `client.register` picks the entry point that fits the round's rules.
 See `contracts/README.md` for the entry points and the nationality commitment.
 
@@ -76,6 +76,19 @@ The CRISP server runs Aztec rounds with `PROGRAM_KIND=aztec`. One instance serve
 | `BB_BINARY_PATH`                | The Barretenberg CLI that verifies passes, `bb` 6.0.0 exactly (checked at startup). Default `bb` on the `PATH`; the Docker image ships it. |
 | `BB_CRS_PATH`                   | `bb`'s reference-string directory. Unset: `~/.bb-crs`, which `bb` fills from the internet on first use. The Docker image ships it. |
 | `PRIVATE_KEY`                   | Signs the attestations. The Aztec contract must be deployed with its public key (`GET /voting/remote-input/config`). |
+| `FEE_TICKET_KEY`                | secp256k1 secret of the **fee ticket** signer (a key of its own, never `PRIVATE_KEY`; its public key is the `CrispFpc` policy's signer). Unset: the fee routes answer 503. On mainnet it lives only here, never in the ops tooling. Full reference: "Fee tickets" in `server/Readme.md`. |
+| `FEE_FPC_ADDRESS`               | The `CrispFpc` that pays (32-byte Aztec address). |
+| `FEE_L1_CHAIN_ID`, `FEE_ROLLUP_VERSION` | The L1 chain the Aztec network settles on and its rollup version: 11155111 / 679261766 (testnet), 1 / 2070860440 (mainnet). |
+| `FEE_ROUND_BUDGET_FJ`, `FEE_DAILY_BUDGET_FJ` | Hard budgets of Fee Juice per round and per UTC day, decimal; each must cover one maximal ticket. |
+| `FEE_RESERVED_SHARE_PERCENT`    | The part of a round budget kept for registrations only. Default 30. Registration tickets are also refused for a document already registered (checked on re-issue); `PROGRAM_KIND=aztec-votes` refuses `FEE_TICKET_KEY`: it cannot issue tickets. |
+| `FEE_MAX_FEE_PER_L2_GAS`, `FEE_MAX_FEE_PER_DA_GAS` | Wei per unit of gas a ticket is counted at. Default: the policy's caps. |
+| `FEE_REISSUES_PER_PASS`, `FEE_REISSUES_PER_IDENTIFIER` | Tickets beyond the first a staging pass tag (default 2) or a ZKPassport document (default 1) may get. |
+| `FEE_INDEX_SLACK`               | Leaves a tree may gain between a ticket's issue and its use, which its gas limits cover. Default 32. |
+| `FEE_CENSUS_COUNT_SLOT`, `FEE_INPUT_COUNT_SLOT` | Storage slots of `CrispAztec`'s `census_count` and `input_count`, read to size a ticket; they follow the deployed version's layout. |
+| `FEE_VERIFY_SLOTS`              | Registration proofs verified at once. Default 4. |
+| `FEE_TICKET_TTL_SECONDS`        | Ticket lifetime before rounding down to a 10-minute boundary. Default 1500. |
+| `FEE_ZKPASSPORT_DOMAIN`, `FEE_ZKPASSPORT_REGISTRY`, `FEE_ZKPASSPORT_VALIDITY_SECONDS` | The deployment's ZKPassport domain (no registration tickets without it), registry (default: testnet's and mainnet's) and validity period (default 604800). |
+| `FEE_ALLOW_MOCK_DOCUMENTS`      | Mock documents and cast tickets on rounds that accept them. Default `false`; refused at startup when `FEE_L1_CHAIN_ID=1`. |
 
 The server relays no inputs in this mode (`POST /voting/broadcast` and `/rounds/request` return 400); outside local chains
 `RELAY_MIN_BALANCE_ETH=0` satisfies the relay validation.

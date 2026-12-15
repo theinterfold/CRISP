@@ -19,6 +19,12 @@ export type KeeperConfig = {
   program: Address
   /** `crisp_aztec` or `crisp_aztec_votes` on Aztec. */
   contract: string
+  /**
+   * How the keeper's own Aztec transactions are paid. `sponsored` (default): the network's SponsoredFPC, with a throwaway account.
+   * `account`: the account's own Fee Juice balance (mainnet has no SponsoredFPC); `account` then holds the account's keys, which must
+   * stay the same between runs and be funded.
+   */
+  fee: { mode: 'sponsored' } | { mode: 'account'; account: { secret: Hex; salt: Hex; signingKey: Hex } }
   /** First L1 block to look for rounds in. */
   startBlock: bigint
   pollIntervalMs: number
@@ -43,6 +49,19 @@ export const loadConfig = (env: Record<string, string | undefined>): KeeperConfi
   const kind = env.CRISP_AZTEC_KIND?.trim() || 'zkpassport'
   if (kind !== 'zkpassport' && kind !== 'votes') throw new Error('CRISP_AZTEC_KIND must be zkpassport or votes')
 
+  const feeMode = env.AZTEC_FEE?.trim() || 'sponsored'
+  if (feeMode !== 'sponsored' && feeMode !== 'account') throw new Error('AZTEC_FEE must be sponsored or account')
+  const key = (name: string): Hex => {
+    const value = required(env, name)
+    if (!isHex(value, { strict: true })) throw new Error(`${name} must be a hex string`)
+
+    return value
+  }
+  const fee: KeeperConfig['fee'] =
+    feeMode === 'sponsored'
+      ? { mode: 'sponsored' }
+      : { mode: 'account', account: { secret: key('AZTEC_ACCOUNT_SECRET'), salt: key('AZTEC_ACCOUNT_SALT'), signingKey: key('AZTEC_ACCOUNT_SIGNING_KEY') } }
+
   return {
     kind,
     aztecNodeUrl: required(env, 'AZTEC_NODE_URL'),
@@ -50,6 +69,7 @@ export const loadConfig = (env: Record<string, string | undefined>): KeeperConfi
     l1PrivateKey,
     program: getAddress(required(env, 'CRISP_AZTEC_PROGRAM')),
     contract: required(env, 'CRISP_AZTEC_CONTRACT'),
+    fee,
     startBlock: BigInt(env.KEEPER_START_BLOCK ?? 0),
     pollIntervalMs,
   }

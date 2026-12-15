@@ -5,6 +5,7 @@
 use crate::{
     config::Config,
     server::{
+        fee_ticket::FeeLedger,
         models::{canonical_e3_id, e3_id_to_u256},
         rate_limit::GlobalReservation,
         rpc,
@@ -789,6 +790,9 @@ pub struct AvailabilityService {
     staged_bytes: Arc<Mutex<remote_input::StagedBytes>>,
     /// The tags of the staging passes used, keyed by round and tag (`staging_pass`).
     staging_tags: Tree,
+    /// The fee tickets handed out, per credential, round and day (`fee_ticket`). Kept here so that
+    /// it goes with the staging tags it counts against when a round is released.
+    fee_ledger: FeeLedger,
     /// Set when this instance serves a remote program.
     remote: Option<RemoteInputs>,
     input_duration_seconds: u64,
@@ -881,6 +885,7 @@ impl AvailabilityService {
                 remote_objects,
                 staging_expiry: db.open_tree("data-availability-staging-expiry")?,
                 staging_tags: db.open_tree("data-availability-staging-tags")?,
+                fee_ledger: FeeLedger::open(db)?,
                 remote: RemoteInputs::from_config(config)?,
                 input_duration_seconds: config.e3_duration,
                 proof_lead_seconds: config.avail_proof_lead(),
@@ -903,6 +908,11 @@ impl AvailabilityService {
             };
         service.validate_storage()?;
         Ok(service)
+    }
+
+    /// What the fee ticket issuer has handed out (`fee_ticket`).
+    pub fn fee_ledger(&self) -> &FeeLedger {
+        &self.fee_ledger
     }
 
     fn is_avail(&self) -> bool {
@@ -2815,6 +2825,7 @@ mod tests {
             remote_objects,
             staging_expiry: db.open_tree("staging-expiry").unwrap(),
             staging_tags: db.open_tree("staging-tags").unwrap(),
+            fee_ledger: FeeLedger::open(db).unwrap(),
             remote: None,
             input_duration_seconds: 0,
             proof_lead_seconds: 0,

@@ -28,6 +28,20 @@ and the result of the round (tally, every transaction hash) in `.work/report.jso
 - Network access on first use (interfold release assets, `bb`, `circuits2.zkpassport.id`), free ports `4000`, `13151`, `13415`,
   `8090`, and several GB of disk.
 
+## `CrispFpc` tools
+
+- `pnpm fpc <command>`: operate a `CrispFpc` on a live network (testnet): deploy, fund, policy, admin handover, `prove`, `costs`
+  (`src/fpc.ts`; the runbook is `../contracts/crisp_fpc/README.md`). The admin key lives in its own state file, apart from the ops state. The ops state's ticket key is a **testnet-only** key for the ops proofs (`prove`, `ticket`) and the testnet policy: on a mainnet node `fpc init` makes none, every command refuses a state file that holds one, and `ticket` / `prove` / `deploy` / `set-policy` sign and send nothing there. The mainnet ticket key lives only on the CRISP server.
+- `pnpm fpc:local`: the ticket rules end to end on a local network (`aztec start --local-network`): a valid ticket sponsors a transaction
+  and the FPC is debited the receipt's fee; the same ticket, an expired one, a foreign signature, a teardown allowance and gas above the
+  cap are refused; a transaction whose app call reverts in public is included, paid by the FPC, and spends its ticket. It deploys its own
+  FPC, bridges Fee Juice from the local anvil (account 9 of the mnemonic below) and warps the clock past the policy's one-hour delay.
+  It is **not in CI**: no workflow starts a local network, and neither does `pnpm e2e` (which needs one already running).
+  If :8080 / :8545 are taken, start the network elsewhere and point the script at it:
+  `AZTEC_PORT=18080 AZTEC_ADMIN_PORT=18880 ANVIL_PORT=18545 P2P_PORT=40411 aztec start --local-network`, then
+  `AZTEC_NODE_URL=http://localhost:18080 L1_RPC_URL=http://localhost:18545 pnpm fpc:local` (about 100 s once the network is up). Last run: 2026-12-15, all
+  checks passed, including the reverting call (the script sends it through the base wallet's `sendTx`: the embedded wallet's pre-simulation stops at a public revert).
+
 ## Accounts
 
 The local network's sequencer publishes to L1 from the default anvil mnemonic's index 0, so the harness never sends from it (a second

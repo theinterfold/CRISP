@@ -7,6 +7,7 @@
 mod chain;
 pub use enroll::EnrollService;
 mod enroll;
+mod fee_ticket;
 mod members;
 mod proposals;
 mod rounds;

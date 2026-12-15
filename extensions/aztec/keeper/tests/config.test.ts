@@ -29,6 +29,20 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...env, [name]: undefined })).toThrow(name)
   })
 
+  it('pays Aztec fees through the SponsoredFPC unless told otherwise', () => {
+    expect(loadConfig(env).fee).toEqual({ mode: 'sponsored' })
+    expect(() => loadConfig({ ...env, AZTEC_FEE: 'free' })).toThrow(/AZTEC_FEE/)
+  })
+
+  it('pays from the keeper account when asked, which needs its keys', () => {
+    const account = { AZTEC_ACCOUNT_SECRET: '0x01', AZTEC_ACCOUNT_SALT: '0x02', AZTEC_ACCOUNT_SIGNING_KEY: '0x03' }
+    expect(loadConfig({ ...env, AZTEC_FEE: 'account', ...account }).fee).toEqual({
+      mode: 'account',
+      account: { secret: '0x01', salt: '0x02', signingKey: '0x03' },
+    })
+    expect(() => loadConfig({ ...env, AZTEC_FEE: 'account' })).toThrow(/AZTEC_ACCOUNT_SECRET/)
+  })
+
   it('selects the votes kind and refuses another', () => {
     expect(loadConfig({ ...env, CRISP_AZTEC_KIND: 'votes' }).kind).toBe('votes')
     expect(() => loadConfig({ ...env, CRISP_AZTEC_KIND: 'other' })).toThrow(/CRISP_AZTEC_KIND/)
