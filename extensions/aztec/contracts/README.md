@@ -201,6 +201,22 @@ const instance = await getContractInstanceFromInstantiationParams(artifact, { co
 
 Then the owner calls `setL2Program(address)` and, in the same session, renounces (the L1 deploy script does so on mainnet).
 
+### After deploying (testnet and mainnet)
+
+A deploy is not finished until the apps can register against it. Two testnet registrations broke on steps nobody listed.
+
+1. **Swap the vendored artifact in both apps.** crisp-signal (`app/src/lib/zkpassport-registry/CrispAztec.json`) and crisp-mobile
+   (`web/src/zkpassport-registry/CrispAztec.json`) vendor the CrispAztec artifact and refuse any other contract class. Copy this
+   build's `target/crisp_aztec-CrispAztec.json`, re-serialised without whitespace (`jq -c . < target/crisp_aztec-CrispAztec.json`), into
+   both, update the class and commit pin in each `zkpassport-registry/README.md`, and check that
+   `getContractClassFromArtifact(artifact)` equals the instance's `currentContractClassId` (read it from the node).
+2. **Check the published SDK against the ABI.** The apps pin a published `@crisp-e3/aztec`; its `CrispAztec` must read the fields the
+   contract returns. Diff the return structs of `get_round` and `get_config` in the artifact with what the SDK reads (for example
+   `input_limit` was renamed `census_limit` and 0.29.0 still read the old name: `getRound` threw `Cannot convert undefined to a
+   BigInt`). If the SDK lags, release a new one or confirm both apps carry an override for the affected method.
+3. **Smoke test through the website before announcing**: one real registration and one vote on a live poll through the deployed site
+   (mock document on testnet, a real passport on mainnet), not only scripts or SDK tests.
+
 ### Redeploy for a ZKPassport circuits release
 
 The contract is immutable and pinned to one circuits release, so when ZKPassport moves to a new minor (or the registry stops

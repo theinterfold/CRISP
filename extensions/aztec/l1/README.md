@@ -114,6 +114,10 @@ Governance-owned Interfold deployments need their owner to call `registerE3Progr
 is a recorded mock, or whose `imageId()` is not `OPENVM_IMAGE_ID`, and always deploys with mock documents off. Run the checklist in
 [`../contracts/README.md`](../contracts/README.md#mainnet-checklist) first.
 
+After the L2 `CrispAztec` is deployed and bound, follow [After deploying](../contracts/README.md#after-deploying-testnet-and-mainnet):
+swap the artifact vendored by crisp-signal and crisp-mobile, check the SDK against the ABI, and smoke-test one registration and one
+vote through the website before announcing.
+
 A rerun reuses the program recorded in `deployed_contracts.json` only if its on-chain constructor immutables (verifiers, image id,
 timing, bridge, mock flag, parameter hash) and bound Interfold match what the run requests; otherwise it fails listing the
 differences, and `REDEPLOY=true` deploys a new program. The `CRISPAztecProgram` recorded for Sepolia is the audited one (mock documents
