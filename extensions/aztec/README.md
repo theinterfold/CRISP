@@ -79,7 +79,7 @@ compute guest (a GPU box behind an ssh tunnel, or a Mac Studio) runs one script 
 pinned one and that the input and journal match the digests the server announced. It exits 3 while the round is not ready, 4 when
 it cannot be covered, 6 when a pin does not match.
 
-**What the operator installs**
+**What the operator installs.** `scripts/setup-cover-prover.sh` does all of it and checks it against the pins; [`docs/COVER_PROVER.md`](../../docs/COVER_PROVER.md) has the details, the cost and the list of what must be kept forever.
 
 - The availability guest's executable from the release: `guest-avail.vmexe`, whose SHA-256 and execution commitment are the
   `guest-avail` entry of [`openvm-images.json`](../../openvm-images.json). Use the released file: a local rebuild has another
