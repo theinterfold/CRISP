@@ -80,6 +80,18 @@ pub struct Config {
     /// is the first signer when both are set.
     #[serde(default)]
     pub avail_seeds: Option<String>,
+    /// With a remote program, the server holds the computation of a round until every accepted
+    /// input is posted to Avail. When the time left to the compute deadline no longer covers
+    /// `AVAIL_PROOF_LEAD_SECONDS` plus `AVAIL_GATE_COMPUTE_MARGIN_SECONDS`, it raises an error
+    /// alert and, with this set, stops holding. Off by default: a program that refuses a tally
+    /// without every post (the L1 check) loses the round either way, and releasing only makes sense
+    /// for one that does not.
+    #[serde(default)]
+    pub avail_gate_release_at_deadline: bool,
+    /// What the computation needs after the posts, on top of `AVAIL_PROOF_LEAD_SECONDS`: the FHE
+    /// sum and the proof. Default 7200.
+    #[serde(default)]
+    pub avail_gate_compute_margin_seconds: Option<u64>,
     /// Maximum bytes the service accepts for unfinished availability jobs.
     #[serde(default = "default_da_pending_bytes")]
     pub data_availability_max_pending_bytes: u64,
@@ -432,6 +444,11 @@ impl Config {
             }
         }
         seeds
+    }
+
+    /// `AVAIL_GATE_COMPUTE_MARGIN_SECONDS`, or two hours.
+    pub fn avail_gate_compute_margin(&self) -> u64 {
+        self.avail_gate_compute_margin_seconds.unwrap_or(7_200)
     }
 
     /// `AVAIL_PROOF_LEAD_SECONDS`, or the Avail finalization window when it is unset.

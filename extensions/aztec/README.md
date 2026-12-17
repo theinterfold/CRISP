@@ -50,7 +50,11 @@ See `contracts/README.md` for the entry points and the nationality commitment.
   accepted to Avail (`submit_data`, content hash `keccak256(ct)`, the hash in the input's `INPUT_COMMITTED` log) and keeps the
   coordinates and the VectorX bridge proof of each post. Staged ciphertexts that were never cast are never posted. The server
   holds the computation of a round until every accepted input is posted (`numInputs` from the root on L1 is the count it waits
-  for). Posting is idempotent across restarts; see the risks below.
+  for; leaf records of inputs ingested before this release are rebuilt from the stored round). Once the time left to the compute
+  deadline no longer covers `AVAIL_PROOF_LEAD_SECONDS` plus `AVAIL_GATE_COMPUTE_MARGIN_SECONDS`, it logs an error with the number
+  of unposted inputs on every check; `AVAIL_GATE_RELEASE_AT_DEADLINE=true` then lets the round compute anyway, which only makes
+  sense for a program that does not itself refuse a tally without every post. Every post keeps being polled for its bridge proof
+  until it has one, after its round ended too. Posting is idempotent across restarts; see the risks below.
 - **Finality.** The ROOT message is consumable on L1 only after the Aztec epoch proof; deployments set `remoteFinalityWindow`.
 
 ## Server
@@ -193,7 +197,9 @@ is built with `INTERFOLD_ADDRESS` and maps each log's 96-bit `round_id` to the f
   superseded re-votes, because they are leaves too. Posting starts from `INPUT_COMMITTED` logs in blocks that are not proven yet,
   so an input in a block that is later dropped is paid for and unused. A post is recorded as an intent before it is sent and as
   coordinates right after, keyed by content hash. A crash between Avail accepting a call and the coordinates reaching the
-  database can pay for one ciphertext twice, and a post that errors after Avail accepted it is retried. A server that lacks the
+  database can pay for one ciphertext twice, and a post that errors after Avail accepted it is retried, after a backoff (30 s doubling to 30 minutes) and, from 8 failures, only every 6
+  hours with an error alert on every pass, so that an Avail outage cannot drain the signers (signer 0 also pays for the round's
+  output). A server that lacks the
   bytes of an accepted input (another server's attestation made it) cannot post it, and the round is then held. The mock backend
   posts nothing and holds nothing back. Posting is not an L1 check: whether the program refuses a tally without it is decided
   by the program, not by this server.

@@ -865,14 +865,21 @@ impl AvailabilityService {
             other => anyhow::bail!("unsupported DATA_AVAILABILITY_MODE '{other}'"),
         };
         let remote_posting = if config.is_aztec() {
-            Some(Arc::new(RemotePosting::new(
-                db,
-                signers
-                    .iter()
-                    .map(|signer| Arc::clone(signer) as Arc<dyn DataAvailabilityPublisher>)
-                    .collect(),
-                avail_reader,
-            )?))
+            Some(Arc::new(
+                RemotePosting::new(
+                    db,
+                    signers
+                        .iter()
+                        .map(|signer| Arc::clone(signer) as Arc<dyn DataAvailabilityPublisher>)
+                        .collect(),
+                    avail_reader,
+                )?
+                .with_gate(remote_posting::GatePolicy {
+                    release_at_deadline: config.avail_gate_release_at_deadline,
+                    margin_seconds: config.avail_gate_compute_margin(),
+                    proof_lead_seconds: config.avail_proof_lead(),
+                }),
+            ))
         } else {
             None
         };
