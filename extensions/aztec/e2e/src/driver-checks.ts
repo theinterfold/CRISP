@@ -97,8 +97,8 @@ export const completeSignatureText = (text: string): string | undefined =>
 // -------------------------------------------------------------------------------------------------------------------------------
 
 export type VkHashes = { encryption: string; crisp: string }
-/** What the hashes depend on: the circuit sources (digest of `scripts/circuit-sources.mjs`, which includes the pinned Interfold release), the preset and the compilers. */
-export type VkCacheKey = { digest: string; preset: string; bb: string; nargo: string }
+/** What the hashes depend on: the circuit sources (digest of `scripts/circuit-sources.mjs`, which includes the pinned Interfold release), the scripts that derive them (`compile_circuits.sh`, `base-vk-hashes.mjs`), the preset and the compilers. */
+export type VkCacheKey = { digest: string; scripts: string; preset: string; bb: string; nargo: string }
 
 const hash32 = /^0x[0-9a-f]{64}$/
 
@@ -110,6 +110,7 @@ export const cachedVkHashes = (text: string | undefined, key: VkCacheKey): (VkHa
     const same =
       cache.key &&
       cache.key.digest === key.digest &&
+      cache.key.scripts === key.scripts &&
       cache.key.preset === key.preset &&
       cache.key.bb === key.bb &&
       cache.key.nargo === key.nargo &&
@@ -120,15 +121,4 @@ export const cachedVkHashes = (text: string | undefined, key: VkCacheKey): (VkHa
   } catch {
     return undefined
   }
-}
-
-/** The files `git status --porcelain` lists as modified or deleted now but did not before: what the derivation changed and must put back. */
-export const newlyModifiedFiles = (before: string, after: string): string[] => {
-  const paths = (porcelain: string) =>
-    porcelain
-      .split('\n')
-      .filter((line) => line.length > 3 && !line.startsWith('??'))
-      .map((line) => line.slice(3))
-  const was = new Set(paths(before))
-  return paths(after).filter((path) => !was.has(path))
 }

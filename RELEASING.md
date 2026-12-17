@@ -94,8 +94,8 @@ that `stage-preset-artifacts.mjs` records at staging time.
 The default SDK build is intentionally the lightweight testing build. It builds and ships only the
 real `insecure-64` bundle, plus resolver stubs for off-channel presets, so pull-request CI does not
 compile or bundle the large secure preset. Use the production channel, or
-`pnpm -C packages/crisp-sdk build:prod`, when the output must include real
-`insecure-64` and `secure-8192` bundles.
+`pnpm -C packages/crisp-sdk build:prod`, when the output must include real `insecure-64` and
+`secure-8192` bundles.
 
 ```sh
 # testing — insecure-64 under the `testing` tag, leaves the client alone
@@ -108,6 +108,22 @@ pnpm publish:packages --channel prod 0.20.0
 Add `--dry-run` to print the exact steps for a channel without changing anything. The script bumps
 all four packages, builds the SDK against the channel's preset set, and publishes in dependency
 order (`zk-inputs`, `sdk`, `contracts`, `aztec`). It never tags and never pushes.
+
+`pnpm publish:packages` runs `tsx` from the root devDependencies, so a plain `pnpm install` is
+enough. A preset's circuits are compiled only when its staged archive is out of date, so a retried
+release does not compile them again. `circuits/dist/<preset>/preset.json` records what the archive
+was built from, and the build (and `check-staged-preset.mjs`) compares it with the tree. It covers
+the `crisp`, `crisp_onchain`, `fold`, `fold_onchain` and library sources, the `nargo` and `bb`
+versions, and the hashes of the compiled fold circuits and generated verifiers, which the SDK and
+the contracts package ship straight from the same compile pass. Any difference compiles again.
+`pnpm build:presets --force` compiles regardless.
+
+### npm web authentication
+
+npm approves each publish in the browser. The publish needs an interactive terminal (a TTY, not a
+pipe or a detached job), and the approval has to arrive within a few minutes of the prompt. Expect
+one approval per package (four in all) unless npm reuses one. A timeout, `EOTP`, or a 404 from npm's
+web-auth poll means the approval did not arrive in time.
 
 ### The Aztec SDK
 
@@ -124,24 +140,29 @@ publish from the sources that the deployed contracts were compiled from. The bui
 takes the base circuits from `@crisp-e3/sdk` at run time.
 
 `check-dist.mjs` (`prepublishOnly`) refuses three builds: one whose artifacts are older than the
-contract sources, one that is older than its artifacts, and one whose artifact is not transpiled
-(it imports both entries).
+contract sources, one that is older than its artifacts, and one whose artifact is not transpiled (it
+imports both entries).
 
 What it leaves behind differs by channel. Production commits the bump so the tree and client stay on
 the production version. Testing restores the version bump because the deployable client does not
 track the testing channel. Either way, a failure restores the tree: a half-bumped workspace is worse
 than no bump, because the next `pnpm install` silently detaches the client from it.
 
-npm publication is not transactional. If npm accepts one or more packages before a later step fails,
-confirm that the working tree was restored, then resume the same version:
+npm publication is not transactional, so a failure from the first publish on keeps the version bump
+and prints the exact resume command. A failure before it (a build) restores the tree. Resume the
+same version:
 
 ```sh
 pnpm publish:packages --channel prod --resume 0.20.0
 ```
 
-`--resume` skips exact versions that npm already serves. Use it only for the same release attempt.
-Before you resume, wait until npm serves every version that it accepted, for example with
-`npm view @crisp-e3/zk-inputs@0.20.0 version`.
+`--resume` skips exact versions that npm already serves and accepts the version bump that the
+stopped attempt kept; any other uncommitted change still stops it. It refuses another version or
+channel than the one that attempt kept (the attempt records what it replaced in the git directory,
+which also makes `--skip-git` resumes restore correctly). Before you resume, wait until npm serves
+every version that it accepted, for example with `npm view @crisp-e3/zk-inputs@0.20.0 version`. To
+give up instead, restore the bumped files with the `git checkout --` command that the failure
+prints.
 
 npm processes a publish asynchronously, and it can take about an hour to serve the new version. The
 publisher therefore publishes all packages first. Then it waits until npm serves each new version,
@@ -182,8 +203,8 @@ pnpm upgrade:v19 -- --network mainnet \
 ```
 
 The identity file contains `appExeCommit`, `appVmCommit` and `halo2RuntimeCodeHash`. Verify these
-values against the compiled guest and the deployed Halo2 verifier. Use `--config` and
-`--deployment` when the operation uses separate protocol deployment records.
+values against the compiled guest and the deployed Halo2 verifier. Use `--config` and `--deployment`
+when the operation uses separate protocol deployment records.
 
 The script requires no active E3s or unreleased committees. It deploys the new Interfold
 implementation and the BFV routes. The unsigned batch upgrades Interfold and registers the parameter
