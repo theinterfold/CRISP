@@ -45,11 +45,14 @@ const PROVE_RETRY_MAX_SECONDS: u64 = 3_600;
 const PROVE_ALERT_ATTEMPTS: u32 = 3;
 /// A job that failed to start (an unreachable chain, say) is not started again for this long.
 const JOB_RETRY: Duration = Duration::from_secs(60);
+/// Staging a held output that failed (a node that is down, say) is tried again after this long.
+const STAGE_RETRY: Duration = Duration::from_secs(60);
 /// The range counts of a round are recomputed no more often than this: they read every post.
 const RANGE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 /// A state that lasts is logged again after this long.
 const LOG_REPEAT: Duration = Duration::from_secs(3_600);
 /// The alert that the round is lost unless its output is staged now repeats this often.
+const STAGE_LOG_REPEAT: Duration = Duration::from_secs(600);
 const LATE_ALERT_REPEAT: Duration = Duration::from_secs(600);
 /// An alert of the same level for the same round repeats no more often than this.
 const ALERT_REPEAT: Duration = Duration::from_secs(3_600);
@@ -300,6 +303,8 @@ pub(super) struct CoverPipeline {
     /// The rounds with a job running in this process.
     running: Mutex<HashSet<U256>>,
     job_failed_at: Mutex<HashMap<U256, Instant>>,
+    /// When staging a held output last failed, so the pass does not repeat it every few seconds.
+    stage_failed_at: Mutex<HashMap<U256, Instant>>,
     alerts: RangeAlerts,
     range_watch: Mutex<HashMap<U256, RangeWatch>>,
     /// The last message of each kind logged for a round, with the value it reported.
@@ -375,6 +380,7 @@ impl CoverPipeline {
             prover_slot: Arc::new(Semaphore::new(1)),
             running: Mutex::default(),
             job_failed_at: Mutex::default(),
+            stage_failed_at: Mutex::default(),
             alerts: settings.alerts,
             range_watch: Mutex::default(),
             logged: Mutex::default(),
@@ -744,6 +750,8 @@ impl AvailabilityService {
         }
         lock(&cover.range_watch).remove(&e3_id);
         lock(&cover.job_failed_at).remove(&e3_id);
+        lock(&cover.stage_failed_at).remove(&e3_id);
+        lock(&cover.logged).retain(|(round, _), _| *round != e3_id);
     }
 
     /// Whether a round still owes its output to the chain: the cover is enforced, the round has
@@ -862,6 +870,7 @@ impl AvailabilityService {
                 Ok(OutputAcceptance::Held)
             }
             Err(error) => {
+                lock(&cover.stage_failed_at).insert(round, Instant::now());
                 warn!("[e3_id={e3_id}] The aggregate ciphertext is held; staging it failed and is retried: {error:#}");
                 Ok(OutputAcceptance::Held)
             }
@@ -1004,7 +1013,22 @@ impl AvailabilityService {
                 cover.update_if(e3_id, record.root, record.n, CoverState::Tracking)?;
             }
             CoverState::NotRequired | CoverState::Ready(_) => {
-                self.complete_pending(cover, e3_id).await?;
+                let waiting = lock(&cover.stage_failed_at)
+                    .get(&e3_id)
+                    .is_some_and(|at| at.elapsed() < STAGE_RETRY);
+                if !waiting {
+                    match self.complete_pending(cover, e3_id).await {
+                        Ok(_) => {
+                            lock(&cover.stage_failed_at).remove(&e3_id);
+                        }
+                        Err(error) => {
+                            lock(&cover.stage_failed_at).insert(e3_id, Instant::now());
+                            if cover.should_log(e3_id, "stage", 0, STAGE_LOG_REPEAT) {
+                                warn!("[e3_id={e3_id}] Could not stage the held aggregate ciphertext; retrying every {STAGE_RETRY:?}: {error:#}");
+                            }
+                        }
+                    }
+                }
             }
             CoverState::Halted { until, .. } => {
                 if now >= *until {
@@ -1334,19 +1358,38 @@ impl Drop for WorkDir {
 
 const PID_FILE: &str = "worker.pid";
 
-/// Kill the process group of a worker: the worker and anything it started.
+/// Kill the process group of a worker: the worker and anything it started. A system call, not a
+/// `kill` binary, which a minimal image does not have.
 fn kill_group(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .status();
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    if pid > 1 {
+        // SAFETY: `kill` takes plain integers and has no memory effects.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
 }
 
-/// Whether `pid` is a process running `bin`: a pid from a file can have been reused.
+/// Whether `pid` is a process running `bin`: a pid from a file can have been reused. Linux reads
+/// `/proc/<pid>/cmdline`, which every image has; other systems (a development machine) ask `ps`.
 fn is_worker(pid: u32, bin: &str) -> bool {
-    std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "args="])
-        .output()
-        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(bin))
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+            String::from_utf8_lossy(&cmdline)
+                .replace('\0', " ")
+                .contains(bin)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .output()
+            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(bin))
+    }
 }
 
 /// Stop the workers that a previous process of this server left running and remove their
@@ -1909,6 +1952,7 @@ mod tests {
         validated: Mutex<Vec<Vec<u8>>>,
         /// `validate_output` fails, as an L1 read does.
         fail_validate: std::sync::atomic::AtomicBool,
+        validate_attempts: AtomicUsize,
     }
 
     impl StubChain {
@@ -1919,6 +1963,7 @@ mod tests {
                 check: Mutex::new(Ok(ProofCheck::CoverRequired)),
                 validated: Mutex::default(),
                 fail_validate: Default::default(),
+                validate_attempts: Default::default(),
             })
         }
     }
@@ -1956,6 +2001,7 @@ mod tests {
             _: B256,
             proof: Vec<u8>,
         ) -> anyhow::Result<()> {
+            self.validate_attempts.fetch_add(1, Ordering::SeqCst);
             if self.fail_validate.load(Ordering::SeqCst) {
                 anyhow::bail!("the node is down");
             }
@@ -2565,7 +2611,14 @@ mod tests {
             .is_some_and(|output| !output.staged));
         assert!(output_job(&service, &ciphertext).is_none());
 
+        // The passes that follow do not hammer the node: the failure is backed off.
+        assert_eq!(chain.validate_attempts.load(Ordering::SeqCst), 1);
+        settle(&service).await;
+        settle(&service).await;
+        assert_eq!(chain.validate_attempts.load(Ordering::SeqCst), 1);
+
         chain.fail_validate.store(false, Ordering::SeqCst);
+        lock(&service.cover.as_ref().unwrap().stage_failed_at).clear();
         settle(&service).await;
         assert!(output_job(&service, &ciphertext).is_some());
         // A repeated callback is the same statement: it answers with the job.
@@ -2907,7 +2960,13 @@ mod tests {
         settle(&service).await;
         assert!(service.cover_view(E3).unwrap().is_some());
 
+        let cover = service.cover.as_ref().unwrap();
+        assert!(cover.should_log(E3, "missing", 1, LOG_REPEAT));
+        assert!(!cover.should_log(E3, "missing", 1, LOG_REPEAT));
+
         service.finish_cover_round(E3);
+
+        assert!(lock(&cover.logged).is_empty());
 
         assert!(service.cover_view(E3).unwrap().is_none());
         assert!(!service.cover_outstanding(E3));
