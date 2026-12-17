@@ -1,0 +1,22 @@
+# Keeps the Signal services and the monitor away from the EC2 metadata service (IMDS). The instance profile that reads
+# /crisp-signal/mainnet/* is reachable from any process that can open 169.254.169.254; only the secrets loader, which runs as
+# root in ExecStartPre, may use it. The rule matches the uids of the services, so governance (ubuntu) and root are unaffected.
+# Install as /etc/systemd/system/crisp-signal-firewall.service; the rule file is /etc/crisp-signal/firewall.nft (its own nftables
+# table, so Docker's and the distribution's tables are never flushed). Enabled, it is loaded at every boot before the
+# services; the services require it and do not start without it.
+[Unit]
+Description=CRISP Signal: no IMDS for the service uids
+Documentation=https://github.com/theinterfold/crisp/tree/main/extensions/aztec/ops
+DefaultDependencies=no
+After=network-pre.target
+Before=network.target crisp-signal-server.service crisp-signal-keeper.service crisp-signal-monitor.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/crisp-signal/firewall.nft
+ExecStop=/usr/sbin/nft delete table inet crisp_signal
+
+[Install]
+WantedBy=multi-user.target

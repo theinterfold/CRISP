@@ -1,0 +1,11 @@
+# Every five minutes once enabled; not enabled until the services are.
+[Unit]
+Description=CRISP Signal host checks, every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

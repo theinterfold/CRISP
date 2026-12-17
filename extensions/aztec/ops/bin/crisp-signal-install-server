@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-3.0-only
+#
+# This file is provided WITHOUT ANY WARRANTY;
+# without even the implied warranty of MERCHANTABILITY
+# or FITNESS FOR A PARTICULAR PURPOSE.
+#
+# Unpack the server release from its published image, pinned by digest, into /opt/crisp-signal/server/<digest>/ and point
+# `current` at it. The unit runs these files directly (as governance runs its extracted binary), not the container: a container
+# would keep every `--env-file` secret in /var/lib/docker/containers/<id>/config.v2.json and show it to the docker group.
+#
+#   crisp-signal-install-server ghcr.io/theinterfold/crisp-server@sha256:<digest>
+#
+# The image is the source of truth for four things that must match: the server, the `bb` 6.0.0 that verifies staging passes, the
+# key it verifies against and the reference string. Docker is needed only here, to read the image; it is not a runtime dependency.
+set -euo pipefail
+
+image="${1:?Usage: crisp-signal-install-server ghcr.io/theinterfold/crisp-server@sha256:<digest>}"
+case "$image" in *@sha256:*) ;; *) echo "Pin the image by digest: $image" >&2; exit 2 ;; esac
+root="${SERVER_ROOT:-/opt/crisp-signal/server}"
+digest="${image##*@sha256:}"
+dest="$root/${digest:0:12}"
+
+if [ ! -x "$dest/server" ]; then
+  install -d -m 0755 "$root"
+  docker pull "$image" >/dev/null
+  work="$(mktemp -d -p "$root" .install.XXXXXX)"
+  container="$(docker create "$image")"
+  trap 'docker rm -f "$container" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+  docker cp "$container:/usr/local/bin/server" "$work/server"
+  docker cp "$container:/usr/local/bin/bb" "$work/bb"
+  docker cp "$container:/usr/local/share/crisp/staging_pass.vk" "$work/staging_pass.vk"
+  docker cp "$container:/usr/local/share/bb-crs" "$work/bb-crs"
+  [ "$("$work/bb" --version)" = "6.0.0" ] || { echo "bb is not 6.0.0" >&2; exit 1; }
+  echo "$image" >"$work/IMAGE"
+  chown -R root:root "$work"
+  chmod -R go-w,a+rX "$work"
+  mv "$work" "$dest"
+fi
+ln -sfn "$dest" "$root/current.new"
+mv -T "$root/current.new" "$root/current"
+echo "current -> $dest ($(cat "$dest/IMAGE"))"
