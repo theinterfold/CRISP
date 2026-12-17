@@ -194,11 +194,15 @@ confirmation it prints (`--confirm "<phrase>"` when there is no terminal). On a 
 sends anything: mock documents off, the registry, circuits 0.23.0, the secure-8192 hashes (derived with `pnpm base-vk-hashes secure-8192` and compared with the table
 above), the `poll.theinterfold.com` domain hash, the separators of `(1, <L1 program>)`, the Interfold, an L1 program that has code, no `l2Program` and this rollup's Inbox,
 Outbox and version, and the contract class equal to the vendored one (`--expect-class-id` for a deliberate new class). It prints the expected address (fixed by the
-`--salt`, default 0, and the deployer) and checks the deployed one against it.
+`--salt`, default 0, and the deployer) and checks the deployed one against it. The confirmation phrase names that address. On the mainnet an L1 program read that does not
+answer fails the check unless it is named in `--waive-l1-program-checks=<list>` (for a program of another shape); the prompt lists what was waived. A `--server-url`
+must serve chain 1 and the given L1 program, and the availability and ticket signers must not be well-known development keys. `fpc` needs `--expect-class-id` on the mainnet.
 
 1. `init` makes the deployer account (a state file under `e2e/.work/`; back it up) and prints its address. There is no SponsoredFPC on the mainnet.
 2. Fund it with Fee Juice: `bridge <amount>` (an L1 key holding the fee asset: `L1_PRIVATE_KEY`, `L1_RPC_URL`; an L1 transaction, so also dry run by default) or a
-   bridge made elsewhere to that address, whose claim goes in `--claim-file`. The first transaction pays with `FeeJuicePaymentMethodWithClaim`; the dry run
+   bridge made elsewhere to that address, whose claim goes in `--claim-file`. `bridge` saves the claim secret in the state file before it sends the deposit and keeps
+   every unspent claim (`status` lists them; `--claim <message hash>` picks one when several are eligible); after a crash the next command finds the deposit on L1 again, and
+   no new bridge starts while one is unresolved. The first transaction pays with `FeeJuicePaymentMethodWithClaim`; the dry run
    prints the Fee Juice it needs (simulated gas at the current price, twice over).
 3. `crisp --l1-program <addr> --server-url <CRISP server> | --signer-public-key <x‖y> --validity-seconds <≤ 7 d>`, then `--send`.
 4. `fpc --admin <address> --ticket-signer-public-key <x‖y>` deploys `CrispFpc` with the documented policy (6.5M L2 gas, 2,560 DA gas, fee caps 3x the price);

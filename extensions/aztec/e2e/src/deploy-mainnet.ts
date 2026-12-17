@@ -7,21 +7,23 @@
 // The deployment of `CrispAztec` and `CrispFpc` to an Aztec network, the one path that sends to the Aztec mainnet.
 //
 //   pnpm deploy:aztec-mainnet init              the deployer account's keys (state file, gitignored); prints the address to fund
-//   pnpm deploy:aztec-mainnet status            node, deployer, Fee Juice balance and the pending claim
-//   pnpm deploy:aztec-mainnet bridge <amount>   L1 -> Fee Juice portal -> the deployer (or --to <address>, e.g. the FPC); records the claim (an L1 transaction)
+//   pnpm deploy:aztec-mainnet status            node, deployer, Fee Juice balance and the claims
+//   pnpm deploy:aztec-mainnet bridge <amount>   L1 -> Fee Juice portal -> the deployer (or --to <address>, e.g. the FPC); an L1 transaction. The claim secret is made here and
+//                                               saved BEFORE the deposit is sent, so a crash cannot strand it; the next command finds the deposit again
 //   pnpm deploy:aztec-mainnet claim             claim a bridge made to another address (e.g. the FPC), paid by the deployer's Fee Juice
 //   pnpm deploy:aztec-mainnet crisp             deploy CrispAztec
 //   pnpm deploy:aztec-mainnet fpc               deploy CrispFpc
 //
 // Every command that sends (`bridge`, `crisp`, `fpc`) is a dry run unless `--send` is given: it checks, computes the class id and the
 // address, simulates, and prints what a send would cost. On an Aztec mainnet node (L1 chain 1) `--send` also needs a typed confirmation of the network:
-// the phrase the command prints, typed at the prompt or given as `--confirm <phrase>`. Nothing here sends to the Ethereum or Aztec mainnet
-// without both.
+// the phrase the command prints (it names what is sent: the address a deployment will have, the recipient and amount of a bridge), typed at the prompt
+// or given as `--confirm <phrase>`. Nothing here sends to the Ethereum or Aztec mainnet without both.
 //
 // On the Aztec mainnet `crisp` asserts, before anything is sent: mock documents off, ZKPassport's mainnet registry, circuits 0.23.0, the secure-8192
 // verification-key hashes (derived by `pnpm base-vk-hashes secure-8192` and compared with the documented ones), the poll.theinterfold.com domain hash, EIP-712
 // separators of (chain 1, the L1 program), the mainnet Interfold, an L1 program that has code, is wired to this rollup and has no `l2Program`
-// yet, and the contract class of the artifact equal to the one the apps vendor. The mainnet-only values cannot be overridden by a flag.
+// yet, and the contract class of the artifact equal to the one the apps vendor. The mainnet-only values cannot be overridden by a flag. What a program does
+// not answer on L1 fails there too, unless it is named in `--waive-l1-program-checks`; the confirmation prompt lists what was waived.
 //
 // Inputs are flags or the environment variables named in `OPTIONS`. Imports go to the SDK's source, not its build.
 
@@ -32,15 +34,14 @@ import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
 import { AztecAddress } from '@aztec-labs/aztec.js/addresses'
 import { getContractClassFromArtifact } from '@aztec-labs/aztec.js/contracts'
-import { L1FeeJuicePortalManager } from '@aztec-labs/aztec.js/ethereum'
 import { FeeJuicePaymentMethodWithClaim } from '@aztec-labs/aztec.js/fee'
 import { waitForL1ToL2MessageReady } from '@aztec-labs/aztec.js/messaging'
 import { createAztecNodeClient } from '@aztec-labs/aztec.js/node'
 import { FeeJuiceContract } from '@aztec-labs/aztec.js/protocol'
 import { getFeeJuiceBalance } from '@aztec-labs/aztec.js/utils'
 import { Fq, Fr } from '@aztec-labs/foundation/curves/bn254'
-import { createLogger } from '@aztec-labs/foundation/log'
 import type { NodeInfo } from '@aztec-labs/stdlib/contract'
+import { computeSecretHash } from '@aztec-labs/stdlib/hash'
 import type { AztecNode } from '@aztec-labs/stdlib/interfaces/client'
 import {
   type Address,
@@ -56,10 +57,11 @@ import {
   http,
   isHex,
   parseAbi,
+  parseEventLogs,
   publicActions,
   toHex,
 } from 'viem'
-import { privateKeyToAccount, publicKeyToAddress } from 'viem/accounts'
+import { mnemonicToAccount, privateKeyToAccount, publicKeyToAddress } from 'viem/accounts'
 import { foundry, mainnet, sepolia } from 'viem/chains'
 
 import { domainSeparator } from '../../sdk/src/ballot'
@@ -114,6 +116,10 @@ const json = (value: unknown) => JSON.stringify(value, (_, v) => (typeof v === '
 // Options
 // -------------------------------------------------------------------------------------------------------------------------------
 
+/** The L1 program reads `crisp` checks; on the mainnet each must answer, or be waived by name. */
+const L1_READS = ['l2Program', 'interfold', 'rollupVersion', 'inbox', 'outbox', 'allowMockDocuments', 'expectedParamsHash'] as const
+type L1Read = (typeof L1_READS)[number]
+
 /** `flag` is the command-line name, `env` the variable it falls back to. Mainnet-fixed values have no entry on purpose. */
 const OPTIONS = {
   node: { env: 'AZTEC_NODE_URL', help: 'Aztec node URL (required)' },
@@ -142,7 +148,12 @@ const OPTIONS = {
   },
   'claim-file': {
     env: 'CLAIM_FILE',
-    help: 'a claim from a bridge made elsewhere: {claimAmount, claimSecret, messageLeafIndex, messageHash, to?}',
+    help: 'a claim from a bridge made elsewhere: {claimAmount, claimSecret, messageLeafIndex, messageHash, to?} (read only; never removed)',
+  },
+  claim: { env: undefined, help: 'which claim to spend, by its message hash or secret hash, when several are eligible' },
+  'waive-l1-program-checks': {
+    env: undefined,
+    help: `crisp, mainnet: comma list of L1 program reads allowed to go unanswered (${L1_READS.join(', ')}); the confirmation prompt lists the ones used`,
   },
   to: { env: undefined, help: 'bridge: the Aztec address to bridge to (default the deployer)' },
   'l1-private-key': { env: 'L1_PRIVATE_KEY', help: 'bridge: the L1 key that pays (never printed)' },
@@ -223,10 +234,26 @@ const connectNetwork = async (): Promise<Network> => {
 }
 
 type Keys = { secret: string; salt: string; signingKey: string }
-/** `to` is who the bridge paid (absent: the deployer). Only a claim to the deployer pays for a deployment; one to another address is claimed by `claim`. */
-type Claim = { claimAmount: string; claimSecret: string; messageLeafIndex: string; messageHash: string; to?: string }
+/**
+ * A Fee Juice bridge. It is saved with its secret BEFORE the L1 deposit is sent; `messageLeafIndex` and `messageHash` are filled from the portal's event once the
+ * deposit is mined (or found later by `settleClaims` after a crash). `to` is who the bridge paid: only a claim to the deployer pays for a deployment.
+ */
+type Claim = {
+  secretHash: string
+  claimSecret: string
+  claimAmount: string
+  to: string
+  /** The L1 block before the deposit was sent: where `settleClaims` starts looking for it. */
+  fromBlock?: string
+  l1TxHash?: string
+  messageLeafIndex?: string
+  messageHash?: string
+  /** Read from `--claim-file`: never saved, never removed. */
+  fromFile?: boolean
+}
+type DepositedClaim = Claim & { messageLeafIndex: string; messageHash: string }
 type Deployed = { address: string; classId: string; salt: string; txHash?: string; deployedAt: string }
-type DeployState = { account: Keys; claim?: Claim; crisp?: Deployed; fpc?: Deployed }
+type DeployState = { account: Keys; claims?: Claim[]; crisp?: Deployed; fpc?: Deployed }
 
 const statePath = (network: Network) =>
   option('state') ?? join(E2E_DIR, '.work', `deploy-${network.l1ChainId}-${network.rollupVersion}.json`)
@@ -244,13 +271,20 @@ const saveState = (network: Network, state: DeployState) => {
 const connect = (network: Network, state: DeployState, prove: boolean) =>
   connectAztec(network.url, { account: accountKeysFromHex(state.account), feeFromAccount: true, prove })
 
-/** The phrase that confirms a send to the Aztec mainnet: the network and its rollup version, so a copy of an old command does not confirm a new one. */
-const confirmation = (what: string, network: Network) => `${what} aztec-mainnet ${network.rollupVersion}`
+/**
+ * The phrase that confirms a send to the mainnet: the network, its rollup version and what is sent (the address a deployment will have, the
+ * recipient and amount of a bridge), so a phrase that confirmed one command does not confirm another.
+ */
+const confirmation = (what: string, network: Network, target: string) => `${what} aztec-mainnet ${network.rollupVersion} ${target}`
+
+/** What the checks let pass on the mainnet by waiver: shown where the operator confirms. */
+const usedWaivers: string[] = []
 
 /** A send on the Aztec mainnet needs `--send` and this phrase, typed or given. Elsewhere `--send` is enough. */
 const confirmSend = async (phrase: string, network: Network, l1Chain = network.l1ChainId) => {
   if (!send) return
   if (l1Chain !== MAINNET.l1ChainId) return
+  if (usedWaivers.length > 0) console.log(`WAIVED L1 program checks: ${usedWaivers.join(', ')}`)
   const given = option('confirm')
   if (given !== undefined) {
     if (given !== phrase) throw new Error(`--confirm does not match: expected "${phrase}"`)
@@ -275,24 +309,107 @@ const dryRunNote = () => {
 // Fee Juice: the deployer's own balance, or a claim from a bridge
 // -------------------------------------------------------------------------------------------------------------------------------
 
-const loadClaim = (state: DeployState): Claim | undefined => {
+const isDeposited = (claim: Claim): claim is DepositedClaim => claim.messageHash !== undefined && claim.messageLeafIndex !== undefined
+
+const portalEvent = parseAbi([
+  'event DepositToAztecPublic(bytes32 indexed to, uint256 amount, bytes32 secretHash, bytes32 key, uint256 index)',
+])
+
+/** Every claim: the state's and the one in `--claim-file`. */
+const claimsOf = (state: DeployState, deployer: AztecAddress): Claim[] => {
+  const claims = [...(state.claims ?? [])]
   const file = option('claim-file')
-  if (!file) return state.claim
-  const claim = JSON.parse(readFileSync(file, 'utf8')) as Claim
-  for (const field of ['claimAmount', 'claimSecret', 'messageLeafIndex', 'messageHash'] as const) {
-    if (claim[field] === undefined) throw new Error(`${file} has no ${field}`)
+  if (file) {
+    const given = JSON.parse(readFileSync(file, 'utf8')) as Partial<Claim>
+    for (const field of ['claimAmount', 'claimSecret', 'messageLeafIndex', 'messageHash'] as const) {
+      if (given[field] === undefined) throw new Error(`${file} has no ${field}`)
+    }
+    claims.push({
+      ...(given as DepositedClaim),
+      secretHash: `file:${given.messageHash}`,
+      to: given.to ?? deployer.toString(),
+      fromFile: true,
+    })
   }
-  return claim
+  return claims
 }
 
-const claimPayment = (session: AztecSession, claim: Claim) =>
+/**
+ * Finds the L1 deposit of every claim that has none recorded (a crash or a timeout between sending it and reading its receipt) and fills the
+ * message in. Needs the L1 RPC; without it, pending claims are reported and stay pending.
+ */
+const settleClaims = async (network: Network, state: DeployState) => {
+  const pending = (state.claims ?? []).filter((claim) => !isDeposited(claim))
+  if (pending.length === 0) return
+  if (!option('l1-rpc')) {
+    for (const claim of pending)
+      warn(
+        'a bridge has no recorded deposit',
+        `secret hash ${claim.secretHash}: pass --l1-rpc to look for it on L1 (do not bridge again before it is resolved)`,
+      )
+    return
+  }
+  const client = l1Client()
+  const portal = getAddress(network.info.l1ContractAddresses.feeJuicePortalAddress.toString())
+  for (const claim of pending) {
+    const logs = parseEventLogs({
+      abi: portalEvent,
+      logs: await client.getLogs({
+        address: portal,
+        event: portalEvent[0],
+        args: { to: claim.to as Hex },
+        fromBlock: BigInt(claim.fromBlock ?? 0),
+      }),
+    })
+    const found = logs.find((log) => log.args.secretHash?.toLowerCase() === claim.secretHash.toLowerCase())
+    if (found) {
+      claim.messageHash = found.args.key
+      claim.messageLeafIndex = found.args.index!.toString()
+      claim.l1TxHash = found.transactionHash
+      saveState(network, state)
+      note('found the deposit of a bridge', `${fj(BigInt(claim.claimAmount))} to ${claim.to}, message ${claim.messageHash}`)
+    } else
+      warn(
+        'the deposit of a bridge is not on L1',
+        `secret hash ${claim.secretHash}${claim.l1TxHash ? `, sent as ${claim.l1TxHash}` : ''}: not mined (yet?)`,
+      )
+  }
+}
+
+/**
+ * The claim to spend among the deposited ones that `eligible` accepts: the one `--claim` names, the only one, or none. Several without `--claim` is an error: a
+ * deployment must not guess which of the operator's deposits to use.
+ */
+const selectClaim = (claims: Claim[], eligible: (claim: DepositedClaim) => boolean, what: string): DepositedClaim | undefined => {
+  const named = option('claim')?.toLowerCase()
+  const candidates = claims.filter(isDeposited).filter(eligible)
+  if (named) {
+    const found = candidates.find((claim) => claim.messageHash.toLowerCase() === named || claim.secretHash.toLowerCase() === named)
+    if (!found) throw new Error(`--claim ${named} is not a deposited claim ${what}`)
+    return found
+  }
+  if (candidates.length > 1)
+    throw new Error(
+      `${candidates.length} claims ${what}: name one with --claim <message hash>:\n${candidates.map((c) => `  ${c.messageHash} ${fj(BigInt(c.claimAmount))} to ${c.to}`).join('\n')}`,
+    )
+  return candidates[0]
+}
+
+/** Drops a spent claim from the state (a claim from `--claim-file` is not the state's). */
+const spendClaim = (network: Network, state: DeployState, claim: Claim) => {
+  if (claim.fromFile) return
+  state.claims = (state.claims ?? []).filter((c) => c.secretHash !== claim.secretHash)
+  saveState(network, state)
+}
+
+const claimPayment = (session: AztecSession, claim: DepositedClaim) =>
   new FeeJuicePaymentMethodWithClaim(session.address, {
     claimAmount: BigInt(claim.claimAmount),
     claimSecret: Fr.fromHexString(claim.claimSecret),
     messageLeafIndex: BigInt(claim.messageLeafIndex),
   })
 
-const waitForClaimMessage = async (network: Network, claim: Claim) => {
+const waitForClaimMessage = async (network: Network, claim: DepositedClaim) => {
   const ready = await waitForL1ToL2MessageReady(network.node, Fr.fromHexString(claim.messageHash), { timeoutSeconds: 30 * 60 })
   if (!ready) throw new Error('the bridge message did not reach an L2 block in time')
 }
@@ -357,16 +474,19 @@ const simulate = async (
  * claims it) or the balance. Returns the fee options of the first transaction.
  */
 const planFee = async (network: Network, session: AztecSession, state: DeployState, simulated: Simulated) => {
+  await settleClaims(network, state)
   const balance = await getFeeJuiceBalance(session.address, network.node)
-  const pending = loadClaim(state)
-  const claim = pending && (!pending.to || pending.to === session.address.toString()) ? pending : undefined
-  if (pending && !claim) note('a pending claim is for another address', `${pending.to}: \`claim\` sends it`)
+  const claims = claimsOf(state, session.address)
+  for (const other of claims.filter((c) => c.to !== session.address.toString() && !c.fromFile))
+    note('a claim is for another address', `${other.to}: \`claim\` sends it`)
+  const claim = selectClaim(claims, (c) => c.to === session.address.toString(), 'to the deployer')
   note('deployer', session.address.toString())
   note('Fee Juice balance of the deployer', fj(balance))
-  if (claim) note('pending claim', `${fj(BigInt(claim.claimAmount))} (message ${claim.messageHash})`)
+  if (claim) note('claim to spend in the first transaction', `${fj(BigInt(claim.claimAmount))} (message ${claim.messageHash})`)
+  const payment = claim ? { paymentMethod: claimPayment(session, claim) } : {}
   if ('error' in simulated) {
     note('Fee Juice needed', 'unknown: the simulation did not run')
-    return { fee: claim ? { paymentMethod: claimPayment(session, claim) } : {}, claim }
+    return { fee: payment, claim }
   }
   const estimate = await estimateFee(network, simulated.gas)
   note('simulated gas', `${simulated.gas.l2Gas} L2, ${simulated.gas.daGas} DA`)
@@ -382,7 +502,7 @@ const planFee = async (network: Network, session: AztecSession, state: DeploySta
       'to fund it',
       `\`bridge <amount>\` (an L1 key holding the fee asset), or bridge to ${session.address.toString()} yourself and pass the claim as --claim-file`,
     )
-  return { fee: claim ? { paymentMethod: claimPayment(session, claim) } : {}, claim }
+  return { fee: payment, claim }
 }
 
 // -------------------------------------------------------------------------------------------------------------------------------
@@ -404,6 +524,8 @@ const programAbi = parseAbi([
   'function imageId() view returns (bytes32)',
 ])
 const interfoldOwnerAbi = parseAbi(['function owner() view returns (address)'])
+const handlerAbi = parseAbi(['function mintAmount() view returns (uint256)', 'function mint(address recipient)'])
+const depositAbi = parseAbi(['function depositToAztecPublic(bytes32 to, uint256 amount, bytes32 secretHash) returns (bytes32, uint256)'])
 
 const attempt = async <T>(read: () => Promise<T>): Promise<{ value: T } | { error: string }> => {
   try {
@@ -417,7 +539,19 @@ const attempt = async <T>(read: () => Promise<T>): Promise<{ value: T } | { erro
   }
 }
 
-/** The L1 program the L2 contract is wired to: it must have code and no `l2Program` yet; the rest of its shape is checked where it answers. */
+const waivedReads = (): Set<L1Read> => {
+  const given = option('waive-l1-program-checks')
+  const names = given ? given.split(',').map((name) => name.trim()) : []
+  for (const name of names)
+    if (!(L1_READS as readonly string[]).includes(name))
+      throw new Error(`--waive-l1-program-checks: unknown read "${name}" (${L1_READS.join(', ')})`)
+  return new Set(names as L1Read[])
+}
+
+/**
+ * The L1 program the L2 contract is wired to: it must have code and no `l2Program` yet, and say what it is wired to. Each read that does not answer
+ * fails on the mainnet unless `--waive-l1-program-checks` names it (an L1 program of another shape); the waivers used are shown where the send is confirmed.
+ */
 const checkL1Program = async (network: Network, program: Address, interfold: Address) => {
   const client = l1Client()
   const chainId = await client.getChainId()
@@ -429,22 +563,29 @@ const checkL1Program = async (network: Network, program: Address, interfold: Add
   const code = await client.getCode({ address: program })
   check(code !== undefined && code !== '0x', 'the L1 program has code', program)
   if (!code || code === '0x') return
-  const read = <T extends (typeof programAbi)[number]['name']>(functionName: T) =>
+  const waived = waivedReads()
+  const read = (functionName: (typeof programAbi)[number]['name']) =>
     attempt(() => client.readContract({ address: program, abi: programAbi, functionName } as never) as Promise<unknown>)
 
-  const l2 = await read('l2Program')
-  if ('error' in l2) {
-    check(false, 'the L1 program answers l2Program()', `${l2.error} (is it a CRISPAztecProgram?)`)
-    return
+  /** The value of a read, or undefined when the program does not answer: a failure on the mainnet, a waiver if named, a warning elsewhere. */
+  const answer = async (name: L1Read, what: string): Promise<unknown | undefined> => {
+    const result = await read(name)
+    if ('value' in result) return result.value
+    if (!network.mainnet) warn(`${what}: not checked`, `${name}() did not answer`)
+    else if (waived.has(name)) {
+      warn(`${what}: WAIVED`, `${name}() did not answer`)
+      usedWaivers.push(name)
+    } else
+      check(false, what, `${name}() did not answer (${result.error}); --waive-l1-program-checks=${name} accepts a program of another shape`)
+    return undefined
   }
-  check(/^0x0*$/.test(l2.value as string), 'the L1 program has no l2Program yet (setL2Program is one-shot)', String(l2.value))
 
-  // Only code and an unset `l2Program` are required of every program. What else the program exposes is checked when it answers and
-  // reported when it does not: the program's shape is not pinned here.
-  const verify = async (functionName: (typeof programAbi)[number]['name'], what: string, ok: (value: unknown) => boolean) => {
-    const result = await read(functionName as never)
-    if ('error' in result) warn(`${what}: not checked`, `${functionName}() did not answer`)
-    else check(ok(result.value), what, String(result.value))
+  const l2 = await answer('l2Program', 'the L1 program has no l2Program yet (setL2Program is one-shot)')
+  if (l2 !== undefined) check(/^0x0*$/.test(l2 as string), 'the L1 program has no l2Program yet (setL2Program is one-shot)', String(l2))
+
+  const verify = async (name: L1Read, what: string, ok: (value: unknown) => boolean) => {
+    const value = await answer(name, what)
+    if (value !== undefined) check(ok(value), what, String(value))
   }
   await verify('rollupVersion', "the L1 program's rollup version is the node's", (v) => Number(v) === network.rollupVersion)
   await verify(
@@ -458,10 +599,11 @@ const checkL1Program = async (network: Network, program: Address, interfold: Add
     (v) => getAddress(v as string) === getAddress(network.info.l1ContractAddresses.outboxAddress.toString()),
   )
 
-  const bound = await read('interfold')
-  if ('value' in bound && !/^0x0*$/.test(bound.value as string))
-    check(getAddress(bound.value as string) === interfold, 'the L1 program is bound to this Interfold', String(bound.value))
-  else note('the L1 program is not bound to an Interfold yet', 'expected: bindInterfold comes after the DAO registers it')
+  const bound = await answer('interfold', 'the L1 program says which Interfold it is bound to')
+  if (bound !== undefined && !/^0x0*$/.test(bound as string))
+    check(getAddress(bound as string) === interfold, 'the L1 program is bound to this Interfold', String(bound))
+  else if (bound !== undefined)
+    note('the L1 program is not bound to an Interfold yet', 'expected: bindInterfold comes after the DAO registers it')
 
   if (network.mainnet) {
     await verify('allowMockDocuments', 'the L1 program refuses mock documents', (v) => v === false)
@@ -474,6 +616,16 @@ const checkL1Program = async (network: Network, program: Address, interfold: Add
   const interfoldOwner = await attempt(() => client.readContract({ address: interfold, abi: interfoldOwnerAbi, functionName: 'owner' }))
   note('the Interfold owner', 'value' in interfoldOwner ? String(interfoldOwner.value) : interfoldOwner.error)
 }
+
+/** Addresses of the keys of the repo's harnesses and of anvil / hardhat: never the signer of a mainnet contract. */
+const DEV_MNEMONICS = [
+  'test test test test test test test test test test test junk',
+  'legal winner thank year wave sausage worth useful legal winner thank yellow',
+]
+const isDevKeyAddress = (address: Address) =>
+  DEV_MNEMONICS.some((mnemonic) =>
+    Array.from({ length: 20 }, (_, addressIndex) => mnemonicToAccount(mnemonic, { addressIndex }).address).some((dev) => dev === address),
+  )
 
 // -------------------------------------------------------------------------------------------------------------------------------
 // crisp
@@ -507,7 +659,7 @@ const vendoredMainnetConstants = () => {
   return { registry, version: version ? Number(version) : undefined }
 }
 
-const publicKeyOf = async (): Promise<{ key: Hex; signer?: Address; source: string }> => {
+const publicKeyOf = async (): Promise<{ key: Hex; signer?: Address; chainId?: number; program?: Address; source: string }> => {
   const given = option('signer-public-key')
   const serverUrl = option('server-url')
   if (given && serverUrl) throw new Error('Give the availability signer public key or the CRISP server URL, not both')
@@ -520,6 +672,8 @@ const publicKeyOf = async (): Promise<{ key: Hex; signer?: Address; source: stri
   return {
     key: config.signer_public_key,
     signer: config.signer,
+    chainId: config.chain_id,
+    program: config.program,
     source: `${serverUrl} (chain ${config.chain_id}, program ${config.program})`,
   }
 }
@@ -547,15 +701,15 @@ const buildCrispParams = async (
   const nonMainnetOnly = ['zkpassport-domain', 'registry', 'preset', 'vk-hashes'] as const
   if (network.mainnet) {
     for (const name of nonMainnetOnly)
-      if ((flags as Record<string, unknown>)[name] !== undefined)
-        throw new Error(`--${name} is for networks other than the mainnet: the mainnet value is fixed`)
+      if (option(name) !== undefined)
+        throw new Error(`--${name} / ${OPTIONS[name].env} is for networks other than the mainnet: the mainnet value is fixed`)
     if (flags['allow-mock-documents']) throw new Error('--allow-mock-documents is for networks other than the mainnet')
   }
   const preset = network.mainnet ? MAINNET.preset : (option('preset') ?? 'insecure-64')
   if (preset !== 'insecure-64' && preset !== 'secure-8192') throw new Error('--preset is insecure-64 or secure-8192')
 
   const interfold = getAddress(network.mainnet ? (option('interfold') ?? MAINNET.interfold) : required('interfold'))
-  const { key, signer, source } = await publicKeyOf()
+  const { key, signer, chainId, program, source } = await publicKeyOf()
   const signerPublicKey = normalizePublicKey(key)
   const validity = option('validity-seconds')
   if (network.mainnet && validity === undefined)
@@ -600,6 +754,12 @@ const buildCrispParams = async (
   const signerAddress = publicKeyToAddress(`0x04${signerPublicKey.slice(2)}`)
   if (signer)
     check(getAddress(signer) === signerAddress, 'the server reports the signer of that public key', `${signer} / ${signerAddress}`)
+  // The server signs attestations under its own (chain, program) domain: a server wired to another chain or program (a staging one) is the wrong signer.
+  if (chainId !== undefined)
+    check(chainId === network.l1ChainId, 'the server serves this L1 chain', `server chain ${chainId}, node L1 chain ${network.l1ChainId}`)
+  if (program !== undefined)
+    check(getAddress(program) === l1Program, 'the server serves this L1 program', `server program ${program}, --l1-program ${l1Program}`)
+  if (network.mainnet) check(!isDevKeyAddress(signerAddress), 'the availability signer is not a well-known development key', signerAddress)
   note(
     'constructor values',
     json({
@@ -719,8 +879,13 @@ const commands: Record<string, () => Promise<void>> = {
       )
       note('deployer', session.address.toString())
       note('Fee Juice balance of the deployer', fj(await getFeeJuiceBalance(session.address, network.node)))
-      const claim = loadClaim(state)
-      note('pending claim', claim ? `${fj(BigInt(claim.claimAmount))}, message ${claim.messageHash}` : 'none')
+      await settleClaims(network, state)
+      const claims = claimsOf(state, session.address)
+      note('claims', claims.length === 0 ? 'none' : '')
+      for (const claim of claims)
+        console.log(
+          `       ${fj(BigInt(claim.claimAmount))} to ${claim.to}: ${isDeposited(claim) ? `message ${claim.messageHash}` : `NO DEPOSIT RECORDED (secret hash ${claim.secretHash})`}`,
+        )
       for (const [name, deployed] of [
         ['CrispAztec', state.crisp],
         ['CrispFpc', state.fpc],
@@ -756,39 +921,100 @@ const commands: Record<string, () => Promise<void>> = {
         rpcUrls: { default: { http: [required('l1-rpc')] } },
       })
     const l1 = createWalletClient({ account, chain, transport: http(required('l1-rpc')) }).extend(publicActions)
-    const wanted = mint ? undefined : BigInt(amount!) * FJ
     const session = await connect(network, state, false)
     try {
+      const rpcChain = await l1.getChainId()
+      check(rpcChain === l1ChainId, 'the L1 RPC is the chain the rollup settles on', `RPC chain ${rpcChain}, node L1 chain ${l1ChainId}`)
+      await settleClaims(network, state)
+      const unresolved = (state.claims ?? []).filter((claim) => !isDeposited(claim))
+      check(
+        unresolved.length === 0,
+        'no earlier bridge is unresolved',
+        unresolved.map((claim) => `secret hash ${claim.secretHash}`).join('; ') +
+          (unresolved.length ? ' (its deposit may still land: wait for it, or remove the entry from the state file if it never will)' : ''),
+      )
+      const unspent = (state.claims ?? []).filter(isDeposited)
+      if (unspent.length > 0) note('unspent claims already in the state', `${unspent.length}: \`status\` lists them, \`--claim\` picks one`)
+
       const feeAsset = getAddress(network.info.l1ContractAddresses.feeJuiceAddress.toString())
+      const portal = getAddress(network.info.l1ContractAddresses.feeJuicePortalAddress.toString())
+      const handler = network.info.l1ContractAddresses.feeAssetHandlerAddress
       const holds = (await l1.readContract({
         address: feeAsset,
         abi: erc20Abi,
         functionName: 'balanceOf',
         args: [account.address],
       })) as bigint
+      let wanted: bigint
+      if (mint) {
+        if (!handler || handler.isZero()) throw new Error('this network has no fee asset faucet')
+        wanted = (await l1.readContract({ address: getAddress(handler.toString()), abi: handlerAbi, functionName: 'mintAmount' })) as bigint
+      } else wanted = BigInt(amount!) * FJ
       const target = option('to')
       const to = target ? parseAztecAddress(target, '--to') : session.address
       note('to', `${to.toString()}${to.equals(session.address) ? ' (the deployer)' : ''}`)
-      note('portal', network.info.l1ContractAddresses.feeJuicePortalAddress.toString())
+      note('portal', portal)
       note('L1 account', account.address)
       note('L1 fee asset balance', `${fj(holds)} of ${feeAsset}`)
-      note('amount', mint ? "the faucet's mint (1000 FJ)" : fj(wanted!))
-      check(mint || holds >= wanted!, 'the L1 account holds the amount', fj(holds))
+      note('amount', `${fj(wanted)}${mint ? ' (the faucet mints it first)' : ''}`)
+      check(mint || holds >= wanted, 'the L1 account holds the amount', fj(holds))
       requireChecks()
       if (!send) return dryRunNote()
-      await confirmSend(confirmation('bridge', network), network)
-      const portal = await L1FeeJuicePortalManager.new(network.node, l1 as never, createLogger('deploy:bridge'))
-      const claim = await portal.bridgeTokensPublic(to, wanted, mint)
-      state.claim = {
-        claimAmount: claim.claimAmount.toString(),
-        claimSecret: claim.claimSecret.toString(),
-        messageLeafIndex: claim.messageLeafIndex.toString(),
-        messageHash: claim.messageHash.toString(),
+      await confirmSend(confirmation('bridge', network, `${fj(wanted)} to ${to.toString()}`), network)
+
+      // The secret is made here and saved before anything is sent: the deposit can land after a timeout or a crash, and without the secret it cannot be claimed.
+      const secret = Fr.random()
+      const claim: Claim = {
+        secretHash: (await computeSecretHash(secret)).toString(),
+        claimSecret: secret.toString(),
+        claimAmount: wanted.toString(),
         to: to.toString(),
+        fromBlock: (await l1.getBlockNumber()).toString(),
       }
+      state.claims = [...(state.claims ?? []), claim]
+      saveState(network, state)
+      const mined = async (hash: Hex) => {
+        const receipt = await l1.waitForTransactionReceipt({ hash, timeout: 10 * 60_000 })
+        if (receipt.status !== 'success') throw new Error(`L1 transaction ${hash} reverted`)
+        return receipt
+      }
+      if (mint)
+        await mined(
+          await l1.writeContract({
+            address: getAddress(handler!.toString()),
+            abi: handlerAbi,
+            functionName: 'mint',
+            args: [account.address],
+          }),
+        )
+      const allowance = (await l1.readContract({
+        address: feeAsset,
+        abi: erc20Abi,
+        functionName: 'allowance',
+        args: [account.address, portal],
+      })) as bigint
+      if (allowance < wanted)
+        await mined(await l1.writeContract({ address: feeAsset, abi: erc20Abi, functionName: 'approve', args: [portal, wanted] }))
+      const hash = await l1.writeContract({
+        address: portal,
+        abi: depositAbi,
+        functionName: 'depositToAztecPublic',
+        args: [to.toString() as Hex, wanted, claim.secretHash as Hex],
+      })
+      claim.l1TxHash = hash
+      saveState(network, state)
+      const receipt = await mined(hash)
+      const event = parseEventLogs({ abi: portalEvent, logs: receipt.logs }).find(
+        (log) =>
+          log.address.toLowerCase() === portal.toLowerCase() && log.args.secretHash?.toLowerCase() === claim.secretHash.toLowerCase(),
+      )
+      if (!event)
+        throw new Error(`The deposit ${hash} has no DepositToAztecPublic event for this claim; the next command looks for it again`)
+      claim.messageHash = event.args.key
+      claim.messageLeafIndex = event.args.index!.toString()
       saveState(network, state)
       console.log(
-        `bridged ${fj(claim.claimAmount)} to ${to.toString()}; the claim is in ${statePath(network)}: ${to.equals(session.address) ? 'the next `crisp` or `fpc` send claims it in its first transaction' : 'run `claim` once the message is in an L2 block'}`,
+        `bridged ${fj(wanted)} to ${to.toString()} (L1 ${hash}); the claim is in ${statePath(network)}: ${to.equals(session.address) ? 'the next `crisp` or `fpc` send claims it in its first transaction' : 'run `claim` once the message is in an L2 block'}`,
       )
     } finally {
       await session.stop()
@@ -798,19 +1024,29 @@ const commands: Record<string, () => Promise<void>> = {
   async claim() {
     const network = await connectNetwork()
     const state = loadState(network)
-    const claim = loadClaim(state)
-    if (!claim?.to)
-      throw new Error('nothing to claim: `bridge <amount> --to <address>` first (a claim to the deployer is spent by the next deployment)')
-    const to = parseAztecAddress(claim.to, 'the claim recipient')
     const session = await connect(network, state, send)
     try {
+      await settleClaims(network, state)
+      const claim = selectClaim(
+        claimsOf(state, session.address),
+        (c) => option('claim') !== undefined || c.to !== session.address.toString(),
+        'for another address than the deployer',
+      )
+      if (!claim)
+        throw new Error(
+          'nothing to claim: `bridge <amount> --to <address>` first (a claim to the deployer is spent by the next deployment)',
+        )
+      const to = parseAztecAddress(claim.to, 'the claim recipient')
       const balance = await getFeeJuiceBalance(session.address, network.node)
-      note('claim', `${fj(BigInt(claim.claimAmount))} to ${to.toString()} (now holds ${fj(await getFeeJuiceBalance(to, network.node))})`)
+      note(
+        'claim',
+        `${fj(BigInt(claim.claimAmount))} to ${to.toString()} (now holds ${fj(await getFeeJuiceBalance(to, network.node))}), message ${claim.messageHash}`,
+      )
       note('paid by the deployer', `${session.address.toString()}, ${fj(balance)}`)
       check(balance > 0n || !send, 'the deployer has Fee Juice to pay for the claim', fj(balance))
       requireChecks()
       if (!send) return dryRunNote()
-      await confirmSend(confirmation('claim on', network), network)
+      await confirmSend(confirmation('claim', network, `${claim.messageHash} to ${to.toString()}`), network)
       await waitForClaimMessage(network, claim)
       const call = FeeJuiceContract.at(session.wallet).methods.claim(
         to,
@@ -819,8 +1055,7 @@ const commands: Record<string, () => Promise<void>> = {
         new Fr(BigInt(claim.messageLeafIndex)),
       )
       await retryUntilMessageSeen(() => call.send({ from: session.address, fee: {} }))
-      if (!option('claim-file')) delete state.claim
-      saveState(network, state)
+      spendClaim(network, state, claim)
       console.log(`${to.toString()} now holds ${fj(await getFeeJuiceBalance(to, network.node))}`)
     } finally {
       await session.stop()
@@ -855,7 +1090,7 @@ const commands: Record<string, () => Promise<void>> = {
       const expectedClass = option('expect-class-id') ?? MAINNET.crispAztecClassId
       const sameClass = classId.toLowerCase() === expectedClass.toLowerCase()
       check(
-        sameClass || !network.mainnet,
+        sameClass || (!network.mainnet && option('expect-class-id') === undefined),
         'the contract class is the expected one',
         `${classId}${sameClass ? '' : network.mainnet ? ` (expected ${expectedClass}; --expect-class-id names a deliberate new class, and the apps' vendored artifact must then be swapped)` : ' (not the mainnet class: fine here)'}`,
       )
@@ -881,14 +1116,14 @@ const commands: Record<string, () => Promise<void>> = {
       if (network.mainnet && 'error' in simulated)
         throw new Error(`The simulation did not run (${simulated.error}): not sending to the mainnet unsimulated`)
 
-      await confirmSend(confirmation('deploy CrispAztec to', network), network)
+      await confirmSend(confirmation('deploy CrispAztec to', network, instance.address.toString()), network)
       if (claim) await waitForClaimMessage(network, claim)
       const contract = await retryUntilMessageSeen(() => deployCrispAztec(session, params, { salt: instance.salt, fee }))
       if (!contract.address.equals(instance.address))
         throw new Error(`Deployed at ${contract.address.toString()}, not the computed ${instance.address.toString()}`)
       state.crisp = { address: contract.address.toString(), classId, salt: instance.salt.toString(), deployedAt: new Date().toISOString() }
-      if (claim && !option('claim-file')) delete state.claim
       saveState(network, state)
+      if (claim) spendClaim(network, state, claim)
       console.log(`CrispAztec deployed at ${contract.address.toString()} (class ${classId})`)
       console.log(
         'Next: recompute the address from the published artifact, `setL2Program` on the L1 program with it, and set the server AZTEC_CONTRACT_ADDRESS / AZTEC_START_BLOCK.',
@@ -925,6 +1160,8 @@ const commands: Record<string, () => Promise<void>> = {
       check(!admin.equals(session.address), 'the admin is not the deployer account', admin.toString())
       check(!admin.isZero(), 'the admin is set')
       note('admin', `${admin.toString()} (cannot be verified on chain: a multisig account created offline is not deployed)`)
+      if (network.mainnet)
+        check(!isDevKeyAddress(publicKeyToAddress(`0x04${signerKey.slice(2)}`)), 'the ticket signer is not a well-known development key')
       note(
         'ticket signer',
         `${publicKeyToAddress(`0x04${signerKey.slice(2)}`)} (the address of the CRISP server FEE_TICKET_KEY; its private key must exist only there)`,
@@ -940,9 +1177,9 @@ const commands: Record<string, () => Promise<void>> = {
         `${policy.max_fee_per_l2_gas}`,
       )
       check(
-        policy.max_fee_per_da_gas > 0n,
-        'the DA fee cap is positive (the price is 0 today, but may become one)',
-        `${policy.max_fee_per_da_gas}`,
+        policy.max_fee_per_da_gas > 0n && policy.max_fee_per_da_gas <= (BigInt(min.feePerDaGas) + 1_000_000_000n) * 10n,
+        'the DA fee cap is positive (the price is 0 today, but may become one) and at most 10x the price + 1e9',
+        `${policy.max_fee_per_da_gas} vs price ${min.feePerDaGas}`,
       )
 
       const deploy = CrispFpcContract.deploy(session.wallet, admin, policy, {
@@ -953,7 +1190,14 @@ const commands: Record<string, () => Promise<void>> = {
       const classId = (await getContractClassFromArtifact(CrispFpcContractArtifact)).id.toString()
       note('CrispFpc class', classId)
       const expected = option('expect-class-id')
-      if (expected) check(classId === expected, 'the class is the expected one', expected)
+      if (expected)
+        check(classId.toLowerCase() === expected.toLowerCase(), 'the class is the expected one', `${classId}, expected ${expected}`)
+      else if (network.mainnet)
+        check(
+          false,
+          'the class is pinned',
+          '--expect-class-id is required on the mainnet: the artifact is a local build, pass the class id of the reviewed one',
+        )
       else note('compare the class with the one of the reviewed build', '(--expect-class-id)')
       note('expected CrispFpc address', instance.address.toString())
       const existing = await network.node.getContract(instance.address)
@@ -968,14 +1212,14 @@ const commands: Record<string, () => Promise<void>> = {
       if (network.mainnet && 'error' in simulated)
         throw new Error(`The simulation did not run (${simulated.error}): not sending to the mainnet unsimulated`)
 
-      await confirmSend(confirmation('deploy CrispFpc to', network), network)
+      await confirmSend(confirmation('deploy CrispFpc to', network, instance.address.toString()), network)
       if (claim) await waitForClaimMessage(network, claim)
       const { contract } = await retryUntilMessageSeen(() => deploy.send({ from: session.address, fee }))
       if (!contract.address.equals(instance.address))
         throw new Error(`Deployed at ${contract.address.toString()}, not the computed ${instance.address.toString()}`)
       state.fpc = { address: contract.address.toString(), classId, salt: instance.salt.toString(), deployedAt: new Date().toISOString() }
-      if (claim && !option('claim-file')) delete state.claim
       saveState(network, state)
+      if (claim) spendClaim(network, state, claim)
       console.log(`CrispFpc deployed at ${contract.address.toString()}, admin ${admin.toString()}`)
       console.log(
         'Its policy takes effect one hour after the deployment block; nothing is sponsored before. Then `pnpm fpc policy <address>` and fund it in steps.',
