@@ -500,8 +500,8 @@ jobs:
   # openvm-images.json (the live image for the compute guest). The first build runs on the
   # ubuntu-26.04 runner image and the second on ubuntu-24.04 (host kernel, Docker and apt snapshot
   # differ), which shows that nothing outside the container enters the executable. The artifacts
-  # carry the provenance manifests and expire with the workflow's retention. Releases are published by
-  # hand (openvm_repro_release, below), never by a push.
+  # carry the provenance manifests and expire with the workflow's retention. Releases are published
+  # by hand (openvm_repro_release, below), never by a push.
   openvm_repro_build:
     needs: [detect_changes]
     if: needs.detect_changes.outputs.openvm_repro == 'true'
