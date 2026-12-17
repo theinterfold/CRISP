@@ -19,8 +19,9 @@ use crisp_aztec_lib::{
 };
 use crate::base_fixture::{CRISP_VK, CRISP_VK_HASH, ENCRYPTION_VK, ENCRYPTION_VK_HASH};
 use crate::vectors::{
-    APPEND_INPUT_ROOT, CENSUS_LEAVES, CENSUS_ROOTS, Cast, DOMAIN_SEPARATOR, FIRST_BALLOT, OTHER_SLOT_REVOTE, REVOTE,
-    SECOND_REVOTE, SHORT_LIVED, SIGNER_X, SIGNER_Y, SLOT_1, SLOT_2, SLOT_3, WRONG_SIGNER,
+    APPEND_INPUT_ROOT, CENSUS_LEAVES, CENSUS_ROOTS, Cast, DANGLING_PARENT, DOMAIN_SEPARATOR, FIRST_BALLOT, FIRST_SIBLING,
+    OTHER_SLOT_FIRST, OTHER_SLOT_REVOTE, REVOTE, REVOTE_SIBLING, SECOND_REVOTE, SECOND_REVOTE_SIBLING, SHORT_LIVED, SIGNER_X,
+    SIGNER_Y, SLOT_1, SLOT_2, SLOT_3, WRONG_SIGNER,
 };
 use aztec::{
     oracle::capsules,
@@ -389,6 +390,7 @@ unconstrained fn cast_with(
             c.ct_commitment,
             c.encrypted_vote_hash,
             c.parent_index_plus_one,
+            c.last_seen_plus_one,
             c.prev_commitment,
             census_root,
             c.expires_at,
@@ -1028,7 +1030,7 @@ unconstrained fn cast_rejects_an_expired_attestation() {
     cast(env, crisp, voter, SHORT_LIVED, census_root);
 }
 
-#[test(should_fail_with = "parent is not the slot head")]
+#[test(should_fail_with = "last seen input is not the slot head")]
 unconstrained fn a_ballot_cannot_be_replayed() {
     let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
     cast(env, crisp, voter, FIRST_BALLOT, census_root);
@@ -1036,22 +1038,107 @@ unconstrained fn a_ballot_cannot_be_replayed() {
 }
 
 // A lost race reverts instead of being committed and then dropped by the tally: the slot has moved on, so an input
-// prepared against the old head (here, "no parent") is refused.
-#[test(should_fail_with = "parent is not the slot head")]
-unconstrained fn an_input_naming_a_stale_parent_reverts() {
+// prepared against the old state of the slot (here, "nothing on it") is refused.
+#[test(should_fail_with = "last seen input is not the slot head")]
+unconstrained fn an_input_naming_a_stale_last_seen_reverts() {
     let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
     cast(env, crisp, voter, FIRST_BALLOT, census_root);
     cast(env, crisp, voter, REVOTE, census_root);
     cast(env, crisp, voter, FIRST_BALLOT, census_root);
 }
 
-#[test(should_fail_with = "parent is not the slot head")]
-unconstrained fn a_revote_skipping_the_head_reverts() {
+#[test(should_fail_with = "last seen input is not the slot head")]
+unconstrained fn a_revote_with_a_stale_view_of_the_slot_reverts() {
     let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
     cast(env, crisp, voter, FIRST_BALLOT, census_root);
     cast(env, crisp, voter, REVOTE, census_root);
-    // REVOTE names index 0 (plus one: 1) as its parent, but the head is now index 1.
+    // REVOTE saw one input on the slot, and there are two now.
     cast(env, crisp, voter, REVOTE, census_root);
+}
+
+// The three sequences of the audit's follow-up (section 6.1), each ending in the input that names the last usable entry
+// after an unusable one, with a parent that is not the slot's latest entry, or none on an occupied slot. TXE does not see
+// bytes, so the "unusable" entry is committed like any other; the tally's choice is pinned by the same sequences in
+// `program/tests/selection.rs`:
+//   explicit_parent_after_a_poisoned_first_entry          0: unusable, none        1: usable, none
+//   explicit_parent_after_a_poisoned_revote               0: usable, none          1: unusable, 0      2: usable, 0
+//   explicit_parent_after_a_poisoned_second_revote        0: usable, none          1: usable, 0        2: unusable, 1    3: usable, 1
+#[test]
+unconstrained fn explicit_parent_after_a_poisoned_first_entry() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    cast(env, crisp, voter, FIRST_SIBLING, census_root);
+    assert_eq(env.execute_utility(CrispAztec::at(crisp).get_input_count(ROUND_ID)), 2);
+    let entry: InputEntry = env.execute_utility(CrispAztec::at(crisp).get_input(ROUND_ID, 1));
+    assert_eq(entry.commitment, FIRST_SIBLING.ct_commitment);
+}
+
+#[test]
+unconstrained fn explicit_parent_after_a_poisoned_revote() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    cast(env, crisp, voter, REVOTE, census_root);
+    // Names input 0 as its parent although input 1 is the latest, which it saw.
+    cast(env, crisp, voter, REVOTE_SIBLING, census_root);
+    assert_eq(env.execute_utility(CrispAztec::at(crisp).get_input_count(ROUND_ID)), 3);
+}
+
+#[test]
+unconstrained fn explicit_parent_after_a_poisoned_second_revote() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    cast(env, crisp, voter, REVOTE, census_root);
+    cast(env, crisp, voter, SECOND_REVOTE, census_root);
+    // Names input 1 as its parent although input 2 is the latest, which it saw.
+    cast(env, crisp, voter, SECOND_REVOTE_SIBLING, census_root);
+    assert_eq(env.execute_utility(CrispAztec::at(crisp).get_input_count(ROUND_ID)), 4);
+
+    // Every sibling is a leaf of the input tree like any other.
+    env.mine_block_at(INPUT_END);
+    let root = env.call_public(voter, CrispAztec::at(crisp).close_round(ROUND_ID));
+    assert(root != APPEND_INPUT_ROOT);
+}
+
+// The guard is each slot's own: an input on another slot does not move it.
+#[test]
+unconstrained fn the_last_seen_guard_is_per_slot() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    cast(env, crisp, voter, OTHER_SLOT_FIRST, census_root);
+    assert_eq(env.execute_utility(CrispAztec::at(crisp).get_input_count(ROUND_ID)), 2);
+}
+
+// The guard is the sender's own argument, so an attested input re-sent with the guard brought up to date must still be
+// refused: one attestation commits one leaf.
+#[test(should_fail_with = "input already committed")]
+unconstrained fn an_attested_input_cannot_be_re_sent_with_a_fresh_guard() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    let mut again = FIRST_BALLOT;
+    again.last_seen_plus_one = 1;
+    cast(env, crisp, voter, again, census_root);
+}
+
+// A lost race is a reverted transaction (`an_input_naming_a_stale_last_seen_reverts`), which writes nothing: the same
+// attestation, signed once, goes through when the sender retries with the guard it read again.
+#[test]
+unconstrained fn a_lost_race_retries_with_the_same_attestation() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    cast(env, crisp, voter, REVOTE, census_root);
+    // FIRST_SIBLING was attested for "no parent"; its first try (guard 1) lost to REVOTE, and this is the retry (guard 2).
+    let mut retry = FIRST_SIBLING;
+    retry.last_seen_plus_one = 2;
+    cast(env, crisp, voter, retry, census_root);
+    assert_eq(env.execute_utility(CrispAztec::at(crisp).get_input_count(ROUND_ID)), 3);
+}
+
+#[test(should_fail_with = "parent does not exist")]
+unconstrained fn an_input_cannot_name_a_parent_that_does_not_exist() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    // Names index 1 as its parent, which was never committed.
+    cast(env, crisp, voter, DANGLING_PARENT, census_root);
 }
 
 #[test(should_fail_with = "unknown census root")]
@@ -1069,7 +1156,7 @@ unconstrained fn cast_accepts_an_older_census_root() {
     cast(env, crisp, voter, FIRST_BALLOT, census_root);
 }
 
-#[test(should_fail_with = "parent is not the slot head")]
+#[test(should_fail_with = "parent does not match")]
 unconstrained fn a_revote_must_extend_an_input_of_its_own_slot() {
     let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
     cast(env, crisp, voter, FIRST_BALLOT, census_root);
@@ -1086,8 +1173,8 @@ unconstrained fn a_revote_must_name_its_parents_commitment() {
     cast(env, crisp, voter, wrong, census_root);
 }
 
-#[test(should_fail_with = "parent is not the slot head")]
-unconstrained fn a_revote_cannot_name_a_parent_that_does_not_exist() {
+#[test(should_fail_with = "last seen input is not the slot head")]
+unconstrained fn a_revote_cannot_claim_to_have_seen_an_input_that_does_not_exist() {
     let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
     cast(env, crisp, voter, REVOTE, census_root);
 }

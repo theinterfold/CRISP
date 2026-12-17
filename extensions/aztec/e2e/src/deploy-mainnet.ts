@@ -217,7 +217,7 @@ const OPTIONS = {
   'max-fee-per-da-gas': { env: 'MAX_FEE_PER_DA_GAS', help: 'fpc: default 3x the current price + 1e9' },
   'expect-class-id': {
     env: 'EXPECT_CLASS_ID',
-    help: 'refuse unless the artifact has this class id (crisp: default the vendored class 0x167b5397…, the override for a deliberate new class; fpc: no default)',
+    help: 'refuse unless the artifact has this class id (crisp: default the vendored class 0x18936246…, the override for a deliberate new class; fpc: no default)',
   },
   'key-env': {
     env: undefined,
@@ -1048,16 +1048,17 @@ const buildCrispParams = async (
   // With a server on the mainnet, every field is required: a response that leaves one out must not pass by silence.
   const fromServer = source !== 'flag' && source !== 'mainnet-inputs.json'
   if (network.mainnet && fromServer) {
-    check(signer !== undefined, 'the server reports its signer address')
-    check(chainId !== undefined, 'the server reports its L1 chain id')
-    check(program !== undefined, 'the server reports its L1 program')
+    // `null` is as absent as `undefined`: a JSON server that leaves a field null must not pass either.
+    check(signer !== undefined && signer !== null, 'the server reports its signer address')
+    check(chainId !== undefined && chainId !== null, 'the server reports its L1 chain id')
+    check(program !== undefined && program !== null, 'the server reports its L1 program')
   }
-  if (signer)
+  if (signer !== undefined && signer !== null)
     check(getAddress(signer) === signerAddress, 'the server reports the signer of that public key', `${signer} / ${signerAddress}`)
   // The server signs attestations under its own (chain, program) domain: a server wired to another chain or program (a staging one) is the wrong signer.
-  if (chainId !== undefined)
+  if (chainId !== undefined && chainId !== null)
     check(chainId === network.l1ChainId, 'the server serves this L1 chain', `server chain ${chainId}, node L1 chain ${network.l1ChainId}`)
-  if (program !== undefined)
+  if (program !== undefined && program !== null)
     check(getAddress(program) === l1Program, 'the server serves this L1 program', `server program ${program}, --l1-program ${l1Program}`)
   if (network.mainnet) check(!isDevKeyAddress(signerAddress), 'the availability signer is not a well-known development key', signerAddress)
   note(

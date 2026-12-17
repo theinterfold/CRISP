@@ -64,24 +64,43 @@ export const sharedDeployArguments = (params: SharedDeployParams) => {
   ] as const
 }
 
-/** The arguments of `cast`, which both CRISP contracts take identically. */
-export const castCallArguments = (roundId: bigint, args: CastArguments) =>
-  [
-    roundId,
-    args.encryptionVk,
-    args.encryptionProof,
-    args.encryptionPublicInputs,
-    args.crispVk,
-    args.crispProof,
-    BigInt(args.slot),
-    BigInt(args.ctCommitment),
-    bytes32(args.encryptedVoteHash),
-    args.parentIndexPlusOne,
-    args.prevCommitment,
-    args.censusRoot,
-    args.expiresAt,
-    Array.from(hexToBytes(args.signature, { size: 64 })),
-  ] as const
+/** The arguments of `cast` both contracts take, as the contract orders them, in the three groups around `CrispAztec`'s extra guard. */
+const castArgumentGroups = (roundId: bigint, args: CastArguments) =>
+  ({
+    before: [
+      roundId,
+      args.encryptionVk,
+      args.encryptionProof,
+      args.encryptionPublicInputs,
+      args.crispVk,
+      args.crispProof,
+      BigInt(args.slot),
+      BigInt(args.ctCommitment),
+      bytes32(args.encryptedVoteHash),
+      args.parentIndexPlusOne,
+    ],
+    after: [args.prevCommitment, args.censusRoot, args.expiresAt, Array.from(hexToBytes(args.signature, { size: 64 }))],
+  }) as const
+
+/** The arguments of `CrispAztecVotes.cast`. */
+export const castCallArguments = (roundId: bigint, args: CastArguments) => {
+  const { before, after } = castArgumentGroups(roundId, args)
+
+  return [...before, ...after] as const
+}
+
+/**
+ * The arguments of `CrispAztec.cast`: the same, with the slot's last seen input after the parent. A cast built without a slot
+ * state (`buildCast`'s `slotState`) has none, and the contract would revert it.
+ */
+export const castGuardedCallArguments = (roundId: bigint, args: CastArguments) => {
+  if (args.lastSeenPlusOne === undefined) {
+    throw new Error("CrispAztec.cast needs the slot's last seen input: build the cast with a slotState from resolveSlotHead")
+  }
+  const { before, after } = castArgumentGroups(roundId, args)
+
+  return [...before, args.lastSeenPlusOne, ...after] as const
+}
 
 /** What `CrispAztec` and `CrispAztecVotes` share: the session, the round-id mapping, log reads and sending a transaction. */
 export abstract class RoundClient {

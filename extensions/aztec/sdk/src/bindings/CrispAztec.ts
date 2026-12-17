@@ -95,7 +95,7 @@ export class CrispAztecContract extends ContractBase {
   }
   
 
-  public static get storage(): ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'slot_heads'> {
+  public static get storage(): ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'slot_heads' | 'committed_leaves'> {
       return {
         config: {
       slot: new Fr(1n),
@@ -132,16 +132,19 @@ inputs: {
     },
 slot_heads: {
       slot: new Fr(29n),
+    },
+committed_leaves: {
+      slot: new Fr(30n),
     }
-      } as ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'slot_heads'>;
+      } as ContractStorageLayout<'config' | 'rounds' | 'committee_keys' | 'closed' | 'census_count' | 'census_nodes' | 'census_roots' | 'registered_slots' | 'input_count' | 'input_frontier' | 'inputs' | 'slot_heads' | 'committed_leaves'>;
     }
     
 
   /** Type-safe wrappers for the public methods exposed by the contract. */
   public declare methods: {
     
-    /** cast(round_id: field, encryption_vk: array, encryption_proof: array, encryption_public_inputs: array, crisp_vk: array, crisp_proof: array, slot: field, ct_commitment: field, encrypted_vote_hash: array, parent_index_plus_one: integer, prev_commitment: field, census_root: field, expires_at: integer, signature: array) */
-    cast: ((round_id: FieldLike, encryption_vk: FieldLike[], encryption_proof: FieldLike[], encryption_public_inputs: FieldLike[], crisp_vk: FieldLike[], crisp_proof: FieldLike[], slot: FieldLike, ct_commitment: FieldLike, encrypted_vote_hash: (bigint | number)[], parent_index_plus_one: (bigint | number), prev_commitment: FieldLike, census_root: FieldLike, expires_at: (bigint | number), signature: (bigint | number)[]) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
+    /** cast(round_id: field, encryption_vk: array, encryption_proof: array, encryption_public_inputs: array, crisp_vk: array, crisp_proof: array, slot: field, ct_commitment: field, encrypted_vote_hash: array, parent_index_plus_one: integer, last_seen_plus_one: integer, prev_commitment: field, census_root: field, expires_at: integer, signature: array) */
+    cast: ((round_id: FieldLike, encryption_vk: FieldLike[], encryption_proof: FieldLike[], encryption_public_inputs: FieldLike[], crisp_vk: FieldLike[], crisp_proof: FieldLike[], slot: FieldLike, ct_commitment: FieldLike, encrypted_vote_hash: (bigint | number)[], parent_index_plus_one: (bigint | number), last_seen_plus_one: (bigint | number), prev_commitment: FieldLike, census_root: FieldLike, expires_at: (bigint | number), signature: (bigint | number)[]) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;
 
     /** close_round(round_id: field) */
     close_round: ((round_id: FieldLike) => ContractFunctionInteraction) & Pick<ContractMethod, 'selector'>;

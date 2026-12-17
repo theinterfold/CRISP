@@ -96,7 +96,11 @@ export async function wire(action: WireAction): Promise<void> {
           throw new Error(
             `CRISP_AZTEC_L2_ADDRESS ${given} is not the reviewed crispAztec.expectedAddress ${reviewed.expectedAddress} (extensions/aztec/e2e/mainnet-inputs.json)`,
           )
-        if (reviewed.l1Program && getAddress(reviewed.l1Program) !== getAddress(address))
+        if (!reviewed.l1Program)
+          throw new Error(
+            'extensions/aztec/e2e/mainnet-inputs.json has no reviewed crispAztec.l1Program yet: pin it (with expectedAddress) in a reviewed commit first',
+          )
+        if (getAddress(reviewed.l1Program) !== getAddress(address))
           throw new Error(`The reviewed Aztec deployment is wired to ${reviewed.l1Program}, not to this program ${address}`)
       }
       if (l2Program !== ethers.ZeroHash) throw new Error(`setL2Program is one-shot and the program already has ${l2Program}`)

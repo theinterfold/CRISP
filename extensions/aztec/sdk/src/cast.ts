@@ -4,13 +4,14 @@
 // without even the implied warranty of MERCHANTABILITY
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
-import { CrispSDK, getZeroVote, prepareBallot, type ProofOptions, type SlotHead, type Vote } from '@crisp-e3/sdk'
+import { CrispSDK, getZeroVote, prepareBallot, registeredPreset, type ProofOptions, type SlotHead, type Vote } from '@crisp-e3/sdk'
 import { bytesToHex, hexToBytes, keccak256, recoverAddress, type Address, type Hex } from 'viem'
 
 import { availabilityDigest, ballotDigest, ballotTypedData, inputId, type TypedDataSigner } from './ballot'
 import type { Census } from './census'
 import { stageInput, type InputAttestation } from './server'
 import { buildStagingPass, type DigestSigner, type StagingPass } from './staging-pass'
+import type { ParentCommitment, SlotState } from './head'
 import { buildVotesStagingPass, stageWithNextPass } from './votes-staging'
 
 export type BuildCastInputs = {
@@ -26,10 +27,19 @@ export type BuildCastInputs = {
   numOptions: number
   census: Census
   /**
-   * The committee's BFV public key, as the CRISP server serves it. The contract checks that the ballot is encrypted to the
-   * key it stored from the KEY message, from the commitments the two encryption proofs expose.
+   * The committee's BFV public key, as the CRISP server serves it: untrusted until `committeeKeyCommitment` has vouched for it.
+   * The contract checks that the ballot is encrypted to the key it stored from the KEY message, from the commitments the two
+   * encryption proofs expose.
    */
   committeePublicKey: Uint8Array
+  /**
+   * The round's committee key commitment, which the ballot is checked to be encrypted under BEFORE the ciphertext goes to the
+   * server: a server that serves a key of its own would otherwise receive a ballot it can decrypt, and the transaction would
+   * only fail afterwards. It must come from L1 through the user's OWN RPC (`getL1CommitteeKeyCommitment`, or the E3's
+   * `committeePublicKey` read some other way you trust). `CrispAztec.getCommitteeKey` is not enough on its own: it is read from
+   * an Aztec node whose URL an app usually takes from the server's configuration, which is the party the check is about.
+   */
+  committeeKeyCommitment: Hex
   /** The availability signer the server is configured with; an attestation by anyone else is refused. */
   availabilitySigner: Address
   /** Omit for a mask: a mask carries no signature and is indistinguishable from a vote on chain. */
@@ -56,10 +66,15 @@ export type BuildCastInputs = {
         counter: number
       }
   /**
-   * The head of `slot`'s chain of inputs, which this input must name as its parent: `CrispAztec` reverts otherwise, `CrispAztecVotes` drops it from the tally (`resolveSlotHead`).
-   * Omitted, the server's previous-ciphertext is used, which on Aztec lags by the ~1-2 h an epoch takes to be proven.
+   * Where the slot stands (`resolveSlotHead`): the entry this input names as its parent (the end of the slot's chain of
+   * usable entries; none when the slot holds nothing usable) and the slot's latest committed input, which `CrispAztec.cast`
+   * checks so that a lost race reverts. The parent may be given by its on-chain commitment (`ParentCommitment`) when its bytes
+   * cannot be read yet: enough for a vote, never for a mask. A parent other than the tally's head is committed and dropped
+   * (`CrispAztecVotes` too), so never guess one.
+   * Omitted, the server names the parent from its proven view, which on Aztec lags by the ~1-2 h an epoch takes to be proven,
+   * and `CrispAztec.cast` cannot be sent (it needs the guard).
    */
-  head?: SlotHead
+  slotState?: { head: SlotHead | ParentCommitment | undefined; lastSeenPlusOne: SlotState['lastSeenPlusOne']; preset?: SlotState['preset'] }
   /**
    * The newest census (passport rounds) or staging tree (votes rounds), read again: called when the server refuses the staging
    * pass because a member registered since the census it was proved against. Only the pass is proved again; the ballot keeps
@@ -88,6 +103,8 @@ export type CastArguments = {
   ctCommitment: Hex
   encryptedVoteHash: Hex
   parentIndexPlusOne: number
+  /** The slot's latest committed input (index + 1) the sender saw; `CrispAztec.cast` reverts unless it is current. Unset without `slotState`. */
+  lastSeenPlusOne?: number
   prevCommitment: bigint
   censusRoot: bigint
   expiresAt: bigint
@@ -126,10 +143,27 @@ export const buildCast = async (inputs: BuildCastInputs): Promise<CastArguments>
     isMaskVote: !inputs.ballot,
     vote: inputs.ballot?.vote ?? getZeroVote(inputs.numOptions),
   } as const
-  // With a head the ballot is prepared against it directly; without one the server names it (`CrispSDK.prepareBallot`). The two
-  // halves of a head only mean something together, so they are passed as a pair or not at all.
-  const prepared = inputs.head
-    ? await prepareBallot({ ...prepareRequest, previousCiphertext: inputs.head.ciphertext, previousIndex: inputs.head.index })
+  // With a slot state the ballot is prepared against its head directly (none: no parent); without one the server names it
+  // (`CrispSDK.prepareBallot`). The halves of a parent only mean something together, so they are passed as a pair.
+  const parent = inputs.slotState?.head
+  // The slot state was judged under one preset's commitments; a ballot built under another would name the wrong parent.
+  if (inputs.slotState?.preset !== undefined && inputs.slotState.preset !== registeredPreset()) {
+    throw new Error(
+      `The slot state was resolved under the ${inputs.slotState.preset} preset, but ${registeredPreset() ?? 'no preset'} is registered: resolve it again`,
+    )
+  }
+  if (parent && !('ciphertext' in parent) && !inputs.ballot) {
+    throw new Error("A mask adds to its parent, so it needs the parent's bytes; a parent known only by its commitment serves a vote")
+  }
+  const prepared = inputs.slotState
+    ? await prepareBallot({
+        ...prepareRequest,
+        ...(!parent
+          ? {}
+          : 'ciphertext' in parent
+            ? { previousCiphertext: parent.ciphertext, previousIndex: parent.index }
+            : { previousCommitment: parent.commitment, previousIndex: parent.index }),
+      })
     : await crisp.prepareBallot({ ...prepareRequest, e3Id })
 
   const ballotRequest = { l1ChainId, program, e3Id, slot, ciphertextCommitment: prepared.ctCommitment }
@@ -141,6 +175,12 @@ export const buildCast = async (inputs: BuildCastInputs): Promise<CastArguments>
   if (pi.length !== 10) throw new Error(`The crisp proof has ${pi.length} public inputs, expected 10`)
   if (result.encryption.publicInputs.length !== 3) {
     throw new Error('The encryption proof has an unexpected number of public inputs')
+  }
+  // Before anything leaves the device: the key the proof was made under is the one Aztec stored, whatever the server served.
+  if (BigInt(result.encryption.publicInputs[0]) !== BigInt(inputs.committeeKeyCommitment)) {
+    throw new Error(
+      "The ballot is encrypted to a committee key other than the one on Aztec: the key served is not the round's. Nothing was sent to the server",
+    )
   }
   if (pi[PI.CENSUS_ROOT] !== census.root)
     throw new Error('The proof was made against a different census root than the one rebuilt from the logs')
@@ -199,6 +239,7 @@ export const buildCast = async (inputs: BuildCastInputs): Promise<CastArguments>
     ctCommitment: prepared.ctCommitment,
     encryptedVoteHash,
     parentIndexPlusOne: result.parentIndexPlusOne,
+    lastSeenPlusOne: inputs.slotState?.lastSeenPlusOne,
     prevCommitment: pi[PI.PREV_COMMITMENT],
     censusRoot: census.root,
     expiresAt: attestation.expiresAt,

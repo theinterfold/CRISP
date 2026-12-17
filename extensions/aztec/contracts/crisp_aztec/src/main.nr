@@ -54,12 +54,16 @@ pub contract CrispAztec {
         census_roots: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
         registered_slots: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
         // Input tree (LazyIMT): leaf count, frontier by level, the (slot, commitment) of each input for the parent
-        // rule, and the head of each slot's chain (index + 1 of its latest input, 0 for none). A replayed input names
-        // a parent that is no longer the head, so no separate replay set is needed.
+        // rule, the latest input of each slot (index + 1, 0 for none; usable or not) and the leaves committed so far.
+        // A sender states the latest input it saw, so a lost race reverts and retries with the same attestation; the
+        // guard is the sender's own argument, though, so a leaf may be committed once (`committed_leaves`): a leaf binds
+        // the bytes hash, commitment, slot and parent that the attestation covers. Do not reorder: the fee server reads
+        // `input_count` and the census count at fixed storage slots, and `committed_leaves` stays last.
         input_count: Map<Field, PublicMutable<u32, Context>, Context>,
         input_frontier: Map<Field, Map<u32, PublicMutable<Field, Context>, Context>, Context>,
         inputs: Map<Field, Map<u32, PublicMutable<InputEntry, Context>, Context>, Context>,
         slot_heads: Map<Field, Map<Field, PublicMutable<u32, Context>, Context>, Context>,
+        committed_leaves: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
     }
 
     #[external("public")]
@@ -330,6 +334,7 @@ pub contract CrispAztec {
         ct_commitment: Field,
         encrypted_vote_hash: [u8; 32],
         parent_index_plus_one: u32,
+        last_seen_plus_one: u32,
         prev_commitment: Field,
         census_root: Field,
         expires_at: u64,
@@ -395,6 +400,7 @@ pub contract CrispAztec {
             prev_commitment,
             census_root,
             parent_index_plus_one,
+            last_seen_plus_one,
             input_leaf(encrypted_vote_hash, ct_commitment, slot, parent_index_plus_one),
             expires_at,
             vote_hash[0],
@@ -411,6 +417,7 @@ pub contract CrispAztec {
         prev_commitment: Field,
         census_root: Field,
         parent_index_plus_one: u32,
+        last_seen_plus_one: u32,
         leaf: Field,
         expires_at: u64,
         vote_hash_hi: Field,
@@ -425,15 +432,28 @@ pub contract CrispAztec {
         let index = self.storage.input_count.at(round_id).read();
         assert(index < MAX_LEAVES, "input tree full");
 
-        // The input must extend the slot's current head, so a lost race (another input landed on the slot first)
-        // reverts and can be retried, instead of being committed and then dropped by the tally, which only takes an
-        // entry whose parent is the head of its slot (`program/src/lib.rs`, `chain_head_per_slot`; the L1 `CRISPProgram`
-        // applies the same rule).
+        // The sender names two things. `last_seen_plus_one` is the slot's latest committed input as the sender saw it
+        // (index + 1, 0 for an empty slot): a lost race, or a replay with unchanged arguments, finds the slot moved on and
+        // reverts, so it can be retried against the new state instead of being committed and then dropped by the tally.
+        // `parent_index_plus_one` is the entry the input extends, and it need not be the latest: the tally takes an
+        // input only if its parent is the end of the slot's chain of *usable* entries (`program/src/lib.rs`,
+        // `chain_head_per_slot`), and this contract cannot tell a usable entry from one whose bytes do not re-commit.
+        // So the sender, who can read the bytes, picks the parent the tally will count: the last usable entry, or none
+        // when the slot holds nothing usable (also allowed on an occupied slot, as in the L1 `CRISPProgram`). What this
+        // contract checks is that the parent exists, belongs to this slot, and that `prev_commitment` is its commitment,
+        // which the crisp proof opens.
         let head = self.storage.slot_heads.at(round_id).at(slot);
-        assert(parent_index_plus_one == head.read(), "parent is not the slot head");
+        assert(last_seen_plus_one == head.read(), "last seen input is not the slot head");
+        // One attestation commits one leaf: re-sending the same input with a fresh guard would otherwise add copies the
+        // tally drops but the tree, the compute guest and the cover must carry, and each copy moves the guard under the
+        // slot's owner. L1 and `CrispAztecVotes` refuse a repeated input the same way.
+        let committed = self.storage.committed_leaves.at(round_id).at(leaf);
+        assert(!committed.read(), "input already committed");
+        committed.write(true);
         if parent_index_plus_one == 0 {
             assert(prev_commitment == 0, "first ballot names a parent commitment");
         } else {
+            assert(parent_index_plus_one <= index, "parent does not exist");
             let parent = self.storage.inputs.at(round_id).at(parent_index_plus_one - 1).read();
             assert(
                 (prev_commitment != 0) & (parent.slot == slot) & (parent.commitment == prev_commitment),

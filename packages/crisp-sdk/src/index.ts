@@ -63,7 +63,7 @@ export type {
 } from './round'
 export { chainHeadPerSlot, slotHeadIndex } from './headRule'
 export { MAX_DA_OBJECT_BYTES, createAvailDaReader, createFallbackDaReader, createHttpDaReader, readVerified } from './da'
-export { getSlotEntries, getSlotHead } from './slotHead'
+export { getSlotEntries, getSlotHead, reproducesCommitment } from './slotHead'
 export type { HeadEntry, IsUsable } from './headRule'
 export type { AvailDaReaderOptions, DaEntry, DaReader, HttpDaReaderOptions } from './da'
 export type { GetSlotHeadParams, SlotEntry } from './slotHead'

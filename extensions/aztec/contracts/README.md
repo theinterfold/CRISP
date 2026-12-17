@@ -83,7 +83,7 @@ root after an insert is kept, so a ballot proved against an earlier census still
 | `register`, `register_with_age`, `register_with_nationality`, `register_with_age_and_nationality` | private | Verify a ZKPassport proof bound to the caller, the network and the round scope, spend the uniqueness nullifier, enqueue `_add_member`. One entry point per rule combination because a ZKPassport query's size is a compile-time constant. A slot of 2^160 or more (not an address, so it could never cast) is refused. |
 | `_add_member`           | public, `#[only_self]`  | Registration window, slot uniqueness, census limit, LeanIMT insert, new root, log.                                                           |
 | `cast`                  | private                 | Verifies the two base proofs, their verification-key hashes, the links between them and the availability attestation (ECDSA); enqueues `_append_input`. |
-| `_append_input`         | public, `#[only_self]`  | Window, attestation expiry, known census root, tree capacity, slot head (the parent must be the slot's current head, which also rejects a replay), parent commitment, LazyIMT insert. |
+| `_append_input`         | public, `#[only_self]`  | Window, attestation expiry, known census root, tree capacity, last-seen guard (the sender's view of the slot's latest input must be current, which rejects a lost race), replay set (a leaf commits once), parent existence, slot and commitment, LazyIMT insert. |
 | `close_round`           | public                  | After `input_end`, once: folds the root, sends `(roundId, inputRoot, numInputs)` to L1.                                                      |
 | views                   | utility                 | `get_config`, `get_round`, `get_committee_key`, `is_closed`, `get_input_count`, `get_census_*`, `is_slot_registered`, `get_input`. |
 
@@ -98,13 +98,20 @@ Non-obvious points:
   derives from `crisp-aztec:<chainId>:<lowercase program address>:<full e3Id, decimal>`. One document registers once per
   round (the uniqueness nullifier, scoped to the round); `_add_member` also refuses a slot twice.
 - **The attestation covers the ballot**: `cast` recomputes `inputId` and the EIP-712 `InputAvailability` digest from its arguments.
-- **Slot head rule**: parent index plus one is `0` for a first ballot; otherwise it names the slot's current head (the latest
-  committed input of that slot) and carries its commitment as `prev_commitment`. The contract tracks the head per `(round, slot)`
-  and reverts an input that names anything else. Anyone can mask any slot, so a voter's input can lose a race to a mask; it
-  then reverts and the client re-reads the head and retries, instead of being committed and silently dropped by the tally (which
-  takes an entry only when its parent is the selected head of its slot, `program/src/lib.rs`; L1 `CRISPProgram` has the same
-  rule). The availability service attests only ciphertexts that re-commit to `ct_commitment`, so every committed input is
-  usable and the on-chain head is always the tally's head.
+- **Parent and last-seen guard**: `cast` takes two indices (plus one; `0` for none). `parent_index_plus_one` is the entry the input
+  extends and `prev_commitment` its commitment (`0` with no parent). `last_seen_plus_one` is the slot's latest committed input as
+  the sender saw it; the contract tracks it per `(round, slot)` and reverts when it is not current. The two differ because the
+  tally (`program/src/lib.rs`, `chain_head_per_slot`) takes an entry only when its parent is the end of the slot's chain of
+  *usable* entries (bytes that re-commit to the commitment), and the contract cannot tell a usable entry from one that is not:
+  it never sees the bytes. So the sender, who reads them, names the last usable entry as the parent (or none when the slot holds
+  nothing usable, which is allowed on an occupied slot) and the literal latest entry as the guard. The contract checks that the
+  parent exists, is of the same slot and that `prev_commitment` is its commitment. A lost race (another input landed first)
+  finds the guard stale and reverts, so the sender re-reads the slot and retries with the same attestation (a reverted transaction
+  writes nothing). The guard is the sender's own argument, so it cannot be the replay guard: `committed_leaves` (declared last, after
+  `slot_heads`, so the fee server's slots stay) refuses a leaf a second time, and one attestation commits one leaf. Anyone can mask any slot, and every committed input moves the guard, usable or not, so an attested-but-unusable
+  entry no longer freezes a slot: the next input names it as last seen and the last usable entry as parent. Not fixed: an attested
+  input whose bytes are never published still makes the round unprovable. `TXE` and `program/tests/selection.rs` carry the same
+  sequences (`explicit_parent_*` tests on both sides).
 - **Limits**: `census_limit` (`min(65536, (t - 1) / credits)`, from L1) caps registrations, so one selected input per slot can never
   push an option total to `t`. Inputs (votes, updates, masks) are bounded only by the tree (65536) and there is no per-slot quota: a
   few slots can consume the tree's capacity with successive updates, after which nobody can cast.
@@ -193,7 +200,7 @@ tool that sends to the Aztec mainnet. Everything that sends is a dry run unless 
 confirmation it prints (`--confirm "<phrase>"` when there is no terminal). On a node of L1 chain 1 `crisp` asserts the checklist above before it
 sends anything: mock documents off, the registry, circuits 0.23.0, the secure-8192 hashes (derived with `pnpm base-vk-hashes secure-8192` and compared with the table
 above), the `poll.theinterfold.com` domain hash, the separators of `(1, <L1 program>)`, the Interfold, an L1 program that has code, no `l2Program` and this rollup's Inbox,
-Outbox and version, and the contract class equal to the vendored one. It prints the expected address (fixed by the
+Outbox and version, and the contract class equal to the vendored one, `0x18936246e58e0ac4a650fe817eb35f3e481deed84782697bf29ebffe397385fc` (`classId` in `e2e/mainnet-inputs.json`; the class with `cast`'s parent, last-seen guard and replay set; the earlier builds `0x167b5397…` and `0x242e9883…` were never deployed). It prints the expected address (fixed by the
 `--salt`, default 0, and the deployer) and checks the deployed one against it. The confirmation phrase names that address. On the mainnet an L1 program read that does not
 answer fails the check unless it is named in `--waive-l1-program-checks=<list>` (for a program of another shape); the prompt lists what was waived. A `--server-url`
 must serve chain 1 and the given L1 program, and the availability and ticket signers must not be well-known development keys. 
