@@ -34,4 +34,9 @@ pub trait Prover: Send + Sync {
     /// Prove `input` (the guest's items as the worker reads them) and return the seal. The proof
     /// has been checked against `journal` by the worker before it is returned.
     async fn prove(&self, input: Vec<u8>, journal: [u8; JOURNAL_LEN]) -> anyhow::Result<Vec<u8>>;
+
+    /// The caller holds the seal of `journal` (or no longer needs it): whatever the prover keeps
+    /// for it may go. Called only after the seal is stored, so that a crash in between finds it
+    /// again. Best effort.
+    async fn release(&self, _journal: &[u8; JOURNAL_LEN]) {}
 }

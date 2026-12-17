@@ -22,6 +22,18 @@ use tracing::warn;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The service refused the token. Retrying cannot help.
+#[derive(Debug)]
+pub struct TokenRefused;
+
+impl std::fmt::Display for TokenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the cover prover refused the token")
+    }
+}
+
+impl std::error::Error for TokenRefused {}
+
 pub struct RemoteProver {
     base: reqwest::Url,
     token: String,
@@ -79,7 +91,7 @@ impl RemoteProver {
             return Ok(response);
         }
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            anyhow::bail!("the cover prover refused the token");
+            return Err(TokenRefused.into());
         }
         anyhow::bail!("the cover prover answered {status}")
     }
@@ -127,17 +139,6 @@ impl Prover for RemoteProver {
                     );
                     let seal = hex::decode(seal.trim_start_matches("0x"))
                         .map_err(|error| anyhow::anyhow!("the seal is not hex: {error}"))?;
-                    // The server holds the seal now; the service may forget the job.
-                    if let Err(error) = self
-                        .http
-                        .delete(self.url(&format!("cover/jobs/{id}")))
-                        .bearer_auth(&self.token)
-                        .timeout(REQUEST_TIMEOUT)
-                        .send()
-                        .await
-                    {
-                        warn!("Could not delete the cover job {id}: {error}");
-                    }
                     return Ok(seal);
                 }
                 Some(JobStatus::Failed { error }) => {
@@ -159,12 +160,26 @@ impl Prover for RemoteProver {
                     anyhow::bail!("the cover prover lost the job; it is sent again by the retry")
                 }
                 // A network failure while polling does not end a proof that is running there.
-                Err(error) if !error.to_string().contains("refused the token") => {
+                Err(error) if error.downcast_ref::<TokenRefused>().is_none() => {
                     warn!("Could not poll the cover prover: {error:#}");
                     Some(JobStatus::Proving)
                 }
                 Err(error) => return Err(error),
             };
+        }
+    }
+
+    async fn release(&self, journal: &[u8; JOURNAL_LEN]) {
+        let id = job_id(journal);
+        if let Err(error) = self
+            .http
+            .delete(self.url(&format!("cover/jobs/{id}")))
+            .bearer_auth(&self.token)
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+        {
+            warn!("Could not delete the cover job {id}: {error}");
         }
     }
 }

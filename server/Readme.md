@@ -358,7 +358,7 @@ with the same crate, proves it with the OpenVM worker, and publishes `A || B`:
   server or of the service never proves a statement twice. The start also needs `COVER_EXE_COMMIT` (see `.env.example`): the
   service's worker (asked at start, and on every seal) and the program's receipt verifier must both carry the commitment this
   release pins. `COVER_PROVER_BIN` and `COVER_PROVER_CONFIG` run the worker as a subprocess instead, for development. One proof
-  at a time; a failed proof is retried with a backoff and alerts from the third failure.
+  at a time; a failed proof is retried with a backoff and alerts on every failure; a seal is stored only after the program's receipt verifier accepts it.
 - A cover is refused (state **Halted**, a `FATAL` log, retried every ten minutes) when the inputs are not a tree of the L1 root,
   VectorX does not hold a proof's commitment, or the round names more than 1,024 VectorX ranges, which L1 does not accept. The
   range count warns at 50%, turns critical at 80% and pages at 100% of that cap (`AVAIL_RANGE_ALERT_PERCENT`). With

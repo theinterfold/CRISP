@@ -30,7 +30,7 @@ use super::*;
 use async_trait::async_trait;
 use avail_cover::{abi_encode_tail, cover, journal, AvailProof, Header, Host, Leaf, JOURNAL_LEN};
 use crisp_cover_prover::{
-    client::{is_safe_url, RemoteProver},
+    client::{is_safe_url, RemoteProver, TokenRefused},
     protocol::same_commit,
     worker::{clean_stale_work, WorkerProver},
     Prover as CoverProver,
@@ -45,10 +45,9 @@ const PENDING_SCHEMA_VERSION: u32 = 1;
 /// A cover that was halted is looked at again after this long.
 const HALT_RETRY_SECONDS: u64 = 600;
 /// A failed proof is retried after `PROVE_RETRY_BASE_SECONDS * 2^(attempts - 1)`, at most
-/// `PROVE_RETRY_MAX_SECONDS`, and from `PROVE_ALERT_ATTEMPTS` failures each retry raises an error.
+/// `PROVE_RETRY_MAX_SECONDS`; every failure raises an alert.
 const PROVE_RETRY_BASE_SECONDS: u64 = 60;
 const PROVE_RETRY_MAX_SECONDS: u64 = 3_600;
-const PROVE_ALERT_ATTEMPTS: u32 = 3;
 /// A job that failed to start (an unreachable chain, say) is not started again for this long.
 const JOB_RETRY: Duration = Duration::from_secs(60);
 /// Staging a held output that failed (a node that is down, say) is tried again after this long.
@@ -93,6 +92,7 @@ sol! {
     #[sol(rpc)]
     interface IAvailReceiptVerifier {
         function appExeCommit() external view returns (bytes32);
+        function verify(bytes seal, bytes32 imageId, bytes32 journalDigest) external view;
     }
 
     #[sol(rpc)]
@@ -102,6 +102,14 @@ sol! {
 }
 
 // -- what the pipeline needs from outside -------------------------------------------------------
+
+/// What the receipt verifier says of a seal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SealCheck {
+    Accepted,
+    /// The verifier reverted: the seal is not a proof of guest B for the journal.
+    Refused(String),
+}
 
 /// What a compute proof alone gets from the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +135,10 @@ pub(super) trait CoverChain: Send + Sync {
         commitment: B256,
         proof: Vec<u8>,
     ) -> anyhow::Result<ProofCheck>;
+    /// The program's availability receipt verifier on a seal: `verify(seal, availImageId,
+    /// journalDigest)`. A seal it refuses is an answer; a node that could not be asked is an error.
+    async fn verify_seal(&self, seal: &[u8], journal_digest: [u8; 32])
+        -> anyhow::Result<SealCheck>;
     /// The checks Interfold will run at publication, on the complete proof.
     async fn validate_output(
         &self,
@@ -942,7 +954,8 @@ impl AvailabilityService {
                 last_error,
                 ..
             } => Some(match last_error {
-                Some(error) => format!("attempt {attempts} failed: {error}"),
+                // What failed is in the log: it can name the prover's address and its output.
+                Some(_) => format!("attempt {attempts}; the last attempt failed"),
                 None => format!("attempt {attempts}"),
             }),
             _ => None,
@@ -1281,15 +1294,29 @@ impl AvailabilityService {
             "[e3_id={e3_id}] Proving the availability cover over {n} input(s), {} range(s) (attempt {attempts})",
             ranges.len()
         );
-        let proved = cover.prover.prove(built.input, built.journal).await;
+        let journal = built.journal;
+        let proved = cover.prover.prove(built.input, journal).await;
         drop(permit);
-        let seal = match proved {
-            Ok(seal) if !seal.is_empty() => seal,
-            other => {
-                let reason = match other {
-                    Ok(_) => "the worker returned an empty seal".to_owned(),
-                    Err(error) => format!("{error:#}"),
-                };
+        // A seal is stored only once the program's own receipt verifier accepts it for this journal
+        // (what a service, or a worker, says of itself is not enough): otherwise a bad one would sit
+        // as a ready cover until the output arrives and could not be published.
+        let outcome = match proved {
+            Ok(seal) if !seal.is_empty() => {
+                match cover.chain.verify_seal(&seal, journal_sha256).await? {
+                    SealCheck::Accepted => Ok(seal),
+                    SealCheck::Refused(reason) => Err(format!(
+                        "the program's receipt verifier refuses the seal: {reason}"
+                    )),
+                }
+            }
+            Ok(_) => Err("the worker returned an empty seal".to_owned()),
+            Err(error) => Err(format!("{error:#}")),
+        };
+        let seal = match outcome {
+            Ok(seal) => seal,
+            Err(reason) => {
+                // The reason can name hosts and worker output: it is logged, and served only as
+                // "failed".
                 cover.update_if(
                     e3_id,
                     root,
@@ -1300,18 +1327,19 @@ impl AvailabilityService {
                         last_error: Some(reason.clone()),
                     },
                 )?;
-                if attempts >= PROVE_ALERT_ATTEMPTS {
-                    error!("[e3_id={e3_id}] Proving the availability cover failed {attempts} times: {reason}");
-                }
-                anyhow::bail!("the availability cover proof failed: {reason}");
+                error!(
+                    "[e3_id={e3_id}] ALERT: proving the availability cover failed (attempt {attempts}): {reason}"
+                );
+                anyhow::bail!("the availability cover proof failed");
             }
         };
-        if cover.update_if(
+        let saved = cover.update_if(
             e3_id,
             root,
             n,
             CoverState::Ready(ReadyCover::new(seal, ranges, journal_sha256)),
-        )? {
+        )?;
+        if saved {
             info!("[e3_id={e3_id}] The availability cover is ready");
         } else {
             warn!(
@@ -1319,6 +1347,8 @@ impl AvailabilityService {
                  proof is for the old root and is dropped"
             );
         }
+        // The seal is stored (or not wanted): the prover may forget the job.
+        cover.prover.release(&journal).await;
         Ok(())
     }
 }
@@ -1337,6 +1367,8 @@ fn cover_label(state: &CoverState) -> &'static str {
 
 /// The program and VectorX, read over HTTP.
 pub(super) struct L1Chain {
+    pub(super) receipt_verifier: Address,
+    pub(super) image_id: B256,
     pub(super) http_rpc_url: String,
     pub(super) private_key: String,
     pub(super) program: Address,
@@ -1415,6 +1447,27 @@ impl CoverChain for L1Chain {
                 Ok(ProofCheck::CoverRequired)
             }
             Err(error) => Err(from_eyre(error)),
+        }
+    }
+
+    async fn verify_seal(
+        &self,
+        seal: &[u8],
+        journal_digest: [u8; 32],
+    ) -> anyhow::Result<SealCheck> {
+        let provider = rpc::http_provider(&self.http_rpc_url).map_err(from_eyre)?;
+        match IAvailReceiptVerifier::new(self.receipt_verifier, provider)
+            .verify(
+                alloy::primitives::Bytes::copy_from_slice(seal),
+                self.image_id,
+                journal_digest.into(),
+            )
+            .call()
+            .await
+        {
+            Ok(_) => Ok(SealCheck::Accepted),
+            Err(error) if is_execution_revert(&error) => Ok(SealCheck::Refused(error.to_string())),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -1533,8 +1586,7 @@ async fn connect_remote_prover(
         match remote.identity().await {
             Ok(identity) => break identity,
             Err(error)
-                if attempt < STARTUP_ATTEMPTS
-                    && !error.to_string().contains("refused the token") =>
+                if attempt < STARTUP_ATTEMPTS && error.downcast_ref::<TokenRefused>().is_none() =>
             {
                 warn!("Could not reach the cover prover (attempt {attempt}): {error:#}; retrying");
                 tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
@@ -1692,6 +1744,8 @@ impl AvailabilityService {
             }
         };
         let chain = L1Chain {
+            receipt_verifier: verifier,
+            image_id,
             http_rpc_url: config.http_rpc_url.clone(),
             private_key: config.private_key.clone(),
             program,
@@ -1836,6 +1890,7 @@ mod tests {
     #[derive(Default)]
     struct StubProver {
         calls: AtomicUsize,
+        released: AtomicUsize,
         jobs: Mutex<Vec<(Vec<u8>, [u8; JOURNAL_LEN])>>,
         fail_next: AtomicUsize,
         /// While set, a proof waits for it.
@@ -1872,6 +1927,10 @@ mod tests {
             seal.extend_from_slice(&[7; 40]);
             Ok(seal)
         }
+
+        async fn release(&self, _: &[u8; JOURNAL_LEN]) {
+            self.released.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     struct StubChain {
@@ -1879,6 +1938,9 @@ mod tests {
         round: Mutex<([u8; 32], u64)>,
         check: Mutex<anyhow::Result<ProofCheck>>,
         validated: Mutex<Vec<Vec<u8>>>,
+        /// `verify_seal` refuses.
+        reject_seal: std::sync::atomic::AtomicBool,
+        seals_checked: AtomicUsize,
         /// `validate_output` fails, as an L1 read does.
         fail_validate: std::sync::atomic::AtomicBool,
         validate_attempts: AtomicUsize,
@@ -1892,6 +1954,8 @@ mod tests {
                 check: Mutex::new(Ok(ProofCheck::CoverRequired)),
                 validated: Mutex::default(),
                 fail_validate: Default::default(),
+                reject_seal: Default::default(),
+                seals_checked: Default::default(),
                 validate_attempts: Default::default(),
             })
         }
@@ -1921,6 +1985,15 @@ mod tests {
                 Ok(check) => Ok(*check),
                 Err(error) => Err(anyhow::anyhow!("{error}")),
             }
+        }
+
+        async fn verify_seal(&self, _: &[u8], _: [u8; 32]) -> anyhow::Result<SealCheck> {
+            self.seals_checked.fetch_add(1, Ordering::SeqCst);
+            Ok(if self.reject_seal.load(Ordering::SeqCst) {
+                SealCheck::Refused("execution reverted".to_owned())
+            } else {
+                SealCheck::Accepted
+            })
         }
 
         async fn validate_output(
@@ -2213,6 +2286,69 @@ mod tests {
         assert_eq!(record.root, [3; 32]);
         assert_eq!(record.state, CoverState::Tracking);
         assert!(cover.ready(E3).unwrap().is_none());
+    }
+
+    /// A seal that the program's receipt verifier refuses is never stored as a ready cover and the
+    /// prover's job is kept for the retry; one it accepts is stored, and only then released. What
+    /// failed is logged, not served.
+    #[tokio::test]
+    async fn a_refused_seal_is_not_stored_and_an_accepted_one_is_released_after_it_is() {
+        let spec = spec(8);
+        let round = round(&spec);
+        let db = temporary_db();
+        let (prover, chain) = (
+            Arc::new(StubProver::default()),
+            StubChain::new(HashMap::new(), round.header.root, 8),
+        );
+        let service = cover_service(&db, &spec, &prover, &chain);
+        *lock(&chain.vectorx) = seed_round(&service, &round, &[]);
+        service.note_input_root(E3, round.header.root, 8).unwrap();
+
+        chain.reject_seal.store(true, Ordering::SeqCst);
+        settle(&service).await;
+
+        assert_eq!(prover.calls(), 1);
+        assert_eq!(chain.seals_checked.load(Ordering::SeqCst), 1);
+        assert_eq!(prover.released.load(Ordering::SeqCst), 0, "the job is kept");
+        let CoverState::Proving {
+            attempts: 1,
+            last_error: Some(reason),
+            ..
+        } = state(&service)
+        else {
+            panic!("{:?}", state(&service));
+        };
+        assert!(
+            reason.contains("receipt verifier refuses the seal"),
+            "{reason}"
+        );
+        let detail = service.cover_view(E3).unwrap().unwrap().detail.unwrap();
+        assert!(
+            !detail.contains("verifier") && !detail.contains("reverted"),
+            "{detail}"
+        );
+        assert!(service.cover.as_ref().unwrap().ready(E3).unwrap().is_none());
+
+        chain.reject_seal.store(false, Ordering::SeqCst);
+        service
+            .cover
+            .as_ref()
+            .unwrap()
+            .update_if(
+                E3,
+                round.header.root,
+                8,
+                CoverState::Proving {
+                    attempts: 1,
+                    last_failure: wall_clock_seconds() - 2 * PROVE_RETRY_BASE_SECONDS,
+                    last_error: None,
+                },
+            )
+            .unwrap();
+        lock(&service.cover.as_ref().unwrap().job_failed_at).clear();
+        settle(&service).await;
+        assert!(matches!(state(&service), CoverState::Ready(_)));
+        assert_eq!(prover.released.load(Ordering::SeqCst), 1);
     }
 
     /// A leaf that was posted but never proven means no cover, and with no cover the output is held,
@@ -2827,7 +2963,6 @@ mod tests {
             Shared::new(store, token),
             Arc::clone(&worker) as Arc<dyn CoverProver>,
             "127.0.0.1:0".parse().unwrap(),
-            service::DEFAULT_MAX_REQUEST_BYTES,
         )
         .unwrap();
         tokio::spawn(server);
@@ -2871,6 +3006,9 @@ mod tests {
         let mut seal = Sha256::digest(journal::<Host>(&round.header, &covered)).to_vec();
         seal.extend_from_slice(&[7; 40]);
         assert_eq!(ready.seal, seal);
+        // The seal is stored, so the service was told to forget the job.
+        let id = crisp_cover_prover::protocol::job_id(&journal::<Host>(&round.header, &covered));
+        assert!(!jobs.join(&id).exists());
 
         let restarted = cover_service(&db, &spec, &remote(&exe), &chain);
         restarted.note_input_root(E3, round.header.root, 8).unwrap();

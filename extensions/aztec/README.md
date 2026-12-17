@@ -85,8 +85,8 @@ compute guest's output is held on the server until the seal arrives.
 3. A worker configuration for guest B: `interfold-openvm-prover prepare` and `write-config` with guest B's application key and
    `.vmexe` (as `openvm-compile.sh` does for the compute guest). Its `app_commit.app_exe_commit` must equal the
    `guest-avail` `exe_commit` of `openvm-images.json`.
-4. The service: `cargo build --release --bin cover-prover` (the runner image `runner/Dockerfile` contains it:
-   `--entrypoint ./target/release/cover-prover`). The worker binaries are the ones of the compute guest.
+4. The service: `cargo build --release --bin cover-prover` (the runner image `runner/Dockerfile` contains it: run it with
+   `--entrypoint ./target/release/cover-prover`, and note that the image's default `CMD ["openvm"]` is passed to the entrypoint and ignored by `cover-prover`). The worker binaries are the ones of the compute guest.
 
 | `cover-prover` variable | |
 |---|---|
@@ -94,13 +94,13 @@ compute guest's output is held on the server until the seal arrives.
 | `OPENVM_PROVER_CONFIG` | Required: guest B's worker configuration (3 above). |
 | `OPENVM_PROVER_BIN`, `OPENVM_PROVER_BIN_CUDA` | The CPU and CUDA workers, as for the compute guest (at least one). The CUDA one is used when `probe` finds a GPU. |
 | `COVER_EXE_COMMIT` | Optional: the service refuses to start when the configuration is for another guest. |
-| `COVER_PROVER_BIND_ADDR` | Default `127.0.0.1:13152`. Put TLS in front of any other address: the server accepts only `https` URLs (or loopback), because they carry the token. |
+| `COVER_PROVER_BIND_ADDR` | Default `127.0.0.1:13152`, which a container's published port cannot reach: set `0.0.0.0:13152` there (the runner image does not). Put TLS in front of any address a remote server uses: the server accepts only `https` URLs (or loopback), because they carry the token. |
 | `COVER_JOBS_DIR` | Default `./cover-jobs`: the durable jobs and the worker's scratch files. Keep it across restarts. |
-| `COVER_PROVE_TIMEOUT_SECS`, `COVER_MAX_REQUEST_BYTES` | 21600; 536870912 (a round of 65,536 leaves is tens of megabytes). |
+| `COVER_PROVE_TIMEOUT_SECS`, `COVER_MAX_REQUEST_BYTES` | 21600; 134217728 (a round of 65,536 leaves is about 40 MB). |
 
 Both guests are proved on one machine by separate processes, which nothing here serializes: give the machine memory for the
-compute guest's proof and guest B's together, or keep their rounds apart. A restart of the service stops a worker that the
-previous process left running (a pid file per job) and proves interrupted jobs again. On the CRISP server set
+compute guest's proof and guest B's together, or keep their rounds apart. The service reads the token before a request's body, takes at most two bodies at once and holds at most 16 jobs; deleting a job stops its
+worker; a restart of the service stops a worker that the previous process left running (a pid file per job) and proves interrupted jobs again. The server deletes a job only after it has stored the seal, which the program's receipt verifier has accepted. On the CRISP server set
 `COVER_PROVER_URL`, `COVER_PROVER_TOKEN` and `COVER_EXE_COMMIT`; the start is refused unless the service's worker and the
 program's receipt verifier (`availReceiptVerifier().appExeCommit()`) carry that commitment.
 

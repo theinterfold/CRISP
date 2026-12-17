@@ -16,7 +16,7 @@
 //! | `COVER_JOBS_DIR` | Default `./cover-jobs`: the durable jobs and the worker's scratch space. |
 //! | `COVER_EXE_COMMIT` | Optional: refuse to start when the worker configuration is for another guest. |
 //! | `COVER_PROVE_TIMEOUT_SECS` | Default 21600. |
-//! | `COVER_MAX_REQUEST_BYTES` | Default 536870912. |
+//! | `COVER_MAX_REQUEST_BYTES` | Default 134217728 (128 MiB; a round of 65,536 leaves is about 40 MB). |
 
 use anyhow::Context;
 use crisp_cover_prover::{
@@ -108,10 +108,9 @@ async fn main() -> anyhow::Result<()> {
         .context("COVER_MAX_REQUEST_BYTES is not a number")?
         .unwrap_or(service::DEFAULT_MAX_REQUEST_BYTES);
     let (server, bound) = service::serve(
-        Shared::new(store, &token),
+        Shared::new(store, &token).with_max_request_bytes(max_bytes),
         Arc::new(prover),
         addr,
-        max_bytes,
     )?;
     info!(
         "Proving the availability cover for execution commitment {} on {bound}",

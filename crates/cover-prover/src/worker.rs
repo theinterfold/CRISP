@@ -47,6 +47,21 @@ fn kill_group(pid: u32) {
     }
 }
 
+/// Stops the worker's process group when dropped, unless the worker finished: a proof that is
+/// abandoned (timed out, or its job deleted) must not keep the prover busy.
+struct GroupGuard {
+    pid: u32,
+    armed: bool,
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_group(self.pid);
+        }
+    }
+}
+
 /// Whether `pid` is a process running `bin`: a pid from a file can have been reused. Linux reads
 /// `/proc/<pid>/cmdline`, which every image has; other systems (a development machine) ask `ps`.
 fn is_worker(pid: u32, bin: &str) -> bool {
@@ -147,13 +162,13 @@ impl Prover for WorkerProver {
             .id()
             .ok_or_else(|| anyhow::anyhow!("the worker exited at once"))?;
         tokio::fs::write(dir.0.join(PID_FILE), format!("{pid}\n{}", bin.display())).await?;
+        let mut guard = GroupGuard { pid, armed: true };
         let output = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
             Ok(output) => output?,
-            Err(_) => {
-                kill_group(pid);
-                anyhow::bail!("the worker did not finish within {:?}", self.timeout);
-            }
+            Err(_) => anyhow::bail!("the worker did not finish within {:?}", self.timeout),
         };
+        // It has exited: its group id may belong to something else by now.
+        guard.armed = false;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let tail: String = stderr
