@@ -45,7 +45,6 @@ use tracing::{info, warn};
 mod output_upload;
 mod remote_input;
 mod remote_posting;
-mod remote_tree;
 mod staging_pass;
 use output_upload::{OutputUploader, UploadRetries};
 pub use remote_input::RemoteInputRequest;

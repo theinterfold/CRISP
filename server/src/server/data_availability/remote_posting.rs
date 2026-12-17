@@ -21,7 +21,6 @@
 //! 4. **Read back** a posted input from Avail (`read_back_input`), which is how a replacement server
 //!    or an audit recovers the bytes from the recorded coordinates alone.
 
-use super::remote_tree::{input_root, LeafPreimage};
 use super::*;
 use crate::server::repo::InputSnapshot;
 use crisp_remote_input::{RemoteInput, RemoteInputSource};
@@ -146,29 +145,6 @@ fn retry_delay_seconds(attempts: u32) -> u64 {
     POST_RETRY_BASE_SECONDS
         .saturating_mul(1u64 << attempts.saturating_sub(1).min(20))
         .min(POST_RETRY_MAX_SECONDS)
-}
-
-/// One input of a round, with what proves it is on Avail.
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-pub struct AvailabilityInput {
-    pub index: u64,
-    pub preimage: LeafPreimage,
-    /// The leaf of the round's tree (`CRISPProgram.inputLeaf`).
-    pub leaf: [u8; 32],
-    /// Where the input was posted: `None` while it is not.
-    pub publication: Option<PendingPublication>,
-    /// The ABI-encoded bridge proof (`IAvailBridge.MerkleProofInput`) of the post: `None` until the
-    /// bridge has produced it.
-    pub bridge_proof: Option<Vec<u8>>,
-}
-
-/// The inputs of a round in tree order and the root they build.
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-pub struct RoundAvailabilityInputs {
-    pub input_root: U256,
-    pub inputs: Vec<AvailabilityInput>,
 }
 
 /// When the compute gate gives up waiting for posts.
@@ -335,9 +311,9 @@ impl AvailabilityService {
     }
 
     /// Store what the remote chain committed for an input, once a proven block holds it. The
-    /// records are the leaf preimages of the round: the posting reads the content hashes, and
-    /// `availability_inputs` builds the round's tree from them. A proven input is final, so a
-    /// record that exists is the same record.
+    /// records are the leaf preimages of the round: the posting reads the content hashes, and a
+    /// proof over the round can read the rest. A proven input is final, so a record that exists is
+    /// the same record.
     pub fn record_remote_leaf(&self, input: &RemoteInput) -> anyhow::Result<()> {
         let Some(remote) = self.remote_posting() else {
             return Ok(());
@@ -735,58 +711,6 @@ impl AvailabilityService {
             return GateState::Released;
         }
         GateState::Late
-    }
-
-    // -- availability inputs ---------------------------------------------------------------------
-
-    /// Everything an availability proof over a round is built from: each input's leaf preimage and
-    /// Avail coordinates, in tree order, with its bridge proof once the bridge has produced it, and
-    /// the root the leaves build. `None` while the round has no input, or while the index does not
-    /// hold exactly `num_inputs` of them.
-    // Consumed by the availability proof's input preparation, which is not in this change.
-    #[allow(dead_code)]
-    pub fn availability_inputs(
-        &self,
-        e3_id: U256,
-        num_inputs: u64,
-    ) -> anyhow::Result<Option<RoundAvailabilityInputs>> {
-        let Some(posting) = self.remote_posting() else {
-            return Ok(None);
-        };
-        let records = posting.leaf_records(e3_id)?;
-        if num_inputs == 0 || records.len() as u64 != num_inputs {
-            return Ok(None);
-        }
-        let mut inputs = Vec::with_capacity(records.len());
-        for (index, record) in records.iter().enumerate() {
-            let (publication, bridge_proof) = match posting.post(&record.ct_hash)?.map(|p| p.state)
-            {
-                Some(PostState::Posted { publication }) => (Some(publication), None),
-                Some(PostState::Proven {
-                    publication,
-                    abi_proof,
-                }) => (Some(publication), Some(abi_proof)),
-                _ => (None, None),
-            };
-            let preimage = LeafPreimage {
-                ct_hash: B256::from(record.ct_hash),
-                commitment: B256::from(record.commitment),
-                slot: Address::from(record.slot),
-                parent_index_plus_one: record.parent_index_plus_one,
-            };
-            inputs.push(AvailabilityInput {
-                index: index as u64,
-                preimage,
-                leaf: preimage.leaf(),
-                publication,
-                bridge_proof,
-            });
-        }
-        let leaves: Vec<[u8; 32]> = inputs.iter().map(|input| input.leaf).collect();
-        Ok(Some(RoundAvailabilityInputs {
-            input_root: U256::from_be_bytes(input_root(&leaves)?),
-            inputs,
-        }))
     }
 
     /// Stage again the bytes of an accepted input from Avail, when this server lost them (a released
@@ -1241,10 +1165,14 @@ pub(super) mod tests {
         *lock(&avail.proofs_ready) = true;
         lock(&restarted.remote_posting().unwrap().polled).clear();
         assert_eq!(restarted.poll_proofs().await.unwrap(), 2);
-        assert!(matches!(
-            post_of(&restarted, 0),
-            Some(PostState::Proven { .. })
-        ));
+        // The proof itself is durable: a later process reads the same bytes.
+        let later = posting_service(&db, &[&avail]);
+        for index in 0..2 {
+            let Some(PostState::Proven { abi_proof, .. }) = post_of(&later, index) else {
+                panic!("input {index} has no stored proof");
+            };
+            assert_eq!(abi_proof, keccak256(bytes_of(index)).to_vec());
+        }
         // Nothing is asked for twice.
         assert_eq!(restarted.remote_posting().unwrap().awaiting_proof.len(), 0);
     }
@@ -1433,46 +1361,5 @@ pub(super) mod tests {
             service.tracked_rounds(),
             [U256::from(2), U256::from(3), U256::from(1)]
         );
-    }
-
-    /// The per-leaf bridge proofs stay durable and are served per round, in tree order, with the
-    /// root the leaves build.
-    #[tokio::test]
-    async fn the_inputs_of_a_round_are_served_with_their_bridge_proofs() {
-        let db = temporary_db();
-        let avail = Arc::new(FakeAvail::default());
-        let service = posting_service(&db, &[&avail]);
-        record(&service, 3);
-        (0..3).for_each(|index| stage(&service, index));
-        service.track_remote_round(E3, 0);
-        service.post_round(E3, &source(3, &[])).await.unwrap();
-
-        let posted = service.availability_inputs(E3, 3).unwrap().unwrap();
-        assert!(posted
-            .inputs
-            .iter()
-            .all(|i| i.publication.is_some() && i.bridge_proof.is_none()));
-
-        *lock(&avail.proofs_ready) = true;
-        service.poll_proofs().await.unwrap();
-        // A restart keeps them.
-        let restarted = posting_service(&db, &[&avail]);
-        let proven = restarted.availability_inputs(E3, 3).unwrap().unwrap();
-        assert_eq!(proven.inputs.len(), 3);
-        for (index, input) in proven.inputs.iter().enumerate() {
-            assert_eq!(input.index, index as u64);
-            assert_eq!(input.preimage.ct_hash, keccak256(bytes_of(index as u64)));
-            assert_eq!(
-                input.bridge_proof.as_deref(),
-                Some(input.preimage.ct_hash.as_slice())
-            );
-        }
-        let leaves: Vec<_> = proven.inputs.iter().map(|i| i.leaf).collect();
-        assert_eq!(
-            proven.input_root,
-            U256::from_be_bytes(input_root(&leaves).unwrap())
-        );
-        // The L1 count is the authority.
-        assert!(restarted.availability_inputs(E3, 4).unwrap().is_none());
     }
 }
