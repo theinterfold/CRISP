@@ -46,9 +46,19 @@ export type DeployParams = SharedDeployParams & {
   allowMockDocuments: boolean
 }
 
-/** Deploy `crisp_aztec`. Deploy the L1 program first (its address is a constructor argument), then call `setL2Program` with the result. */
-export const deployCrispAztec = async (session: AztecSession, params: DeployParams): Promise<CrispAztec> => {
-  const { contract } = await CrispAztecContract.deploy(
+export type DeployCrispAztecOptions = {
+  /** Salt of the address preimage (default: random). Fix it to know the address before sending. */
+  salt?: Fr
+  /** Fee options of the deploying transaction (default: the session's), e.g. a `FeeJuicePaymentMethodWithClaim`. */
+  fee?: AztecSession['fee']
+}
+
+/**
+ * The deployment of `crisp_aztec` with the session's account as deployer: `getInstance()` gives the contract class id and the address
+ * a `send` will produce, `simulate` runs it without sending.
+ */
+export const crispAztecDeployMethod = (session: AztecSession, params: DeployParams, options: Pick<DeployCrispAztecOptions, 'salt'> = {}) =>
+  CrispAztecContract.deploy(
     session.wallet,
     ...sharedDeployArguments(params),
     new Fr(params.zkpassportDomainHash),
@@ -56,7 +66,19 @@ export const deployCrispAztec = async (session: AztecSession, params: DeployPara
     params.zkpassportValiditySeconds,
     params.zkpassportRegistry,
     params.allowMockDocuments,
-  ).send({ from: session.address, fee: (await session.nextFee?.()) ?? session.fee })
+    { deployer: session.address, ...(options.salt && { salt: options.salt }) },
+  )
+
+/** Deploy `crisp_aztec`. Deploy the L1 program first (its address is a constructor argument), then call `setL2Program` with the result. */
+export const deployCrispAztec = async (
+  session: AztecSession,
+  params: DeployParams,
+  options: DeployCrispAztecOptions = {},
+): Promise<CrispAztec> => {
+  const { contract } = await crispAztecDeployMethod(session, params, options).send({
+    from: session.address,
+    fee: options.fee ?? (await session.nextFee?.()) ?? session.fee,
+  })
 
   return new CrispAztec(session, contract, getAddress(params.interfold))
 }

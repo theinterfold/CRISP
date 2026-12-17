@@ -28,6 +28,12 @@ and the result of the round (tally, every transaction hash) in `.work/report.jso
 - Network access on first use (interfold release assets, `bb`, `circuits2.zkpassport.id`), free ports `4000`, `13151`, `13415`,
   `8090`, and several GB of disk.
 
+## Mainnet deployment
+
+- `pnpm deploy:aztec-mainnet <init|status|bridge|claim|crisp|fpc>`: deploy `CrispAztec` and `CrispFpc` to an Aztec network; the one path that sends to the Aztec mainnet. Dry run by
+  default; `--send` (and on the mainnet a typed confirmation) sends. See "The deployment driver" in [`../contracts/README.md`](../contracts/README.md#the-deployment-driver).
+  Needs the workspace built (`pnpm build:sdk`, `pnpm -C extensions/aztec/sdk build`).
+
 ## `CrispFpc` tools
 
 - `pnpm fpc <command>`: operate a `CrispFpc` on a live network (testnet): deploy, fund, policy, admin handover, `prove`, `costs`

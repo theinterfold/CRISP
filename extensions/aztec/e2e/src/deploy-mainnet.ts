@@ -1,0 +1,1002 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+//
+// This file is provided WITHOUT ANY WARRANTY;
+// without even the implied warranty of MERCHANTABILITY
+// or FITNESS FOR A PARTICULAR PURPOSE.
+
+// The deployment of `CrispAztec` and `CrispFpc` to an Aztec network, the one path that sends to the Aztec mainnet.
+//
+//   pnpm deploy:aztec-mainnet init              the deployer account's keys (state file, gitignored); prints the address to fund
+//   pnpm deploy:aztec-mainnet status            node, deployer, Fee Juice balance and the pending claim
+//   pnpm deploy:aztec-mainnet bridge <amount>   L1 -> Fee Juice portal -> the deployer (or --to <address>, e.g. the FPC); records the claim (an L1 transaction)
+//   pnpm deploy:aztec-mainnet claim             claim a bridge made to another address (e.g. the FPC), paid by the deployer's Fee Juice
+//   pnpm deploy:aztec-mainnet crisp             deploy CrispAztec
+//   pnpm deploy:aztec-mainnet fpc               deploy CrispFpc
+//
+// Every command that sends (`bridge`, `crisp`, `fpc`) is a dry run unless `--send` is given: it checks, computes the class id and the
+// address, simulates, and prints what a send would cost. On an Aztec mainnet node (L1 chain 1) `--send` also needs a typed confirmation of the network:
+// the phrase the command prints, typed at the prompt or given as `--confirm <phrase>`. Nothing here sends to the Ethereum or Aztec mainnet
+// without both.
+//
+// On the Aztec mainnet `crisp` asserts, before anything is sent: mock documents off, ZKPassport's mainnet registry, circuits 0.23.0, the secure-8192
+// verification-key hashes (derived by `pnpm base-vk-hashes secure-8192` and compared with the documented ones), the poll.theinterfold.com domain hash, EIP-712
+// separators of (chain 1, the L1 program), the mainnet Interfold, an L1 program that has code, is wired to this rollup and has no `l2Program`
+// yet, and the contract class of the artifact equal to the one the apps vendor. The mainnet-only values cannot be overridden by a flag.
+//
+// Inputs are flags or the environment variables named in `OPTIONS`. Imports go to the SDK's source, not its build.
+
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { createInterface } from 'node:readline/promises'
+import { parseArgs } from 'node:util'
+import { AztecAddress } from '@aztec-labs/aztec.js/addresses'
+import { getContractClassFromArtifact } from '@aztec-labs/aztec.js/contracts'
+import { L1FeeJuicePortalManager } from '@aztec-labs/aztec.js/ethereum'
+import { FeeJuicePaymentMethodWithClaim } from '@aztec-labs/aztec.js/fee'
+import { waitForL1ToL2MessageReady } from '@aztec-labs/aztec.js/messaging'
+import { createAztecNodeClient } from '@aztec-labs/aztec.js/node'
+import { FeeJuiceContract } from '@aztec-labs/aztec.js/protocol'
+import { getFeeJuiceBalance } from '@aztec-labs/aztec.js/utils'
+import { Fq, Fr } from '@aztec-labs/foundation/curves/bn254'
+import { createLogger } from '@aztec-labs/foundation/log'
+import type { NodeInfo } from '@aztec-labs/stdlib/contract'
+import type { AztecNode } from '@aztec-labs/stdlib/interfaces/client'
+import {
+  type Address,
+  type Hex,
+  bytesToHex,
+  createPublicClient,
+  createWalletClient,
+  defineChain,
+  erc20Abi,
+  formatUnits,
+  getAddress,
+  hexToBytes,
+  http,
+  isHex,
+  parseAbi,
+  publicActions,
+  toHex,
+} from 'viem'
+import { privateKeyToAccount, publicKeyToAddress } from 'viem/accounts'
+import { foundry, mainnet, sepolia } from 'viem/chains'
+
+import { domainSeparator } from '../../sdk/src/ballot'
+import { CrispAztecContractArtifact } from '../../sdk/src/bindings/CrispAztec'
+import { CrispFpcContract, CrispFpcContractArtifact } from '../../sdk/src/bindings/CrispFpc'
+import { type DeployParams, crispAztecDeployMethod, deployCrispAztec } from '../../sdk/src/client'
+import { FPC_POLICY_CAPS } from '../../sdk/src/fpc'
+import { policySignerHalves } from '../../sdk/src/fpc-ticket'
+import { sharedDeployArguments } from '../../sdk/src/roundClient'
+import { getRemoteInputConfig } from '../../sdk/src/server'
+import { type AztecSession, accountKeysFromHex, connectAztec } from '../../sdk/src/session'
+import { packCircuitVersion } from '../../sdk/src/zkpassport'
+import { E2E_DIR, REPO, ZKPASSPORT_DOMAIN, ZKPASSPORT_VALIDITY_SECONDS, paths } from './config'
+import { LOCAL_NETWORK_REGISTRY_ADDRESS, domainHash } from '../zkpassport/src/index'
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// What the Aztec mainnet deployment is pinned to. Each value has a second source it is checked against (the node, the vendored
+// verifier, the contract's own README); a change here is a change of the deployment, so it goes through review.
+// -------------------------------------------------------------------------------------------------------------------------------
+
+export const MAINNET = {
+  l1ChainId: 1,
+  rollupVersion: 2070860440,
+  interfold: '0x28cF63B459e6218C69EA97ea7D90541cf648c715',
+  inbox: '0x603B06cEcC1d537Aad83f1d46651e32014c5B6aD',
+  outbox: '0xFD2a12658A82d7156DA56c7A8d49A69fC966c8D1',
+  /** ZKPassport's registry on the Aztec mainnet (`MAINNET_REGISTRY_ADDRESS` of the vendored verifier). */
+  registry: '0x1478d06759c62f151751aa08e2ce8950dd49e9891c40b9a93774a4686000e8fc',
+  zkpassportDomain: 'poll.theinterfold.com',
+  circuitsVersion: '0.23.0',
+  preset: 'secure-8192',
+  /** `keccak256(paramSetRegistry(3))` of the mainnet Interfold: what `CRISPAztecProgram.expectedParamsHash` must be. */
+  paramsHash: '0x4f4025982214c2149028270dccc0ad45c24c2441a3496cdf1a29f5d1e1b908c3',
+  /** The `secure-8192` hashes in `contracts/README.md` ("The ballot proofs"), those of the circuits of @crisp-e3/sdk 0.29.0. */
+  vkHashes: {
+    encryption: '0x2d3310e93b6dbb75dce12dea382f47cac8b552cd26fe060390495c173bfeb28a',
+    crisp: '0x057ee1af2d57713a105f42ae78b645861ee996ff505fbfea8671407b4dce11d7',
+  },
+  /** The class the apps vendor (crisp-signal and crisp-mobile `zkpassport-registry/CrispAztec.json`). */
+  crispAztecClassId: '0x167b53970c14303deabbbc1ebaee6bf271ba44d1aa967574a9953f314a3a7d3d',
+  maxValiditySeconds: 7n * 24n * 3600n,
+} as const
+
+/** `CrispFpc`'s documented policy caps (`contracts/crisp_fpc/README.md`, "Sizing"); on the mainnet the gas caps are exactly these. */
+const FPC_GAS_CAPS = FPC_POLICY_CAPS
+
+const FJ = 10n ** 18n
+const fj = (value: bigint) => `${formatUnits(value, 18)} FJ`
+const json = (value: unknown) => JSON.stringify(value, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 2)
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// Options
+// -------------------------------------------------------------------------------------------------------------------------------
+
+/** `flag` is the command-line name, `env` the variable it falls back to. Mainnet-fixed values have no entry on purpose. */
+const OPTIONS = {
+  node: { env: 'AZTEC_NODE_URL', help: 'Aztec node URL (required)' },
+  'l1-rpc': { env: 'L1_RPC_URL', help: 'RPC of the L1 the rollup settles on (read: the L1 program checks; send: `bridge`)' },
+  state: { env: 'CRISP_DEPLOY_STATE', help: 'state file (default .work/deploy-<l1 chain>-<rollup version>.json)' },
+  'l1-program': { env: 'L1_PROGRAM', help: 'CRISPAztecProgram address' },
+  interfold: { env: 'INTERFOLD_ADDRESS', help: 'Interfold address (mainnet: fixed)' },
+  'signer-public-key': { env: 'AVAILABILITY_SIGNER_PUBLIC_KEY', help: 'availability signer public key, x || y' },
+  'server-url': { env: 'CRISP_SERVER_URL', help: 'CRISP server whose GET /voting/remote-input/config names the signer' },
+  'validity-seconds': {
+    env: 'ZKPASSPORT_VALIDITY_SECONDS',
+    help: 'ZKPassport proof validity, at most 7 days (the server FEE_ZKPASSPORT_VALIDITY_SECONDS must equal it)',
+  },
+  'zkpassport-domain': { env: 'ZKPASSPORT_DOMAIN', help: 'non-mainnet only (mainnet: poll.theinterfold.com)' },
+  registry: { env: 'ZKPASSPORT_REGISTRY', help: 'non-mainnet only (mainnet: ZKPassport registry)' },
+  preset: { env: 'CRISP_PRESET', help: 'non-mainnet only: insecure-64 (default) or secure-8192 (mainnet: secure-8192)' },
+  'vk-hashes': { env: 'CRISP_VK_HASHES', help: 'non-mainnet only: <encryption>,<crisp> instead of deriving them' },
+  salt: { env: 'DEPLOY_SALT', help: 'address salt (default 0): fixes the address a dry run prints' },
+  admin: { env: 'ADMIN_ADDRESS', help: 'fpc: the CrispFpc admin address' },
+  'ticket-signer-public-key': { env: 'FPC_TICKET_SIGNER_PUBLIC_KEY', help: 'fpc: the CRISP server ticket signer PUBLIC key, x || y' },
+  'max-fee-per-l2-gas': { env: 'MAX_FEE_PER_L2_GAS', help: 'fpc: default 3x the current price' },
+  'max-fee-per-da-gas': { env: 'MAX_FEE_PER_DA_GAS', help: 'fpc: default 3x the current price + 1e9' },
+  'expect-class-id': {
+    env: 'EXPECT_CLASS_ID',
+    help: 'refuse unless the artifact has this class id (crisp: default the vendored class 0x167b5397…, the override for a deliberate new class; fpc: no default)',
+  },
+  'claim-file': {
+    env: 'CLAIM_FILE',
+    help: 'a claim from a bridge made elsewhere: {claimAmount, claimSecret, messageLeafIndex, messageHash, to?}',
+  },
+  to: { env: undefined, help: 'bridge: the Aztec address to bridge to (default the deployer)' },
+  'l1-private-key': { env: 'L1_PRIVATE_KEY', help: 'bridge: the L1 key that pays (never printed)' },
+  confirm: { env: undefined, help: 'the confirmation phrase a mainnet send prints' },
+} as const satisfies Record<string, { env?: string; help: string }>
+
+const { values: flags, positionals } = parseArgs({
+  args: process.argv.slice(2),
+  allowPositionals: true,
+  options: {
+    ...Object.fromEntries(Object.keys(OPTIONS).map((name) => [name, { type: 'string' as const }])),
+    send: { type: 'boolean' },
+    'allow-mock-documents': { type: 'boolean' },
+    mint: { type: 'boolean' },
+  },
+})
+const option = (name: keyof typeof OPTIONS): string | undefined => {
+  const given = (flags as Record<string, unknown>)[name] as string | undefined
+  const env = OPTIONS[name].env
+  return given ?? (env ? process.env[env] || undefined : undefined)
+}
+const required = (name: keyof typeof OPTIONS): string => {
+  const value = option(name)
+  if (!value) throw new Error(`--${name} (${OPTIONS[name].env ?? 'no variable'}) is required: ${OPTIONS[name].help}`)
+  return value
+}
+const send = flags.send === true
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// Checks
+// -------------------------------------------------------------------------------------------------------------------------------
+
+const failures: string[] = []
+const check = (ok: boolean, what: string, detail = '') => {
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${detail ? `: ${detail}` : ''}`)
+  if (!ok) failures.push(what)
+}
+const note = (what: string, detail = '') => console.log(`info ${what}${detail ? `: ${detail}` : ''}`)
+const warn = (what: string, detail = '') => console.log(`warn ${what}${detail ? `: ${detail}` : ''}`)
+/** Stop before anything is sent when a check failed; a dry run has printed every check by then. */
+const requireChecks = () => {
+  if (failures.length > 0) throw new Error(`${failures.length} check(s) failed: ${failures.join('; ')}`)
+}
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// Network and state
+// -------------------------------------------------------------------------------------------------------------------------------
+
+type Network = {
+  node: AztecNode
+  url: string
+  l1ChainId: number
+  rollupVersion: number
+  mainnet: boolean
+  nodeVersion: string
+  info: NodeInfo
+}
+
+const connectNetwork = async (): Promise<Network> => {
+  const url = required('node')
+  const node = createAztecNodeClient(url)
+  const info = await node.getNodeInfo()
+  const mainnetChain = info.l1ChainId === MAINNET.l1ChainId
+  if (mainnetChain && info.rollupVersion !== MAINNET.rollupVersion) {
+    throw new Error(
+      `The node settles on Ethereum mainnet but serves rollup version ${info.rollupVersion}, not ${MAINNET.rollupVersion}: the pinned mainnet values do not apply`,
+    )
+  }
+  return {
+    node,
+    url,
+    l1ChainId: info.l1ChainId,
+    rollupVersion: info.rollupVersion,
+    mainnet: mainnetChain,
+    nodeVersion: info.nodeVersion,
+    info,
+  }
+}
+
+type Keys = { secret: string; salt: string; signingKey: string }
+/** `to` is who the bridge paid (absent: the deployer). Only a claim to the deployer pays for a deployment; one to another address is claimed by `claim`. */
+type Claim = { claimAmount: string; claimSecret: string; messageLeafIndex: string; messageHash: string; to?: string }
+type Deployed = { address: string; classId: string; salt: string; txHash?: string; deployedAt: string }
+type DeployState = { account: Keys; claim?: Claim; crisp?: Deployed; fpc?: Deployed }
+
+const statePath = (network: Network) =>
+  option('state') ?? join(E2E_DIR, '.work', `deploy-${network.l1ChainId}-${network.rollupVersion}.json`)
+const loadState = (network: Network): DeployState => {
+  const path = statePath(network)
+  if (!existsSync(path)) throw new Error(`No state at ${path}: run \`pnpm deploy:aztec-mainnet init\` first`)
+  return JSON.parse(readFileSync(path, 'utf8'))
+}
+const saveState = (network: Network, state: DeployState) => {
+  const path = statePath(network)
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, json(state), { mode: 0o600 })
+}
+
+const connect = (network: Network, state: DeployState, prove: boolean) =>
+  connectAztec(network.url, { account: accountKeysFromHex(state.account), feeFromAccount: true, prove })
+
+/** The phrase that confirms a send to the Aztec mainnet: the network and its rollup version, so a copy of an old command does not confirm a new one. */
+const confirmation = (what: string, network: Network) => `${what} aztec-mainnet ${network.rollupVersion}`
+
+/** A send on the Aztec mainnet needs `--send` and this phrase, typed or given. Elsewhere `--send` is enough. */
+const confirmSend = async (phrase: string, network: Network, l1Chain = network.l1ChainId) => {
+  if (!send) return
+  if (l1Chain !== MAINNET.l1ChainId) return
+  const given = option('confirm')
+  if (given !== undefined) {
+    if (given !== phrase) throw new Error(`--confirm does not match: expected "${phrase}"`)
+    return
+  }
+  if (!process.stdin.isTTY)
+    throw new Error(`A mainnet send needs a typed confirmation: run it in a terminal, or pass --confirm "${phrase}"`)
+  const rl = createInterface({ input: process.stdin, output: process.stdout })
+  try {
+    const answer = await rl.question(`This SENDS to the mainnet. Type "${phrase}" to continue: `)
+    if (answer.trim() !== phrase) throw new Error('Not confirmed; nothing was sent')
+  } finally {
+    rl.close()
+  }
+}
+
+const dryRunNote = () => {
+  if (!send) note('dry run', 'nothing is sent; add --send to send (on the mainnet also the typed confirmation)')
+}
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// Fee Juice: the deployer's own balance, or a claim from a bridge
+// -------------------------------------------------------------------------------------------------------------------------------
+
+const loadClaim = (state: DeployState): Claim | undefined => {
+  const file = option('claim-file')
+  if (!file) return state.claim
+  const claim = JSON.parse(readFileSync(file, 'utf8')) as Claim
+  for (const field of ['claimAmount', 'claimSecret', 'messageLeafIndex', 'messageHash'] as const) {
+    if (claim[field] === undefined) throw new Error(`${file} has no ${field}`)
+  }
+  return claim
+}
+
+const claimPayment = (session: AztecSession, claim: Claim) =>
+  new FeeJuicePaymentMethodWithClaim(session.address, {
+    claimAmount: BigInt(claim.claimAmount),
+    claimSecret: Fr.fromHexString(claim.claimSecret),
+    messageLeafIndex: BigInt(claim.messageLeafIndex),
+  })
+
+const waitForClaimMessage = async (network: Network, claim: Claim) => {
+  const ready = await waitForL1ToL2MessageReady(network.node, Fr.fromHexString(claim.messageHash), { timeoutSeconds: 30 * 60 })
+  if (!ready) throw new Error('the bridge message did not reach an L2 block in time')
+}
+
+/** The message is in a block the node has, but the wallet reads the chain a little behind it: retry until it sees it. */
+const retryUntilMessageSeen = async <T>(sendTx: () => Promise<T>): Promise<T> => {
+  for (const deadline = Date.now() + 40 * 60_000; ; ) {
+    try {
+      return await sendTx()
+    } catch (error) {
+      if (!String(error).includes('No L1 to L2 message found') || Date.now() > deadline) throw error
+      console.log('the wallet does not see the message yet; trying again in a minute')
+      await new Promise((resolve) => setTimeout(resolve, 60_000))
+    }
+  }
+}
+
+type Estimate = {
+  gas: { daGas: bigint; l2Gas: bigint }
+  fee: bigint
+  feeWithMargin: bigint
+  maxFees: { feePerDaGas: bigint; feePerL2Gas: bigint }
+}
+
+/** What the transaction costs at the current price, as the wallet would bid it (min fee + 50%), and twice that as the amount to hold. */
+const estimateFee = async (network: Network, gas: { daGas: number | bigint; l2Gas: number | bigint }): Promise<Estimate> => {
+  const min = await network.node.getCurrentMinFees()
+  const bid = (price: bigint) => (price * 3n + 1n) / 2n
+  const maxFees = { feePerDaGas: bid(BigInt(min.feePerDaGas)), feePerL2Gas: bid(BigInt(min.feePerL2Gas)) }
+  const fee = BigInt(gas.daGas) * maxFees.feePerDaGas + BigInt(gas.l2Gas) * maxFees.feePerL2Gas
+  return { gas: { daGas: BigInt(gas.daGas), l2Gas: BigInt(gas.l2Gas) }, fee, feeWithMargin: fee * 2n, maxFees }
+}
+
+type Simulated = { gas: { daGas: number; l2Gas: number } } | { error: string }
+
+/** Simulates the deployment without a fee payer's balance. A node that blocks what the simulation reads is reported, not hidden. */
+const simulate = async (
+  deploy: { simulate: (options: never) => Promise<{ gasUsed?: { totalGas: { daGas: number; l2Gas: number } } }> },
+  from: AztecAddress,
+): Promise<Simulated> => {
+  try {
+    const result = await deploy.simulate({
+      from,
+      fee: {},
+      skipFeeEnforcement: true,
+      skipTxValidation: true,
+      includeMetadata: true,
+    } as never)
+    if (!result.gasUsed) return { error: 'the simulation returned no gas figure' }
+    return { gas: { daGas: Number(result.gasUsed.totalGas.daGas), l2Gas: Number(result.gasUsed.totalGas.l2Gas) } }
+  } catch (error) {
+    return {
+      error: String(error instanceof Error ? error.message : error)
+        .split('\n')[0]!
+        .slice(0, 300),
+    }
+  }
+}
+
+/**
+ * Prints what the deployment costs and what the deployer holds, and decides how it pays: the pending claim (its first transaction
+ * claims it) or the balance. Returns the fee options of the first transaction.
+ */
+const planFee = async (network: Network, session: AztecSession, state: DeployState, simulated: Simulated) => {
+  const balance = await getFeeJuiceBalance(session.address, network.node)
+  const pending = loadClaim(state)
+  const claim = pending && (!pending.to || pending.to === session.address.toString()) ? pending : undefined
+  if (pending && !claim) note('a pending claim is for another address', `${pending.to}: \`claim\` sends it`)
+  note('deployer', session.address.toString())
+  note('Fee Juice balance of the deployer', fj(balance))
+  if (claim) note('pending claim', `${fj(BigInt(claim.claimAmount))} (message ${claim.messageHash})`)
+  if ('error' in simulated) {
+    note('Fee Juice needed', 'unknown: the simulation did not run')
+    return { fee: claim ? { paymentMethod: claimPayment(session, claim) } : {}, claim }
+  }
+  const estimate = await estimateFee(network, simulated.gas)
+  note('simulated gas', `${simulated.gas.l2Gas} L2, ${simulated.gas.daGas} DA`)
+  note('fee at the current price (+50% bid)', fj(estimate.fee))
+  note('Fee Juice to hold for it (2x, for price moves)', fj(estimate.feeWithMargin))
+  const available = claim ? BigInt(claim.claimAmount) + balance : balance
+  const detail = `${fj(available)} available, ${fj(estimate.feeWithMargin)} needed`
+  if (available >= estimate.feeWithMargin) check(true, 'the deployer has the Fee Juice', detail)
+  else if (send) check(false, 'the deployer has the Fee Juice', detail)
+  else warn('the deployer does not have the Fee Juice yet (a send stops here)', detail)
+  if (available < estimate.feeWithMargin)
+    note(
+      'to fund it',
+      `\`bridge <amount>\` (an L1 key holding the fee asset), or bridge to ${session.address.toString()} yourself and pass the claim as --claim-file`,
+    )
+  return { fee: claim ? { paymentMethod: claimPayment(session, claim) } : {}, claim }
+}
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// L1 reads
+// -------------------------------------------------------------------------------------------------------------------------------
+
+const l1Client = () => createPublicClient({ transport: http(required('l1-rpc')) })
+
+const programAbi = parseAbi([
+  'function l2Program() view returns (bytes32)',
+  'function interfold() view returns (address)',
+  'function inbox() view returns (address)',
+  'function outbox() view returns (address)',
+  'function rollupVersion() view returns (uint256)',
+  'function allowMockDocuments() view returns (bool)',
+  'function expectedParamsHash() view returns (bytes32)',
+  'function owner() view returns (address)',
+  'function openVmVerifier() view returns (address)',
+  'function imageId() view returns (bytes32)',
+])
+const interfoldOwnerAbi = parseAbi(['function owner() view returns (address)'])
+
+const attempt = async <T>(read: () => Promise<T>): Promise<{ value: T } | { error: string }> => {
+  try {
+    return { value: await read() }
+  } catch (error) {
+    return {
+      error: String(error instanceof Error ? error.message : error)
+        .split('\n')[0]!
+        .slice(0, 200),
+    }
+  }
+}
+
+/** The L1 program the L2 contract is wired to: it must have code and no `l2Program` yet; the rest of its shape is checked where it answers. */
+const checkL1Program = async (network: Network, program: Address, interfold: Address) => {
+  const client = l1Client()
+  const chainId = await client.getChainId()
+  check(
+    chainId === network.l1ChainId,
+    'the L1 RPC is the chain the rollup settles on',
+    `RPC chain ${chainId}, node L1 chain ${network.l1ChainId}`,
+  )
+  const code = await client.getCode({ address: program })
+  check(code !== undefined && code !== '0x', 'the L1 program has code', program)
+  if (!code || code === '0x') return
+  const read = <T extends (typeof programAbi)[number]['name']>(functionName: T) =>
+    attempt(() => client.readContract({ address: program, abi: programAbi, functionName } as never) as Promise<unknown>)
+
+  const l2 = await read('l2Program')
+  if ('error' in l2) {
+    check(false, 'the L1 program answers l2Program()', `${l2.error} (is it a CRISPAztecProgram?)`)
+    return
+  }
+  check(/^0x0*$/.test(l2.value as string), 'the L1 program has no l2Program yet (setL2Program is one-shot)', String(l2.value))
+
+  // Only code and an unset `l2Program` are required of every program. What else the program exposes is checked when it answers and
+  // reported when it does not: the program's shape is not pinned here.
+  const verify = async (functionName: (typeof programAbi)[number]['name'], what: string, ok: (value: unknown) => boolean) => {
+    const result = await read(functionName as never)
+    if ('error' in result) warn(`${what}: not checked`, `${functionName}() did not answer`)
+    else check(ok(result.value), what, String(result.value))
+  }
+  await verify('rollupVersion', "the L1 program's rollup version is the node's", (v) => Number(v) === network.rollupVersion)
+  await verify(
+    'inbox',
+    "the L1 program's Inbox is the node's",
+    (v) => getAddress(v as string) === getAddress(network.info.l1ContractAddresses.inboxAddress.toString()),
+  )
+  await verify(
+    'outbox',
+    "the L1 program's Outbox is the node's",
+    (v) => getAddress(v as string) === getAddress(network.info.l1ContractAddresses.outboxAddress.toString()),
+  )
+
+  const bound = await read('interfold')
+  if ('value' in bound && !/^0x0*$/.test(bound.value as string))
+    check(getAddress(bound.value as string) === interfold, 'the L1 program is bound to this Interfold', String(bound.value))
+  else note('the L1 program is not bound to an Interfold yet', 'expected: bindInterfold comes after the DAO registers it')
+
+  if (network.mainnet) {
+    await verify('allowMockDocuments', 'the L1 program refuses mock documents', (v) => v === false)
+    await verify('expectedParamsHash', 'the L1 program pins param set 3', (v) => String(v).toLowerCase() === MAINNET.paramsHash)
+  }
+  const owner = await read('owner')
+  note('the L1 program owner', 'value' in owner ? String(owner.value) : owner.error)
+  const interfoldCode = await client.getCode({ address: interfold })
+  check(interfoldCode !== undefined && interfoldCode !== '0x', 'the Interfold has code', interfold)
+  const interfoldOwner = await attempt(() => client.readContract({ address: interfold, abi: interfoldOwnerAbi, functionName: 'owner' }))
+  note('the Interfold owner', 'value' in interfoldOwner ? String(interfoldOwner.value) : interfoldOwner.error)
+}
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// crisp
+// -------------------------------------------------------------------------------------------------------------------------------
+
+/** The two hashes `pnpm base-vk-hashes <preset>` prints. The script rewrites the tracked `circuits/lib/src/preset.nr`: put it back. */
+const deriveVkHashes = (preset: string): { encryption: string; crisp: string } => {
+  const presetFile = join(REPO, 'circuits', 'lib', 'src', 'preset.nr')
+  const before = readFileSync(presetFile)
+  try {
+    const out = execFileSync('node', ['scripts/base-vk-hashes.mjs', preset], {
+      cwd: paths.sdkPkg,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
+      maxBuffer: 1 << 24,
+    })
+    return JSON.parse(out.slice(out.indexOf('{')))
+  } finally {
+    writeFileSync(presetFile, before)
+  }
+}
+
+/** The mainnet constants of the vendored ZKPassport verifier: a second source for the registry and the rollup version. */
+const vendoredMainnetConstants = () => {
+  const source = readFileSync(
+    join(REPO, 'extensions', 'aztec', 'contracts', 'vendor', 'zkpassport', 'verifier', 'src', 'verify.nr'),
+    'utf8',
+  )
+  const registry = /global MAINNET_REGISTRY_ADDRESS: AztecAddress = AztecAddress::from_field\(\s*(0x[0-9a-f]+)/.exec(source)?.[1]
+  const version = /global MAINNET_VERSION: Field = (\d+)/.exec(source)?.[1]
+  return { registry, version: version ? Number(version) : undefined }
+}
+
+const publicKeyOf = async (): Promise<{ key: Hex; signer?: Address; source: string }> => {
+  const given = option('signer-public-key')
+  const serverUrl = option('server-url')
+  if (given && serverUrl) throw new Error('Give the availability signer public key or the CRISP server URL, not both')
+  if (given) return { key: given as Hex, source: 'flag' }
+  if (!serverUrl)
+    throw new Error(
+      '--signer-public-key or --server-url is required (the availability signer: the CRISP server PRIVATE_KEY, as GET /voting/remote-input/config reports it)',
+    )
+  const config = await getRemoteInputConfig(serverUrl.replace(/\/$/, ''))
+  return {
+    key: config.signer_public_key,
+    signer: config.signer,
+    source: `${serverUrl} (chain ${config.chain_id}, program ${config.program})`,
+  }
+}
+
+const normalizePublicKey = (value: Hex): Hex => {
+  if (!isHex(value)) throw new Error('A public key is hex')
+  const bytes = hexToBytes(value)
+  const key = bytes.length === 65 && bytes[0] === 4 ? bytes.slice(1) : bytes
+  if (key.length !== 64) throw new Error('A public key is an uncompressed secp256k1 key: 64 bytes (x || y), or 65 with the 04 prefix')
+  return bytesToHex(key)
+}
+
+const parseAztecAddress = (value: string, what: string) => {
+  try {
+    return AztecAddress.fromStringUnsafe(value)
+  } catch {
+    throw new Error(`${what} is not an Aztec address: ${value}`)
+  }
+}
+
+const buildCrispParams = async (
+  network: Network,
+  l1Program: Address,
+): Promise<{ params: DeployParams; vkSource: string; domain: string }> => {
+  const nonMainnetOnly = ['zkpassport-domain', 'registry', 'preset', 'vk-hashes'] as const
+  if (network.mainnet) {
+    for (const name of nonMainnetOnly)
+      if ((flags as Record<string, unknown>)[name] !== undefined)
+        throw new Error(`--${name} is for networks other than the mainnet: the mainnet value is fixed`)
+    if (flags['allow-mock-documents']) throw new Error('--allow-mock-documents is for networks other than the mainnet')
+  }
+  const preset = network.mainnet ? MAINNET.preset : (option('preset') ?? 'insecure-64')
+  if (preset !== 'insecure-64' && preset !== 'secure-8192') throw new Error('--preset is insecure-64 or secure-8192')
+
+  const interfold = getAddress(network.mainnet ? (option('interfold') ?? MAINNET.interfold) : required('interfold'))
+  const { key, signer, source } = await publicKeyOf()
+  const signerPublicKey = normalizePublicKey(key)
+  const validity = option('validity-seconds')
+  if (network.mainnet && validity === undefined)
+    throw new Error(
+      '--validity-seconds is required on the mainnet: it is immutable and the server FEE_ZKPASSPORT_VALIDITY_SECONDS must equal it',
+    )
+
+  const domain = network.mainnet ? MAINNET.zkpassportDomain : (option('zkpassport-domain') ?? ZKPASSPORT_DOMAIN)
+  const registry = network.mainnet
+    ? parseAztecAddress(MAINNET.registry, 'the mainnet registry')
+    : parseAztecAddress(option('registry') ?? LOCAL_NETWORK_REGISTRY_ADDRESS.toString(), '--registry')
+  const circuitsVersion = packCircuitVersion(MAINNET.circuitsVersion)
+
+  let vk: { encryption: string; crisp: string }
+  let vkSource: string
+  const given = option('vk-hashes')
+  if (given) {
+    const [encryption, crisp] = given.split(',')
+    if (!encryption || !crisp) throw new Error('--vk-hashes is <encryption>,<crisp>')
+    vk = { encryption, crisp }
+    vkSource = 'given'
+  } else {
+    console.log(`deriving the ${preset} verification-key hashes (pnpm base-vk-hashes ${preset}: compiles the circuits)`)
+    vk = deriveVkHashes(preset)
+    vkSource = `derived (${preset})`
+  }
+
+  const params: DeployParams = {
+    l1Program,
+    interfold,
+    domainSeparator: domainSeparator(network.l1ChainId, l1Program),
+    availabilitySignerPublicKey: signerPublicKey,
+    encryptionVkHash: BigInt(vk.encryption),
+    crispVkHash: BigInt(vk.crisp),
+    zkpassportDomainHash: domainHash(domain),
+    zkpassportCircuitVersion: circuitsVersion,
+    zkpassportValiditySeconds: BigInt(validity ?? ZKPASSPORT_VALIDITY_SECONDS),
+    zkpassportRegistry: registry,
+    allowMockDocuments: network.mainnet ? false : flags['allow-mock-documents'] === true,
+  }
+  note('availability signer public key from', source)
+  const signerAddress = publicKeyToAddress(`0x04${signerPublicKey.slice(2)}`)
+  if (signer)
+    check(getAddress(signer) === signerAddress, 'the server reports the signer of that public key', `${signer} / ${signerAddress}`)
+  note(
+    'constructor values',
+    json({
+      l1Program,
+      interfold,
+      ballotAndAvailabilityDomainSeparator: params.domainSeparator,
+      availabilitySigner: signerAddress,
+      encryptionVkHash: toHex(params.encryptionVkHash, { size: 32 }),
+      crispVkHash: toHex(params.crispVkHash, { size: 32 }),
+      zkpassportDomain: domain,
+      zkpassportDomainHash: toHex(params.zkpassportDomainHash, { size: 32 }),
+      zkpassportCircuitVersion: toHex(params.zkpassportCircuitVersion, { size: 32 }),
+      zkpassportValiditySeconds: params.zkpassportValiditySeconds,
+      zkpassportRegistry: params.zkpassportRegistry.toString(),
+      allowMockDocuments: params.allowMockDocuments,
+      verificationKeys: vkSource,
+    }),
+  )
+  return { params, vkSource, domain }
+}
+
+const crispMainnetChecks = async (network: Network, params: DeployParams, l1Program: Address, vkSource: string, domain: string) => {
+  const vendored = vendoredMainnetConstants()
+  check(
+    vendored.registry?.toLowerCase() === MAINNET.registry && vendored.version === MAINNET.rollupVersion,
+    "the pinned registry and rollup version are the vendored verifier's",
+    `${vendored.registry}, ${vendored.version}`,
+  )
+  check(
+    network.rollupVersion === MAINNET.rollupVersion && network.l1ChainId === MAINNET.l1ChainId,
+    'the node is the Aztec mainnet',
+    `L1 chain ${network.l1ChainId}, rollup version ${network.rollupVersion}`,
+  )
+  check(
+    getAddress(network.info.l1ContractAddresses.inboxAddress.toString()) === getAddress(MAINNET.inbox),
+    "the node's Inbox is the pinned one",
+    network.info.l1ContractAddresses.inboxAddress.toString(),
+  )
+  check(
+    getAddress(network.info.l1ContractAddresses.outboxAddress.toString()) === getAddress(MAINNET.outbox),
+    "the node's Outbox is the pinned one",
+    network.info.l1ContractAddresses.outboxAddress.toString(),
+  )
+
+  check(params.allowMockDocuments === false, 'allow_mock_documents is false')
+  check(
+    params.zkpassportRegistry.toString().toLowerCase() === MAINNET.registry,
+    'the registry is the ZKPassport mainnet registry',
+    params.zkpassportRegistry.toString(),
+  )
+  const registry = await network.node.getContract(params.zkpassportRegistry)
+  check(
+    registry !== undefined,
+    'the registry is deployed on this network',
+    registry ? `class ${registry.currentContractClassId.toString()}` : 'not found',
+  )
+  check(
+    params.zkpassportCircuitVersion === 0x17n << 224n,
+    'the circuits version is 0.23.0 packed',
+    toHex(params.zkpassportCircuitVersion, { size: 32 }),
+  )
+  check(
+    domain === MAINNET.zkpassportDomain && params.zkpassportDomainHash === domainHash(MAINNET.zkpassportDomain),
+    'the ZKPassport domain hash is that of poll.theinterfold.com',
+    toHex(params.zkpassportDomainHash, { size: 32 }),
+  )
+  check(params.interfold.toLowerCase() === MAINNET.interfold.toLowerCase(), 'the Interfold is the mainnet one', params.interfold)
+  check(
+    params.zkpassportValiditySeconds > 0n && params.zkpassportValiditySeconds <= MAINNET.maxValiditySeconds,
+    'the validity period is within 7 days',
+    `${params.zkpassportValiditySeconds} s`,
+  )
+
+  const [, , ballotSeparator, availabilitySeparator] = sharedDeployArguments(params)
+  const expectedSeparator = domainSeparator(1, l1Program)
+  check(
+    bytesToHex(Uint8Array.from(ballotSeparator)) === expectedSeparator &&
+      bytesToHex(Uint8Array.from(availabilitySeparator)) === expectedSeparator,
+    'both EIP-712 separators are domainSeparator(1, the L1 program)',
+    expectedSeparator,
+  )
+
+  check(
+    `0x${params.encryptionVkHash.toString(16).padStart(64, '0')}` === MAINNET.vkHashes.encryption &&
+      `0x${params.crispVkHash.toString(16).padStart(64, '0')}` === MAINNET.vkHashes.crisp,
+    `the verification-key hashes are the documented secure-8192 ones (${vkSource})`,
+    `${toHex(params.encryptionVkHash, { size: 32 })}, ${toHex(params.crispVkHash, { size: 32 })}`,
+  )
+}
+
+const commands: Record<string, () => Promise<void>> = {
+  async init() {
+    const network = await connectNetwork()
+    const path = statePath(network)
+    if (existsSync(path)) throw new Error(`${path} exists`)
+    const state: DeployState = {
+      account: { secret: Fr.random().toString(), salt: Fr.random().toString(), signingKey: Fq.random().toString() },
+    }
+    saveState(network, state)
+    const session = await connect(network, state, false)
+    try {
+      console.log(`state: ${path} (keys of the deployer: keep it private, and back it up before bridging anything to it)`)
+      console.log(`deployer account: ${session.address.toString()}`)
+    } finally {
+      await session.stop()
+    }
+  },
+
+  async status() {
+    const network = await connectNetwork()
+    const state = loadState(network)
+    const session = await connect(network, state, false)
+    try {
+      note(
+        'network',
+        `L1 chain ${network.l1ChainId}, rollup version ${network.rollupVersion}, node ${network.nodeVersion}${network.mainnet ? ' (Aztec mainnet)' : ''}`,
+      )
+      note('deployer', session.address.toString())
+      note('Fee Juice balance of the deployer', fj(await getFeeJuiceBalance(session.address, network.node)))
+      const claim = loadClaim(state)
+      note('pending claim', claim ? `${fj(BigInt(claim.claimAmount))}, message ${claim.messageHash}` : 'none')
+      for (const [name, deployed] of [
+        ['CrispAztec', state.crisp],
+        ['CrispFpc', state.fpc],
+      ] as const)
+        note(name, deployed ? `${deployed.address} (class ${deployed.classId})` : 'not deployed by this state')
+    } finally {
+      await session.stop()
+    }
+  },
+
+  async bridge() {
+    const amount = positionals[1]
+    if (!amount && flags.mint !== true)
+      throw new Error(
+        "usage: pnpm deploy:aztec-mainnet bridge <amount in Fee Juice> [--send]   (or --mint on a test network: the faucet's fixed 1000 FJ)",
+      )
+    const network = await connectNetwork()
+    const state = loadState(network)
+    const { l1ChainId } = network
+    const mint = flags.mint === true
+    if (mint && network.mainnet)
+      throw new Error('--mint is the faucet of a test network; the mainnet bridge spends the L1 fee asset the key holds')
+    const key = option('l1-private-key')
+    const keyHex = key ? ((key.startsWith('0x') ? key : `0x${key}`) as Hex) : undefined
+    if (!keyHex) throw new Error(`--l1-private-key (${OPTIONS['l1-private-key'].env}) is required: ${OPTIONS['l1-private-key'].help}`)
+    const account = privateKeyToAccount(keyHex)
+    const chain =
+      [mainnet, sepolia, foundry].find((c) => c.id === l1ChainId) ??
+      defineChain({
+        id: l1ChainId,
+        name: `l1-${l1ChainId}`,
+        nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+        rpcUrls: { default: { http: [required('l1-rpc')] } },
+      })
+    const l1 = createWalletClient({ account, chain, transport: http(required('l1-rpc')) }).extend(publicActions)
+    const wanted = mint ? undefined : BigInt(amount!) * FJ
+    const session = await connect(network, state, false)
+    try {
+      const feeAsset = getAddress(network.info.l1ContractAddresses.feeJuiceAddress.toString())
+      const holds = (await l1.readContract({
+        address: feeAsset,
+        abi: erc20Abi,
+        functionName: 'balanceOf',
+        args: [account.address],
+      })) as bigint
+      const target = option('to')
+      const to = target ? parseAztecAddress(target, '--to') : session.address
+      note('to', `${to.toString()}${to.equals(session.address) ? ' (the deployer)' : ''}`)
+      note('portal', network.info.l1ContractAddresses.feeJuicePortalAddress.toString())
+      note('L1 account', account.address)
+      note('L1 fee asset balance', `${fj(holds)} of ${feeAsset}`)
+      note('amount', mint ? "the faucet's mint (1000 FJ)" : fj(wanted!))
+      check(mint || holds >= wanted!, 'the L1 account holds the amount', fj(holds))
+      requireChecks()
+      if (!send) return dryRunNote()
+      await confirmSend(confirmation('bridge', network), network)
+      const portal = await L1FeeJuicePortalManager.new(network.node, l1 as never, createLogger('deploy:bridge'))
+      const claim = await portal.bridgeTokensPublic(to, wanted, mint)
+      state.claim = {
+        claimAmount: claim.claimAmount.toString(),
+        claimSecret: claim.claimSecret.toString(),
+        messageLeafIndex: claim.messageLeafIndex.toString(),
+        messageHash: claim.messageHash.toString(),
+        to: to.toString(),
+      }
+      saveState(network, state)
+      console.log(
+        `bridged ${fj(claim.claimAmount)} to ${to.toString()}; the claim is in ${statePath(network)}: ${to.equals(session.address) ? 'the next `crisp` or `fpc` send claims it in its first transaction' : 'run `claim` once the message is in an L2 block'}`,
+      )
+    } finally {
+      await session.stop()
+    }
+  },
+
+  async claim() {
+    const network = await connectNetwork()
+    const state = loadState(network)
+    const claim = loadClaim(state)
+    if (!claim?.to)
+      throw new Error('nothing to claim: `bridge <amount> --to <address>` first (a claim to the deployer is spent by the next deployment)')
+    const to = parseAztecAddress(claim.to, 'the claim recipient')
+    const session = await connect(network, state, send)
+    try {
+      const balance = await getFeeJuiceBalance(session.address, network.node)
+      note('claim', `${fj(BigInt(claim.claimAmount))} to ${to.toString()} (now holds ${fj(await getFeeJuiceBalance(to, network.node))})`)
+      note('paid by the deployer', `${session.address.toString()}, ${fj(balance)}`)
+      check(balance > 0n || !send, 'the deployer has Fee Juice to pay for the claim', fj(balance))
+      requireChecks()
+      if (!send) return dryRunNote()
+      await confirmSend(confirmation('claim on', network), network)
+      await waitForClaimMessage(network, claim)
+      const call = FeeJuiceContract.at(session.wallet).methods.claim(
+        to,
+        BigInt(claim.claimAmount),
+        Fr.fromHexString(claim.claimSecret),
+        new Fr(BigInt(claim.messageLeafIndex)),
+      )
+      await retryUntilMessageSeen(() => call.send({ from: session.address, fee: {} }))
+      if (!option('claim-file')) delete state.claim
+      saveState(network, state)
+      console.log(`${to.toString()} now holds ${fj(await getFeeJuiceBalance(to, network.node))}`)
+    } finally {
+      await session.stop()
+    }
+  },
+
+  async crisp() {
+    const network = await connectNetwork()
+    const state = loadState(network)
+    const l1Program = getAddress(required('l1-program'))
+    note(
+      'network',
+      `L1 chain ${network.l1ChainId}, rollup version ${network.rollupVersion}, node ${network.nodeVersion}${network.mainnet ? ' (Aztec mainnet)' : ''}`,
+    )
+    const { params, vkSource, domain } = await buildCrispParams(network, l1Program)
+
+    if (network.mainnet) await crispMainnetChecks(network, params, l1Program, vkSource, domain)
+    else note('not the Aztec mainnet', 'the mainnet-only checks are skipped; the values are the ones given')
+    if (!network.mainnet)
+      check(
+        params.zkpassportValiditySeconds > 0n && params.zkpassportValiditySeconds <= MAINNET.maxValiditySeconds,
+        'the validity period is within 7 days',
+        `${params.zkpassportValiditySeconds} s`,
+      )
+    await checkL1Program(network, l1Program, params.interfold)
+
+    const session = await connect(network, state, send)
+    try {
+      const deploy = crispAztecDeployMethod(session, params, { salt: new Fr(BigInt(option('salt') ?? 0)) })
+      const instance = await deploy.getInstance()
+      const classId = (await getContractClassFromArtifact(CrispAztecContractArtifact)).id.toString()
+      const expectedClass = option('expect-class-id') ?? MAINNET.crispAztecClassId
+      const sameClass = classId.toLowerCase() === expectedClass.toLowerCase()
+      check(
+        sameClass || !network.mainnet,
+        'the contract class is the expected one',
+        `${classId}${sameClass ? '' : network.mainnet ? ` (expected ${expectedClass}; --expect-class-id names a deliberate new class, and the apps' vendored artifact must then be swapped)` : ' (not the mainnet class: fine here)'}`,
+      )
+      check(instance.currentContractClassId.toString() === classId, 'the instance is of that class')
+      note('expected CrispAztec address', instance.address.toString())
+      note('salt / deployer', `${instance.salt.toString()} / ${session.address.toString()}`)
+      note('L1 program', l1Program)
+      note(
+        'class already published',
+        (await network.node.getContractClass(Fr.fromHexString(classId)))
+          ? 'yes (the class publication is skipped)'
+          : 'no (this transaction publishes it)',
+      )
+      const existing = await network.node.getContract(instance.address)
+      check(existing === undefined, 'nothing is deployed at that address yet', existing ? 'already deployed' : '')
+
+      const simulated = await simulate(deploy as never, session.address)
+      if ('error' in simulated) note('simulation', `did not run: ${simulated.error}`)
+      else note('simulation', 'ok')
+      const { fee, claim } = await planFee(network, session, state, simulated)
+      requireChecks()
+      if (!send) return dryRunNote()
+      if (network.mainnet && 'error' in simulated)
+        throw new Error(`The simulation did not run (${simulated.error}): not sending to the mainnet unsimulated`)
+
+      await confirmSend(confirmation('deploy CrispAztec to', network), network)
+      if (claim) await waitForClaimMessage(network, claim)
+      const contract = await retryUntilMessageSeen(() => deployCrispAztec(session, params, { salt: instance.salt, fee }))
+      if (!contract.address.equals(instance.address))
+        throw new Error(`Deployed at ${contract.address.toString()}, not the computed ${instance.address.toString()}`)
+      state.crisp = { address: contract.address.toString(), classId, salt: instance.salt.toString(), deployedAt: new Date().toISOString() }
+      if (claim && !option('claim-file')) delete state.claim
+      saveState(network, state)
+      console.log(`CrispAztec deployed at ${contract.address.toString()} (class ${classId})`)
+      console.log(
+        'Next: recompute the address from the published artifact, `setL2Program` on the L1 program with it, and set the server AZTEC_CONTRACT_ADDRESS / AZTEC_START_BLOCK.',
+      )
+    } finally {
+      await session.stop()
+    }
+  },
+
+  async fpc() {
+    const network = await connectNetwork()
+    const state = loadState(network)
+    note(
+      'network',
+      `L1 chain ${network.l1ChainId}, rollup version ${network.rollupVersion}, node ${network.nodeVersion}${network.mainnet ? ' (Aztec mainnet)' : ''}`,
+    )
+    const admin = parseAztecAddress(required('admin'), '--admin')
+    const signerKey = normalizePublicKey(required('ticket-signer-public-key') as Hex)
+    const min = await network.node.getCurrentMinFees()
+    const env = (name: 'max-fee-per-l2-gas' | 'max-fee-per-da-gas', fallback: bigint) => BigInt(option(name) ?? fallback)
+    const policy = {
+      ...policySignerHalves(signerKey),
+      max_l2_gas: FPC_GAS_CAPS.l2Gas,
+      max_da_gas: FPC_GAS_CAPS.daGas,
+      max_fee_per_l2_gas: env('max-fee-per-l2-gas', BigInt(min.feePerL2Gas) * 3n),
+      max_fee_per_da_gas: env('max-fee-per-da-gas', BigInt(min.feePerDaGas) * 3n + 1_000_000_000n),
+      max_priority_fee_per_l2_gas: 0n,
+      max_priority_fee_per_da_gas: 0n,
+    }
+    console.log('policy', json(policy))
+
+    const session = await connect(network, state, send)
+    try {
+      check(!admin.equals(session.address), 'the admin is not the deployer account', admin.toString())
+      check(!admin.isZero(), 'the admin is set')
+      note('admin', `${admin.toString()} (cannot be verified on chain: a multisig account created offline is not deployed)`)
+      note(
+        'ticket signer',
+        `${publicKeyToAddress(`0x04${signerKey.slice(2)}`)} (the address of the CRISP server FEE_TICKET_KEY; its private key must exist only there)`,
+      )
+      check(
+        policy.max_fee_per_l2_gas * 2n > BigInt(min.feePerL2Gas) * 3n,
+        'the L2 fee cap exceeds the wallet bid (price + 50%)',
+        `${policy.max_fee_per_l2_gas} vs price ${min.feePerL2Gas}`,
+      )
+      check(
+        policy.max_fee_per_l2_gas <= BigInt(min.feePerL2Gas) * 10n,
+        'the L2 fee cap is at most 10x the current price',
+        `${policy.max_fee_per_l2_gas}`,
+      )
+      check(
+        policy.max_fee_per_da_gas > 0n,
+        'the DA fee cap is positive (the price is 0 today, but may become one)',
+        `${policy.max_fee_per_da_gas}`,
+      )
+
+      const deploy = CrispFpcContract.deploy(session.wallet, admin, policy, {
+        deployer: session.address,
+        salt: new Fr(BigInt(option('salt') ?? 0)),
+      })
+      const instance = await deploy.getInstance()
+      const classId = (await getContractClassFromArtifact(CrispFpcContractArtifact)).id.toString()
+      note('CrispFpc class', classId)
+      const expected = option('expect-class-id')
+      if (expected) check(classId === expected, 'the class is the expected one', expected)
+      else note('compare the class with the one of the reviewed build', '(--expect-class-id)')
+      note('expected CrispFpc address', instance.address.toString())
+      const existing = await network.node.getContract(instance.address)
+      check(existing === undefined, 'nothing is deployed at that address yet', existing ? 'already deployed' : '')
+
+      const simulated = await simulate(deploy as never, session.address)
+      if ('error' in simulated) note('simulation', `did not run: ${simulated.error}`)
+      else note('simulation', 'ok')
+      const { fee, claim } = await planFee(network, session, state, simulated)
+      requireChecks()
+      if (!send) return dryRunNote()
+      if (network.mainnet && 'error' in simulated)
+        throw new Error(`The simulation did not run (${simulated.error}): not sending to the mainnet unsimulated`)
+
+      await confirmSend(confirmation('deploy CrispFpc to', network), network)
+      if (claim) await waitForClaimMessage(network, claim)
+      const { contract } = await retryUntilMessageSeen(() => deploy.send({ from: session.address, fee }))
+      if (!contract.address.equals(instance.address))
+        throw new Error(`Deployed at ${contract.address.toString()}, not the computed ${instance.address.toString()}`)
+      state.fpc = { address: contract.address.toString(), classId, salt: instance.salt.toString(), deployedAt: new Date().toISOString() }
+      if (claim && !option('claim-file')) delete state.claim
+      saveState(network, state)
+      console.log(`CrispFpc deployed at ${contract.address.toString()}, admin ${admin.toString()}`)
+      console.log(
+        'Its policy takes effect one hour after the deployment block; nothing is sponsored before. Then `pnpm fpc policy <address>` and fund it in steps.',
+      )
+    } finally {
+      await session.stop()
+    }
+  },
+}
+
+const command = positionals[0]
+const run = command ? commands[command] : undefined
+if (!run) {
+  console.error(`usage: pnpm deploy:aztec-mainnet <${Object.keys(commands).join('|')}> [--send] [options]\n`)
+  for (const [name, { env, help }] of Object.entries(OPTIONS)) console.error(`  --${name}${env ? ` (${env})` : ''}: ${help}`)
+  process.exit(2)
+}
+try {
+  await run()
+} catch (error) {
+  console.error(error instanceof Error ? error.message : error)
+  process.exit(1)
+}
+process.exit(0)

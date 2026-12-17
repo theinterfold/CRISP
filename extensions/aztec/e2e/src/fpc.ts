@@ -17,7 +17,7 @@
 //   pnpm fpc claim                     claim what `bridge` sent, onto the FPC
 //   pnpm fpc claim-self                claim what `bridge --to account` sent, onto the deployer account (e.g. to run a keeper from it)
 //   pnpm fpc balance [address]         Fee Juice balance (default: the FPC)
-//   pnpm fpc policy                    the policy in effect and the one scheduled
+//   pnpm fpc policy [address]          the policy in effect and the one scheduled (read-only: works on a mainnet node, with the address of the FPC)
 //   pnpm fpc set-policy                schedule a new policy (admin; takes effect after one hour)
 //   pnpm fpc propose-admin <address>   first step of an admin handover (admin state file of the CURRENT admin)
 //   pnpm fpc accept-admin              second step (admin state file of the PROPOSED admin)
@@ -30,7 +30,8 @@
 // CRISP_FPC_STATE (the ticket-key / operations state file; default `.work/fpc-<l1 chain>-<rollup version>.json`), CRISP_FPC_ADMIN_STATE
 // (the admin's; default `.work/fpc-admin-<l1 chain>-<rollup version>.json`), ADMIN_ADDRESS (deploy: the admin's address when its keys are elsewhere). The deployer account pays for
 // `deploy` and `claim` through the network's SponsoredFPC, which the testnet has. Anything that sends refuses to run on
-// Ethereum mainnet's Aztec network: the mainnet deployment is made by its owners (see the README).
+// Ethereum mainnet's Aztec network: the one tool that deploys there is `pnpm deploy:aztec-mainnet` (see the README). `balance`, `policy`
+// and `costs` only read and run anywhere.
 //
 // Imports go to the SDK's source, not its build, so this runs without building the workspace.
 
@@ -365,11 +366,13 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
     console.log(`${target}: ${fj(await getFeeJuiceBalance(AztecAddress.fromStringUnsafe(target), node))}`)
   },
 
-  async policy() {
-    const state = await loadState()
-    const session = await connect(state)
+  async policy([address]) {
+    const fpc = address ?? (await loadState()).fpc
+    if (!fpc) throw new Error('no address')
+    // A read needs no state: any account will do.
+    const session = await connectAztec(NODE_URL)
     try {
-      const contract = CrispFpcContract.at(AztecAddress.fromStringUnsafe(state.fpc!), session.wallet)
+      const contract = CrispFpcContract.at(AztecAddress.fromStringUnsafe(fpc), session.wallet)
       await session.wallet.registerContract((await session.node.getContract(contract.address))!, CrispFpcContractArtifact)
       const show = (v: unknown) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? x.toString() : x))
       console.log('admin ', (await contract.methods.get_admin().simulate({ from: session.address })).result.toString())

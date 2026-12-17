@@ -186,6 +186,25 @@ one against an independent source before deploying; `CrispAztec` cannot be chang
 - **`l1_program`** is the deployed `CRISPAztecProgram` and **`interfold`** the mainnet Interfold proxy.
 - **`allow_mock_documents`** is `false`.
 
+### The deployment driver
+
+`pnpm -C e2e deploy:aztec-mainnet <init|status|bridge|claim|crisp|fpc>` (`e2e/src/deploy-mainnet.ts`; needs the workspace built: `pnpm build:sdk`, `pnpm -C sdk build`) is the one
+tool that sends to the Aztec mainnet. Everything that sends is a dry run unless `--send` is given, and a mainnet `--send` also needs the typed
+confirmation it prints (`--confirm "<phrase>"` when there is no terminal). On a node of L1 chain 1 `crisp` asserts the checklist above before it
+sends anything: mock documents off, the registry, circuits 0.23.0, the secure-8192 hashes (derived with `pnpm base-vk-hashes secure-8192` and compared with the table
+above), the `poll.theinterfold.com` domain hash, the separators of `(1, <L1 program>)`, the Interfold, an L1 program that has code, no `l2Program` and this rollup's Inbox,
+Outbox and version, and the contract class equal to the vendored one (`--expect-class-id` for a deliberate new class). It prints the expected address (fixed by the
+`--salt`, default 0, and the deployer) and checks the deployed one against it.
+
+1. `init` makes the deployer account (a state file under `e2e/.work/`; back it up) and prints its address. There is no SponsoredFPC on the mainnet.
+2. Fund it with Fee Juice: `bridge <amount>` (an L1 key holding the fee asset: `L1_PRIVATE_KEY`, `L1_RPC_URL`; an L1 transaction, so also dry run by default) or a
+   bridge made elsewhere to that address, whose claim goes in `--claim-file`. The first transaction pays with `FeeJuicePaymentMethodWithClaim`; the dry run
+   prints the Fee Juice it needs (simulated gas at the current price, twice over).
+3. `crisp --l1-program <addr> --server-url <CRISP server> | --signer-public-key <x‖y> --validity-seconds <≤ 7 d>`, then `--send`.
+4. `fpc --admin <address> --ticket-signer-public-key <x‖y>` deploys `CrispFpc` with the documented policy (6.5M L2 gas, 2,560 DA gas, fee caps 3x the price);
+   the ticket key is the CRISP server's **public** key. `pnpm fpc policy|balance <address>` read it back (they only read, and run on the mainnet).
+5. Fund the FPC in steps once its policy is in effect (one hour): `bridge <amount> --to <FPC address> --send`, then `claim --send` (the deployer pays for the claim).
+
 ### Order and recomputing the address
 
 `CrispAztec` takes the L1 program's address and the L1 program takes the L2 address afterwards (`setL2Program`, once). Nothing on
