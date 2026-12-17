@@ -3,8 +3,10 @@
 # Built on the host from the release checkout in /opt/crisp-signal/src (see the README) and run with the Node in /opt/crisp-signal/node
 # as its own user (uid 10421), so it cannot read the server's process environment or files. Secrets are fetched from SSM at every
 # start by the loader (root, ExecStartPre) into this unit's own tmpfs directory; `-` on EnvironmentFile because systemd loads the
-# file before each command and it does not exist until the loader wrote it. The keeper keeps no state: every pass re-reads L1 and
-# Aztec, so a restart or a second keeper repeats nothing. It refuses to start with an empty Fee Juice balance.
+# file before each command and it does not exist until the loader wrote it. Its only state is the spend ledger in StateDirectory
+# (KEEPER_STATE_FILE): the bounds on what it may spend per round and per day survive a restart, or a crash loop would start them again each
+# time. Everything else is re-read from L1 and Aztec on every pass, so a restart or a second keeper repeats nothing. It refuses to start with an
+# empty Fee Juice balance.
 #
 # The keeper proves its own transactions with Barretenberg, which needs the 2^21-point reference string (about 50 MB) on disk:
 # CacheDirectory is where it keeps it, downloaded on the first proof and reused after. Without a writable CRS_PATH every proof
@@ -30,6 +32,8 @@ RuntimeDirectory=crisp-signal-keeper
 RuntimeDirectoryMode=0700
 CacheDirectory=crisp-signal-keeper
 CacheDirectoryMode=0700
+StateDirectory=crisp-signal-keeper
+StateDirectoryMode=0700
 UMask=0077
 
 ExecStartPre=+/opt/crisp-signal/bin/crisp-signal-secrets keeper /run/crisp-signal-keeper/keeper.env --static /etc/crisp-signal/keeper.env

@@ -26,6 +26,7 @@ governance host (`ubuntu@34.192.43.255`) beside CRISP governance, under separate
 /etc/crisp-signal                              root, 0750; {server,keeper,monitor}.env and firewall.nft inside, 0644 (no secrets)
 /run/crisp-signal-{server,keeper,monitor}/     tmpfs, 0700 per unit: the rendered secrets, gone when the unit stops
 /var/cache/crisp-signal-keeper                 the keeper's Barretenberg reference string
+/var/lib/crisp-signal-keeper/state.json        the keeper's spend ledger (its bounds survive a restart)
 /var/lib/crisp-signal/database/server          the server's sled database (the server's working directory is /var/lib/crisp-signal)
 /var/lib/crisp-signal-monitor                  the monitor's state
 /var/lib/crisp-signal-tunnel/.ssh              the prover's key (root-owned)
@@ -117,6 +118,33 @@ The compiled Aztec contracts that the SDK inlines (`extensions/aztec/contracts/t
 `e65a7ace…`, `crisp_aztec_votes-CrispAztecVotes.json` `788ba240…`, `crisp_fpc-CrispFpc.json` `766dbfb0…`,
 `zkpassport_registry_contract-ZKPassportRegistry.json` `18f292ad…`. Replace them with the deployed artifact if its class differs.
 
+### Updating the keeper checkout (a new release, a new `CrispAztec` class)
+
+The keeper can use only the `CrispAztec` class the SDK inlines. The deployment is made from class `0x18936246e58e0ac4a650fe817eb35f3e481deed84782697bf29ebffe397385fc`
+(`crispAztec.classId` in `extensions/aztec/e2e/mainnet-inputs.json`); the checkout staged first holds `0x167b…7d3d`, which the host's keeper
+would refuse every round of. To replace it, in two steps, the first on a machine with the toolchain (pnpm, nargo 1.0.0-rc.3, bb 6.0.0,
+wasm-pack, Aztec CLI 6.0.0) and a clone of this repository:
+
+```sh
+extensions/aztec/ops/bin/crisp-signal-make-keeper-bundle <release tag or commit> .       # prints the bundle's path and SHA-256
+scp crisp-keeper-<commit>.tgz ubuntu@<host>:/tmp/
+```
+
+and on the host, with the keeper stopped (`systemctl stop crisp-signal-keeper`):
+
+```sh
+sudo install -m 0755 bin/crisp-signal-{install-keeper,make-keeper-bundle} bin/crisp-signal-class-id.mjs /opt/crisp-signal/bin/
+sudo /opt/crisp-signal/bin/crisp-signal-install-keeper /tmp/crisp-keeper-<commit>.tgz <sha256>
+sudo systemctl start crisp-signal-keeper
+```
+
+The installer unpacks the bundle (as root, into a root-owned 0700 directory, with no owner or permissions from the archive, setuid bits and
+group/world write stripped), hands it to the `crisp-signal-keeper` user and installs and builds it as that user, never as `crisp-signal`
+(the server's uid, which holds the server's secrets and database, and keeps running during the install), **computes the class id of the
+CrispAztec artifact it inlines (`bin/crisp-signal-class-id.mjs`) and refuses to install unless it equals `crispAztec.classId` of the bundle's own
+`mainnet-inputs.json`**, then swaps the directories and keeps the old one as `/opt/crisp-signal/src.old-<time>`. Tested on the host in a
+scratch root with a bundle of the current checkout: a wrong expected class refuses and leaves the old checkout in place, a matching one installs.
+
 ## Public routes
 
 The public site (`caddy/crisp-signal-api.caddy`) proxies an allow-list; every other path answers 404 from the proxy. It comes from grepping what
@@ -168,6 +196,18 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -i <key> \
   -R 127.0.0.1:13251:127.0.0.1:13151 -L 127.0.0.1:4400:127.0.0.1:4400 crisp-signal-tunnel@<host>
 ```
 
+**The program-runner (the prover machine) needs three settings** to take what this server sends:
+
+| On the prover | Value | Why |
+| --- | --- | --- |
+| `OPENVM_MAX_REQUEST_BYTES` | `3221225472` (3 GiB) | The compute request is 737,457 bytes of JSON per secure-8192 input: 3,000 inputs are 2.06 GiB, and the runner's default of 128 MiB takes 182. The server's `PROGRAM_SERVER_MAX_REQUEST_BYTES` is the same number: a round over it is not sent and raises `compute_request_too_large` (page), instead of failing after the vote. |
+| `OPENVM_BODY_TIMEOUT_SECS` | `1800` | The upload through the tunnel may take 30 minutes (`PROGRAM_SERVER_TIMEOUT_SECONDS`, the same). 2 GiB in 120 s would need 147 Mbit/s. |
+| `ALLOW_PRIVATE_CALLBACKS` | `1` | The callback URL is `http://127.0.0.1:4400/state/add-result`, loopback by the tunnel; the runner refuses a private address without it. |
+
+The server answers `404` to `POST /state/add-result` when it arrives through the reverse proxy (it carries `X-Forwarded-For` or `Forwarded`), so only
+the tunnel's loopback callback gets in (`CALLBACK_LOOPBACK_ONLY=true`, the default). The server's compute memory is bounded: the request is
+streamed, an input at a time, inside the unit's 6 GB.
+
 Keep it up with `autossh` or a systemd unit on the prover machine. The public site does not proxy `/state/add-result`: the callback URL the
 server sends is `INTERFOLD_SERVER_URL/state/add-result`, so it must reach the server by the tunnel (`INTERFOLD_SERVER_URL` stays
 `http://127.0.0.1:4400`). A program server on a stable HTTPS address instead would need the route opened again, with a reason: the
@@ -214,8 +254,15 @@ server's log. The availability cover is proved on the prover machine (`scripts/p
 - both units (active; a restart since the last run is a WARN), `GET /voting/remote-input/config` (CRIT when the unit is active and the
   route does not answer), the Avail posting account, the ETH and AZTEC of the L1 wallet, the Fee Juice of the keeper's account and of
   `CrispFpc` (`bin/fee-juice-balance.mjs`), the disk, and that the metadata service is closed to its own uid;
-- **the server's alert lines**, forwarded from its journal. The server marks no log level, so an urgent line is recognised by its words
-  (`ALERT_LINE` in `bin/crisp-signal-monitor`): the severity words `ALERT`, `PAGE`, `CRITICAL` and `FATAL` anywhere in the line, the
+- **the server's alerts**, forwarded from its journal. The server writes a `CRISP_ALERT {json}` line for each alert a monitor can act on (codes in
+  `server/Readme.md`, "Alerts"); the monitor reads `code`, `severity` (`warning` is WARN, `critical` and `page` are CRIT) and `e3_id` only, and
+  never the `message`, which can quote a worker's or a caller's text. Only a marker that follows the logger's header counts, so text that
+  merely contains it is not an alert, and a line that cannot be read is dropped alone (never the batch). journald splits a line longer than
+  its `LineMax` (48 KiB by default, and the server does not bound every `message`): the first piece of a split alert cannot be parsed, so it
+  is forwarded as a generic WARN ("unparsed CRISP_ALERT line"), without its content, and the human line beside it still reaches the word
+  patterns. For what has no code yet, an urgent line is recognised by its words, and no text alert is dropped because a structured one names
+  the same round (a caller of the loopback callback can make the server raise one for any round id); an event logged both ways is two
+  alerts, each held to its repeat window (`ALERT_LINE` in `bin/crisp-signal-monitor`): the severity words `ALERT`, `PAGE`, `CRITICAL` and `FATAL` anywhere in the line, the
   compute-deadline lines ("N s remain to the compute deadline and the output is not staged", "The round is lost unless ..."), the cover's
   range alerts, a post that Avail keeps refusing, "cannot compute until", a failed cover job or refused seal, a crashed worker task
   ("restarting in") and a spent fee budget. `tests/test_ops.py` renders the server's own `error!`, `warn!` and `format!` strings from
@@ -224,6 +271,7 @@ server's log. The availability cover is proved on the prover machine (`scripts/p
   `CRITICAL`, "The round is lost", failed posts, "cannot compute"), WARN otherwise. A distinct line (the round id is part of what makes it
   distinct) repeats at most every hour if critical and every six hours otherwise; a line the webhook did not take is found again on the
   next run;
+- **the keeper's alerts**: its `ALERT` lines (a step overdue for 30 minutes, a spend bound reached), WARN;
 - **the Avail bridge**: `bridge.vectorx()` is the pinned address, VectorX is not frozen, neither proxy's EIP-1967 implementation changed from
   its pin (a new one can change the proof format), and VectorX is not far behind Avail's finalized head (warn past 540 blocks, 3 h, the
   `AVAIL_PROOF_LEAD_SECONDS`);
@@ -273,6 +321,8 @@ sudo /opt/crisp-signal/bin/crisp-signal-secrets server --check   # and keeper: n
 sudo systemctl start crisp-signal-server && journalctl -fu crisp-signal-server
 curl -s http://127.0.0.1:4400/voting/remote-input/config         # signer public key = 0x1b97's, the one baked into CrispAztec
 sudo systemctl start crisp-signal-keeper && journalctl -fu crisp-signal-keeper
+# The prover machine: the SSH tunnel ("Program server") and Hamza's program-runner with OPENVM_MAX_REQUEST_BYTES=3221225472,
+# OPENVM_BODY_TIMEOUT_SECS=1800 and ALLOW_PRIVATE_CALLBACKS=1 (its callback goes to http://127.0.0.1:4400 through the tunnel).
 # DNS is live (A record poll-api.theinterfold.com -> 34.192.43.255, an Elastic IP). Only now add `import /etc/caddy/crisp-signal-api.caddy`
 # to the Caddyfile (back it up), `caddy validate`, `systemctl reload caddy`: Caddy requests the certificate at that first reload.
 sudo systemctl enable crisp-signal-server crisp-signal-keeper
@@ -280,7 +330,8 @@ sudo systemctl enable --now crisp-signal-monitor.timer
 ```
 
 The server refuses to start while the Aztec node, the `CrispFpc` policy, the fee slots or `bb` are wrong; the keeper while its account has no
-Fee Juice. The first keeper proof downloads the reference string into `/var/cache/crisp-signal-keeper` (about 50 MB, more for a larger circuit): the keeper can
+Fee Juice. The keeper's spend ledger is `/var/lib/crisp-signal-keeper/state.json` (the unit's `StateDirectory`): delete it only to reset the
+per-round and per-day bounds on purpose. The first keeper proof downloads the reference string into `/var/cache/crisp-signal-keeper` (about 50 MB, more for a larger circuit): the keeper can
 start without it, so check its journal at the first `open_round`. After the first round has more than 32 leaves in both trees, set
 `FEE_SELFCHECK_E3_ID` and restart the server.
 

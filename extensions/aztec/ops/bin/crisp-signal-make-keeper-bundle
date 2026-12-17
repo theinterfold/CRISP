@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-3.0-only
+#
+# This file is provided WITHOUT ANY WARRANTY;
+# without even the implied warranty of MERCHANTABILITY
+# or FITNESS FOR A PARTICULAR PURPOSE.
+#
+# Build, on a machine that has the toolchain, the checkout the keeper host runs: the release commit's sources plus what git does not track
+# and the host cannot build (no wasm-pack, no Aztec CLI there): the compiled Aztec contracts, and the SDK's `dist` built the way the repo
+# defines for production. Run it in a clone of the repository:
+#
+#   crisp-signal-make-keeper-bundle <commit-or-tag> [<output directory>]
+#
+# Needs pnpm, nargo 1.0.0-rc.3, bb 6.0.0, wasm-pack and the Aztec CLI 6.0.0 on the PATH. The build runs in a throwaway worktree and fails if
+# it changes a tracked file. It prints the bundle's SHA-256: pass it to `crisp-signal-install-keeper` on the host.
+set -euo pipefail
+
+repo="$(git rev-parse --show-toplevel)"
+commit="$(git -C "$repo" rev-parse --verify "${1:?Usage: crisp-signal-make-keeper-bundle <commit-or-tag> [<output directory>]}^{commit}")"
+out="$(cd "${2:-.}" && pwd)"
+work="$(mktemp -d)"
+trap 'git -C "$repo" worktree remove --force "$work/src" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+
+git -C "$repo" worktree add --detach "$work/src" "$commit" >/dev/null
+cd "$work/src"
+export CI=true
+pnpm install --frozen-lockfile
+(cd extensions/aztec/contracts && aztec compile)
+pnpm -C packages/crisp-sdk build:prod
+[ -z "$(git status --porcelain)" ] || { echo "The build changed tracked files:" >&2; git status --short >&2; exit 1; }
+
+mkdir "$work/stage"
+git archive "$commit" | tar -x -C "$work/stage"
+cp -R packages/crisp-sdk/dist "$work/stage/packages/crisp-sdk/dist"
+cp -R packages/crisp-zk-inputs/dist "$work/stage/packages/crisp-zk-inputs/dist"
+mkdir -p "$work/stage/extensions/aztec/contracts/target"
+cp extensions/aztec/contracts/target/*.json "$work/stage/extensions/aztec/contracts/target/"
+bundle="$out/crisp-keeper-${commit:0:12}.tgz"
+tar -czf "$bundle" -C "$work/stage" .
+echo "$bundle"
+shasum -a 256 "$bundle"
