@@ -21,7 +21,7 @@
 // `crisp`, `fpc` and `deploy-admin` print the hash of their transaction and the block it was included in, and record both in the state file (`status` lists them):
 // the block of `crisp` is the server's AZTEC_START_BLOCK. The verification-key hashes `crisp` checks are derived by compiling the circuits (10 to 15 minutes); the result
 // is kept in `.work/vk-cache.json` under the digest of the circuit sources, the preset and the compilers and reused while all three are the same (`--fresh-vk` derives
-// again). The compile rewrites tracked files; they are put back however the derivation ends.
+// again). The compile rewrites `preset.nr` and the generated verifiers; those files (and no others) are put back to their prior bytes however the derivation ends, SIGINT / SIGTERM included.
 // Every command that sends (`bridge`, `claim`, `crisp`, `fpc`, `deploy-admin`, `admin-call`) is a dry run unless `--send` is given: it checks, computes the class id and the
 // address, simulates, and prints what a send would cost. On an Aztec mainnet node (L1 chain 1) `--send` also needs a typed confirmation of the network:
 // the phrase the command prints (it names what is sent: the address a deployment will have, the recipient and amount of a bridge), typed at the prompt
@@ -45,7 +45,8 @@
 //
 // Inputs are flags or the environment variables named in `OPTIONS`. Imports go to the SDK's source, not its build.
 
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   closeSync,
   existsSync,
@@ -113,7 +114,6 @@ import {
   SIGNER_CHECK_MAX_AGE_DAYS,
   cachedVkHashes,
   completeSignatureText,
-  newlyModifiedFiles,
   reviewedValue,
   sameNumber,
   signerCheckEvidence,
@@ -121,6 +121,7 @@ import {
   utcDate,
   verifySignerCheckEvidence,
 } from './driver-checks'
+import { installShutdown, runRestoringFiles } from './guarded-run'
 import { AdminWallet, type ExternalSign, ExternalEcdsaKAccountContract, readAdminAccountFile, signingKeyXY } from './fpc-admin-account'
 import { E2E_DIR, REPO, ZKPASSPORT_DOMAIN, ZKPASSPORT_VALIDITY_SECONDS, paths } from './config'
 import { LOCAL_NETWORK_REGISTRY_ADDRESS, domainHash } from '../zkpassport/src/index'
@@ -462,8 +463,8 @@ const lockState = (network: Network) => {
   }
   const release = () => rmSync(path, { force: true })
   process.on('exit', release)
-  process.on('SIGINT', () => process.exit(130))
-  process.on('SIGTERM', () => process.exit(143))
+  // The one shutdown path (see guarded-run.ts): a listener of its own that exits at once would run before the cleanup of a running derivation.
+  installShutdown()
 }
 
 const connect = (network: Network, state: DeployState, prove: boolean) =>
@@ -947,7 +948,7 @@ const toolVersion = (command: string, args: string[]) => {
   }
 }
 
-/** What the hashes depend on: the digest of the circuit sources (`scripts/circuit-sources.mjs`, which includes the pinned Interfold release), the preset and the compilers. */
+/** What the hashes depend on: the digest of the circuit sources (`scripts/circuit-sources.mjs`, which includes the pinned Interfold release), the scripts that derive them, the preset and the compilers. */
 const vkCacheKey = (preset: string) => ({
   digest: (
     JSON.parse(
@@ -962,68 +963,22 @@ const vkCacheKey = (preset: string) => ({
       ),
     ) as { digest: string }
   ).digest,
+  scripts: createHash('sha256')
+    .update(readFileSync(join(REPO, 'scripts', 'compile_circuits.sh')))
+    .update('\0')
+    .update(readFileSync(join(paths.sdkPkg, 'scripts', 'base-vk-hashes.mjs')))
+    .digest('hex'),
   preset,
   bb: toolVersion('bb', ['--version']),
   nargo: toolVersion('nargo', ['--version']),
 })
 
-const trackedChanges = () => execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: REPO, encoding: 'utf8' })
-
-/**
- * Runs `command` (in its own process group, with the compile it starts) and returns its stdout. Every tracked file it changed is put back whatever way it ends (the compile
- * rewrites `circuits/lib/src/preset.nr` and the generated verifiers): an error, or SIGINT / SIGTERM, which stop the whole group first and exit with 130 / 143 once the
- * files are back. Files that were already modified are left alone. (SIGKILL cannot be answered: `git restore circuits/lib/src/preset.nr` then.)
- */
-const runRestoringTrackedFiles = async (command: string, args: string[], cwd: string): Promise<string> => {
-  const before = trackedChanges()
-  const restore = () => {
-    const changed = newlyModifiedFiles(before, trackedChanges())
-    if (changed.length > 0) execFileSync('git', ['checkout', '--', ...changed], { cwd: REPO, stdio: 'ignore' })
-  }
-  const child = spawn(command, args, { cwd, stdio: ['ignore', 'pipe', 'inherit'], detached: true })
-  let stdout = ''
-  child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk))
-  const exited = new Promise<number | null>((resolveExit, reject) => {
-    child.once('error', reject)
-    child.once('close', (code) => resolveExit(code))
-  })
-  // SIGTERM for both: a background shell hands its children SIGINT as ignored, and SIGTERM is never.
-  const stopGroup = (signal: 'SIGTERM' | 'SIGKILL') => {
-    try {
-      process.kill(-child.pid!, signal)
-    } catch {
-      // already gone
-    }
-  }
-  const onSignal = (code: number) => {
-    stopGroup('SIGTERM')
-    const forced = setTimeout(() => stopGroup('SIGKILL'), 10_000)
-    void exited
-      .then(
-        () => undefined,
-        () => undefined,
-      )
-      .then(() => {
-        clearTimeout(forced)
-        stopGroup('SIGKILL')
-        restore()
-        process.exit(code)
-      })
-  }
-  const onInt = () => onSignal(130)
-  const onTerm = () => onSignal(143)
-  process.on('SIGINT', onInt)
-  process.on('SIGTERM', onTerm)
-  try {
-    const code = await exited
-    if (code !== 0) throw new Error(`\`${command} ${args.join(' ')}\` exited with ${code}`)
-    return stdout
-  } finally {
-    process.off('SIGINT', onInt)
-    process.off('SIGTERM', onTerm)
-    restore()
-  }
-}
+/** What the compile writes in tracked files: the preset selector and the generated verifiers (`scripts/compile_circuits.sh`). Only these are put back. */
+const COMPILE_WRITES = [
+  join(REPO, 'circuits', 'lib', 'src', 'preset.nr'),
+  join(REPO, 'packages', 'crisp-contracts', 'contracts', 'verifiers', 'CRISPVerifier.sol'),
+  join(REPO, 'packages', 'crisp-contracts', 'contracts', 'verifiers', 'CRISPOnchainVerifier.sol'),
+]
 
 const VK_CACHE = join(E2E_DIR, '.work', 'vk-cache.json')
 
@@ -1038,7 +993,7 @@ const deriveVkHashes = async (preset: string): Promise<{ encryption: string; cri
     const hit = cachedVkHashes(existsSync(VK_CACHE) ? readFileSync(VK_CACHE, 'utf8') : undefined, key)
     if (hit) return { encryption: hit.encryption, crisp: hit.crisp, from: `cached derivation of ${hit.derivedAt}, ${label}` }
   }
-  const out = await runRestoringTrackedFiles('node', ['scripts/base-vk-hashes.mjs', preset], paths.sdkPkg)
+  const out = await runRestoringFiles('node', ['scripts/base-vk-hashes.mjs', preset], { cwd: paths.sdkPkg, files: COMPILE_WRITES })
   const hashes = JSON.parse(out.slice(out.indexOf('{'))) as { encryption: string; crisp: string }
   mkdirSync(dirname(VK_CACHE), { recursive: true })
   writeFileSync(VK_CACHE, json({ key, hashes, derivedAt: new Date().toISOString() }))

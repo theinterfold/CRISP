@@ -11,13 +11,16 @@
 #
 #   crisp-signal-make-keeper-bundle <commit-or-tag> [<output directory>]
 #
-# Needs pnpm, nargo 1.0.0-rc.3, bb 6.0.0, wasm-pack and the Aztec CLI 6.0.0 on the PATH. The build runs in a throwaway worktree and fails if
-# it changes a tracked file. It prints the bundle's SHA-256: pass it to `crisp-signal-install-keeper` on the host.
+# Needs pnpm, nargo 1.0.0-rc.3, bb 6.0.0, wasm-pack and the Aztec CLI 6.0.0 on the PATH. Without the Aztec CLI, set
+# CRISP_CONTRACTS_TARGET to a directory with the compiled artifacts (a release build's `extensions/aztec/contracts/target`): they are copied
+# instead of compiled, and `crisp-signal-install-keeper` still refuses them unless their class is the deployment's. The build runs in a
+# throwaway worktree and fails if it changes a tracked file. It prints the bundle's SHA-256: pass it to `crisp-signal-install-keeper` on the host.
 set -euo pipefail
 
 repo="$(git rev-parse --show-toplevel)"
 commit="$(git -C "$repo" rev-parse --verify "${1:?Usage: crisp-signal-make-keeper-bundle <commit-or-tag> [<output directory>]}^{commit}")"
 out="$(cd "${2:-.}" && pwd)"
+contracts="${CRISP_CONTRACTS_TARGET:+$(cd "$CRISP_CONTRACTS_TARGET" && pwd)}"  # absolute: the build changes directory
 work="$(mktemp -d)"
 trap 'git -C "$repo" worktree remove --force "$work/src" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 
@@ -25,7 +28,12 @@ git -C "$repo" worktree add --detach "$work/src" "$commit" >/dev/null
 cd "$work/src"
 export CI=true
 pnpm install --frozen-lockfile
-(cd extensions/aztec/contracts && aztec compile)
+if [ -n "$contracts" ]; then
+  mkdir -p extensions/aztec/contracts/target
+  cp "$contracts"/*.json extensions/aztec/contracts/target/
+else
+  (cd extensions/aztec/contracts && aztec compile)
+fi
 pnpm -C packages/crisp-sdk build:prod
 [ -z "$(git status --porcelain)" ] || { echo "The build changed tracked files:" >&2; git status --short >&2; exit 1; }
 
