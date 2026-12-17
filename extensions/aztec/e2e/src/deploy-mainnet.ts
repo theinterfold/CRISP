@@ -10,7 +10,7 @@
 //   pnpm deploy:aztec-mainnet status            node, deployer, Fee Juice balance and the claims
 //   pnpm deploy:aztec-mainnet bridge <amount>   L1 -> Fee Juice portal -> the deployer (or --to <address>, e.g. the FPC); an L1 transaction. The claim secret is made here and
 //                                               saved BEFORE the deposit is sent, so a crash cannot strand it; the next command finds the deposit again
-//   pnpm deploy:aztec-mainnet forget <hash>     drop a bridge whose deposit never reached L1 (frees `bridge`)
+//   pnpm deploy:aztec-mainnet forget <hash>     drop a bridge whose deposit never reached L1 (frees `bridge`); only after L1 was read to the end (--l1-rpc)
 //   pnpm deploy:aztec-mainnet claim             claim a bridge made to another address (e.g. the FPC), paid by the deployer's Fee Juice
 //   pnpm deploy:aztec-mainnet crisp             deploy CrispAztec
 //   pnpm deploy:aztec-mainnet fpc               deploy CrispFpc
@@ -29,7 +29,19 @@
 // Inputs are flags or the environment variables named in `OPTIONS`. Imports go to the SDK's source, not its build.
 
 import { execFileSync } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
@@ -59,6 +71,7 @@ import {
   isHex,
   parseAbi,
   parseEventLogs,
+  type PublicClient,
   publicActions,
   toHex,
 } from 'viem'
@@ -158,6 +171,10 @@ const OPTIONS = {
   },
   to: { env: undefined, help: 'bridge: the Aztec address to bridge to (default the deployer)' },
   'l1-private-key': { env: 'L1_PRIVATE_KEY', help: 'bridge: the L1 key that pays (never printed)' },
+  'log-range': {
+    env: 'L1_LOG_RANGE',
+    help: 'blocks per eth_getLogs when looking for a deposit (default 2000; halved when the provider refuses the range)',
+  },
   confirm: { env: undefined, help: 'the confirmation phrase a mainnet send prints' },
 } as const satisfies Record<string, { env?: string; help: string }>
 
@@ -169,6 +186,7 @@ const { values: flags, positionals } = parseArgs({
     send: { type: 'boolean' },
     'allow-mock-documents': { type: 'boolean' },
     mint: { type: 'boolean' },
+    force: { type: 'boolean' },
   },
 })
 const option = (name: keyof typeof OPTIONS): string | undefined => {
@@ -186,6 +204,17 @@ const send = flags.send === true
 // -------------------------------------------------------------------------------------------------------------------------------
 // Checks
 // -------------------------------------------------------------------------------------------------------------------------------
+
+/** Why a call failed, with the provider's own words (viem keeps them in `details`): the first line of each, short. */
+const reason = (error: unknown): string => {
+  const e = error as { shortMessage?: string; message?: string; details?: string }
+  const lines = [e.shortMessage ?? (error instanceof Error ? error.message : String(error)), e.details]
+  return lines
+    .filter((line): line is string => !!line)
+    .map((line) => line.split('\n')[0]!)
+    .join(': ')
+    .slice(0, 300)
+}
 
 const failures: string[] = []
 const check = (ok: boolean, what: string, detail = '') => {
@@ -269,8 +298,21 @@ const writeState = (network: Network, state: DeployState) => {
   const path = statePath(network)
   mkdirSync(dirname(path), { recursive: true })
   const temporary = `${path}.${process.pid}.tmp`
-  writeFileSync(temporary, json(state), { mode: 0o600 })
+  const file = openSync(temporary, 'w', 0o600)
+  try {
+    writeSync(file, json(state))
+    fsyncSync(file)
+  } finally {
+    closeSync(file)
+  }
   renameSync(temporary, path)
+  // The rename itself must survive a crash too: it is what makes the new claim durable before a deposit is sent.
+  const directory = openSync(dirname(path), 'r')
+  try {
+    fsyncSync(directory)
+  } finally {
+    closeSync(directory)
+  }
 }
 
 /**
@@ -292,25 +334,33 @@ const updateState = (network: Network, state: DeployState, change: (fresh: Deplo
 const lockState = (network: Network) => {
   const path = `${statePath(network)}.lock`
   mkdirSync(dirname(path), { recursive: true })
-  for (let attempt = 0; ; attempt++) {
-    try {
-      closeSync(openSync(path, 'wx', 0o600))
-      writeFileSync(path, `${process.pid}`)
-      break
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'EEXIST') throw error
-      const holder = Number(readFileSync(path, 'utf8')) || 0
-      let alive = holder > 0
-      if (alive) {
-        try {
-          process.kill(holder, 0)
-        } catch (killError) {
-          alive = (killError as { code?: string }).code === 'EPERM'
+  // Created with its pid already in it: the pid goes to a private file that is hard-linked into place, and the link fails if the lock exists.
+  const mine = `${path}.${process.pid}.tmp`
+  writeFileSync(mine, `${process.pid}`, { mode: 0o600 })
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        linkSync(mine, path)
+        break
+      } catch (error) {
+        if ((error as { code?: string }).code !== 'EEXIST') throw error
+        const holder = Number(readFileSync(path, 'utf8')) || 0
+        let alive = holder > 0
+        if (alive) {
+          try {
+            process.kill(holder, 0)
+          } catch (killError) {
+            alive = (killError as { code?: string }).code === 'EPERM'
+          }
         }
+        if (alive || attempt > 0)
+          throw new Error(`Another command is using ${statePath(network)} (pid ${holder}; lock ${path}): wait for it`)
+        // A dead holder's lock: take it over, unless somebody else just did.
+        if ((Number(readFileSync(path, 'utf8')) || 0) === holder) rmSync(path, { force: true })
       }
-      if (alive || attempt > 0) throw new Error(`Another command is using ${statePath(network)} (pid ${holder}; lock ${path}): wait for it`)
-      rmSync(path, { force: true })
     }
+  } finally {
+    rmSync(mine, { force: true })
   }
   const release = () => rmSync(path, { force: true })
   process.on('exit', release)
@@ -390,61 +440,106 @@ const depositOf = (logs: Parameters<typeof parseEventLogs>[0]['logs'], claim: Cl
     (log) => log.args.secretHash?.toLowerCase() === claim.secretHash.toLowerCase() && log.args.amount === BigInt(claim.claimAmount),
   )
 
-/** Blocks per `eth_getLogs`: public RPCs cap the range. */
-const LOG_RANGE = 2_000n
-const MAX_LOG_CALLS = 500
+/** Blocks per `eth_getLogs` to start with (`--log-range`): public RPCs cap the range, and a refusal halves it. */
+const DEFAULT_LOG_RANGE = 2_000n
+const MAX_LOG_CALLS = 2_000
+
+/**
+ * What `settleClaims` learned about a claim without a recorded deposit.
+ * `deposited`: found (and recorded). `absent`: no transaction was recorded and a complete scan from the bridge's block to the head found none.
+ * `absent-but-sent`: a transaction hash was recorded, has no receipt, and a complete scan found no deposit. `reverted`: its receipt is a revert.
+ * `unknown`: the L1 could not be read to the end, or the receipt has no matching event.
+ */
+type Outcome = 'deposited' | 'absent' | 'absent-but-sent' | 'reverted' | 'unknown'
+
+/** A provider refusing the size of a log range, as the common providers word it. */
+const isRangeError = (error: unknown) => /range|limit|too many|exceed|more than|10000|max.*block|block.*max/i.test(reason(error))
+
+/** Every `DepositToAztecPublic` of `claim` from its block to the head, in ranges the provider accepts. Throws when it cannot read to the end. */
+const scanForDeposit = async (client: PublicClient, portal: Address, claim: Claim) => {
+  const latest = await client.getBlockNumber()
+  const start = BigInt(option('log-range') ?? DEFAULT_LOG_RANGE)
+  let size = start > 0n ? start : DEFAULT_LOG_RANGE
+  let from = BigInt(claim.fromBlock ?? 0)
+  for (let calls = 0; from <= latest; ) {
+    if (++calls > MAX_LOG_CALLS)
+      throw new Error(`more than ${MAX_LOG_CALLS} log requests since block ${claim.fromBlock}: raise --log-range`)
+    const to = from + size - 1n < latest ? from + size - 1n : latest
+    try {
+      const found = depositOf(
+        await client.getLogs({ address: portal, event: portalEvent[0], args: { to: claim.to as Hex }, fromBlock: from, toBlock: to }),
+        claim,
+      )
+      if (found) return found
+      from = to + 1n
+    } catch (error) {
+      if (!isRangeError(error) || size === 1n) throw error
+      size = size / 2n
+    }
+  }
+  return undefined
+}
 
 /**
  * Finds the L1 deposit of every claim that has none recorded (a crash or a timeout between sending it and reading its receipt) and fills the
- * message in: by the transaction receipt when the hash was recorded, otherwise by scanning the portal's events from where the bridge began, in
- * ranges a public RPC accepts. Needs the L1 RPC; without it, or when it fails, pending claims are reported and stay pending.
+ * message in: by the transaction receipt when the hash was recorded, otherwise (or when the receipt cannot be found) by scanning the portal's events from where
+ * the bridge began. Needs the L1 RPC; without it, or when it fails, a claim stays pending and its outcome is `unknown`. Never aborts.
  */
-const settleClaims = async (network: Network, state: DeployState) => {
+const settleClaims = async (network: Network, state: DeployState): Promise<Map<string, Outcome>> => {
+  const outcomes = new Map<string, Outcome>()
   const pending = (state.claims ?? []).filter((claim) => !isDeposited(claim))
-  if (pending.length === 0) return
+  if (pending.length === 0) return outcomes
   if (!option('l1-rpc')) {
-    for (const claim of pending)
+    for (const claim of pending) {
+      outcomes.set(claim.secretHash, 'unknown')
       warn(
         'a bridge has no recorded deposit',
         `secret hash ${claim.secretHash}: pass --l1-rpc to look for it on L1 (do not bridge again before it is resolved)`,
       )
-    return
+    }
+    return outcomes
   }
   const client = l1Client()
   const portal = getAddress(network.info.l1ContractAddresses.feeJuicePortalAddress.toString())
   for (const claim of pending) {
+    const outcome = (value: Outcome) => outcomes.set(claim.secretHash, value)
     try {
       let found: ReturnType<typeof depositOf>
+      let sentButNoReceipt = false
       if (claim.l1TxHash) {
-        const receipt = await client.getTransactionReceipt({ hash: claim.l1TxHash as Hex })
-        if (receipt.status !== 'success') {
-          warn(
-            'the deposit of a bridge reverted',
-            `${claim.l1TxHash}: nothing was deposited; \`forget ${claim.secretHash}\` drops the entry`,
-          )
-          continue
-        }
-        found = depositOf(
-          receipt.logs.filter((log) => log.address.toLowerCase() === portal.toLowerCase()),
-          claim,
-        )
-      } else {
-        const latest = await client.getBlockNumber()
-        let from = BigInt(claim.fromBlock ?? 0)
-        for (let calls = 0; from <= latest && !found; calls++) {
-          if (calls === MAX_LOG_CALLS) throw new Error(`more than ${MAX_LOG_CALLS} log ranges to scan since block ${claim.fromBlock}`)
-          const to = from + LOG_RANGE - 1n < latest ? from + LOG_RANGE - 1n : latest
+        const receipt = await attempt(() => client.getTransactionReceipt({ hash: claim.l1TxHash as Hex }))
+        if ('value' in receipt) {
+          if (receipt.value.status !== 'success') {
+            outcome('reverted')
+            warn(
+              'the deposit of a bridge reverted',
+              `${claim.l1TxHash}: nothing was deposited; \`forget ${claim.secretHash}\` drops the entry`,
+            )
+            continue
+          }
           found = depositOf(
-            await client.getLogs({ address: portal, event: portalEvent[0], args: { to: claim.to as Hex }, fromBlock: from, toBlock: to }),
+            receipt.value.logs.filter((log) => log.address.toLowerCase() === portal.toLowerCase()),
             claim,
           )
-          from = to + 1n
+          if (!found) {
+            outcome('unknown')
+            warn('the receipt of a bridge has no matching deposit', `secret hash ${claim.secretHash}, ${claim.l1TxHash}`)
+            continue
+          }
+        } else {
+          sentButNoReceipt = true
+          warn(
+            'no receipt for the recorded deposit of a bridge',
+            `${claim.l1TxHash}: ${receipt.error}; scanning the portal's events instead`,
+          )
         }
       }
+      if (!found) found = await scanForDeposit(client, portal, claim)
       if (!found) {
+        outcome(sentButNoReceipt ? 'absent-but-sent' : 'absent')
         warn(
           'the deposit of a bridge is not on L1',
-          `secret hash ${claim.secretHash}${claim.l1TxHash ? `, sent as ${claim.l1TxHash}` : ''}: not mined (yet?); if it never was sent, \`forget ${claim.secretHash}\` drops the entry`,
+          `secret hash ${claim.secretHash}${claim.l1TxHash ? `, sent as ${claim.l1TxHash}` : ''}: not mined (yet?)`,
         )
         continue
       }
@@ -455,16 +550,14 @@ const settleClaims = async (network: Network, state: DeployState) => {
         entry.messageLeafIndex = found!.args.index!.toString()
         entry.l1TxHash = found!.transactionHash
       })
+      outcome('deposited')
       note('found the deposit of a bridge', `${fj(BigInt(claim.claimAmount))} to ${claim.to}, message ${found.args.key}`)
     } catch (error) {
-      warn(
-        'could not look for the deposit of a bridge on L1',
-        `secret hash ${claim.secretHash}: ${String(error instanceof Error ? error.message : error)
-          .split('\n')[0]!
-          .slice(0, 200)}`,
-      )
+      outcome('unknown')
+      warn('could not look for the deposit of a bridge on L1', `secret hash ${claim.secretHash}: ${reason(error)}`)
     }
   }
+  return outcomes
 }
 
 /**
@@ -623,11 +716,7 @@ const attempt = async <T>(read: () => Promise<T>): Promise<{ value: T } | { erro
   try {
     return { value: await read() }
   } catch (error) {
-    return {
-      error: String(error instanceof Error ? error.message : error)
-        .split('\n')[0]!
-        .slice(0, 200),
-    }
+    return { error: reason(error) }
   }
 }
 
@@ -1169,18 +1258,32 @@ const commands: Record<string, () => Promise<void>> = {
 
   async forget() {
     const hash = positionals[1]?.toLowerCase()
-    if (!hash) throw new Error('usage: pnpm deploy:aztec-mainnet forget <secret hash>   (a bridge whose deposit never reached L1)')
+    if (!hash)
+      throw new Error('usage: pnpm deploy:aztec-mainnet forget <secret hash> [--force]   (a bridge whose deposit never reached L1)')
+    required('l1-rpc') // a secret is dropped only after L1 was looked at
     const network = await connectNetwork()
     lockState(network)
     const state = loadState(network)
-    await settleClaims(network, state)
     const claim = (state.claims ?? []).find((c) => c.secretHash.toLowerCase() === hash)
     if (!claim) throw new Error(`no claim with secret hash ${hash}`)
     if (isDeposited(claim)) throw new Error('that claim has a deposit on L1: it holds Fee Juice, spend it with `claim`, `crisp` or `fpc`')
+    const outcome = (await settleClaims(network, state)).get(claim.secretHash)
+    if (outcome === 'deposited')
+      throw new Error('the deposit was found on L1: that claim holds Fee Juice, spend it with `claim`, `crisp` or `fpc`')
+    if (outcome === 'absent-but-sent' && flags.force !== true)
+      throw new Error(
+        `A deposit transaction was recorded (${claim.l1TxHash}) but it has no receipt and no deposit was found by scanning: it may be pending or on a fork the RPC does not see. Dropping the secret would strand its Fee Juice if it lands. --force drops it anyway.`,
+      )
+    if (outcome !== 'absent' && outcome !== 'reverted' && outcome !== 'absent-but-sent')
+      throw new Error(
+        `Not dropped: L1 could not be read to the end for this claim (outcome: ${outcome ?? 'unknown'}); see the warnings above. Fix the RPC and run it again.`,
+      )
     updateState(network, state, (fresh) => {
       fresh.claims = (fresh.claims ?? []).filter((c) => c.secretHash.toLowerCase() !== hash)
     })
-    console.log(`dropped the claim ${hash} (no deposit was found on L1; if one lands later its Fee Juice cannot be claimed any more)`)
+    console.log(
+      `dropped the claim ${hash} (${outcome === 'reverted' ? 'its deposit reverted' : 'no deposit was found on L1'}; if one lands later its Fee Juice cannot be claimed any more)`,
+    )
   },
 
   async crisp() {

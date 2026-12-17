@@ -202,7 +202,7 @@ must serve chain 1 and the given L1 program, and the availability and ticket sig
 2. Fund it with Fee Juice: `bridge <amount>` (an L1 key holding the fee asset: `L1_PRIVATE_KEY`, `L1_RPC_URL`; an L1 transaction, so also dry run by default) or a
    bridge made elsewhere to that address, whose claim goes in `--claim-file`. `bridge` saves the claim secret in the state file before it sends the deposit and keeps
    every unspent claim (`status` lists them; `--claim <message hash>` picks one when several are eligible); after a crash the next command finds the deposit on L1 again, and
-   no new bridge starts while one is unresolved (`forget <secret hash>` drops one whose deposit never reached L1). A command that sends holds a lock file next to the state file, so two cannot run at once. The first transaction pays with `FeeJuicePaymentMethodWithClaim`; the dry run
+   no new bridge starts while one is unresolved (`forget <secret hash> --l1-rpc …` drops one only after it read L1 to the end and found no deposit, or a reverted one; a recorded transaction with no receipt needs `--force`). A command that sends holds a lock file next to the state file, so two cannot run at once. The first transaction pays with `FeeJuicePaymentMethodWithClaim`; the dry run
    prints the Fee Juice it needs (simulated gas at the current price, twice over).
 3. `crisp --l1-program <addr> --server-url <CRISP server> | --signer-public-key <x‖y> --validity-seconds <≤ 7 d>`, then `--send`.
 4. `fpc --admin <address> --ticket-signer-public-key <x‖y>` deploys `CrispFpc` with the documented policy (6.5M L2 gas, 2,560 DA gas, fee caps 3x the price);
