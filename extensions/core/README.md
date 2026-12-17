@@ -5,7 +5,8 @@ an L1 E3 program stays the contract Interfold sees, and the L2 plays the role `C
 
 `CRISPRemoteProgram` is that program minus the transport. It reuses `CRISPProgram`'s OpenVM journal and `verify` rule, its output
 data availability, tally decoding and ERC-165 surface, and its timing and credit rules. It has no input tree and `publishInput`
-always reverts.
+always reverts. `verify` refuses a round until `finalizeInputs` has proven every leaf of the delivered input tree available on Avail
+(per-input bitmap, Poseidon path to the L2 root); see the [L1 program README](../aztec/l1/README.md).
 
 ## What an L2 adapter provides
 

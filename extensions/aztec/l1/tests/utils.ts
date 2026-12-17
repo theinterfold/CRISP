@@ -88,6 +88,18 @@ export async function deployAztec(name: 'Inbox' | 'Outbox', args: unknown[], eth
   return contract
 }
 
+/** The fully qualified name of the Poseidon library the programs link (the one `CRISPProgram` links). */
+export const POSEIDON_T3 = 'npm/poseidon-solidity@0.0.5/PoseidonT3.sol:PoseidonT3'
+
+/** Deploy a program contract with a fresh `PoseidonT3` linked (on `eth`'s network). */
+export async function deployProgram(contract: string, args: unknown[], eth: HardhatEthers = ethers): Promise<any> {
+  const library = await (await eth.deployContract('PoseidonT3')).getAddress()
+  const factory = await eth.getContractFactory(contract, { libraries: { [POSEIDON_T3]: library } })
+  const program = await factory.deploy(...args)
+  await program.waitForDeployment()
+  return program
+}
+
 export interface Fixture {
   program: any
   inbox: any
@@ -111,6 +123,8 @@ export async function deployFixture(
     setL2Program?: boolean
     bind?: boolean
     contract?: 'CRISPAztecProgram' | 'CRISPAztecVotesProgram'
+    /** The data-availability verifier to deploy; `MockReceiptDataAvailability` takes the receipt as its proof. */
+    dataAvailabilityContract?: 'MockDataAvailabilityVerifier' | 'MockReceiptDataAvailability'
   } = {},
 ): Promise<Fixture> {
   const {
@@ -121,6 +135,7 @@ export async function deployFixture(
     setL2Program = true,
     bind = true,
     contract = 'CRISPAztecProgram',
+    dataAvailabilityContract = 'MockDataAvailabilityVerifier',
   } = options
   const [owner, , , , , rollup] = await ethers.getSigners()
 
@@ -129,9 +144,9 @@ export async function deployFixture(
   const outbox = await deployAztec('Outbox', [await rollup.getAddress(), ROLLUP_VERSION])
 
   const receiptVerifier = await ethers.deployContract('MockOpenVmReceiptVerifier')
-  const dataAvailability = await ethers.deployContract('MockDataAvailabilityVerifier')
+  const dataAvailability = await ethers.deployContract(dataAvailabilityContract)
   const interfold = await ethers.deployContract('MockInterfold')
-  const program = await ethers.deployContract(contract, [
+  const program = await deployProgram(contract, [
     await owner.getAddress(),
     await receiptVerifier.getAddress(),
     await receiptVerifier.imageId(),
@@ -185,4 +200,29 @@ export function customParams(p: CustomParamsInput = {}): string {
 export async function defaultWindow(): Promise<[number, number]> {
   const now = await latestTimestamp()
   return [now + 600, now + 600 + 3600]
+}
+
+/**
+ * The preimage of the input at `index` in the fixtures of `fixtures/poseidon-vectors.json`.
+ * Keep in sync with the generator named there.
+ */
+export function inputPreimageAt(index: number) {
+  return {
+    ctHash: ethers.solidityPackedKeccak256(['string', 'uint256'], ['ct', index]),
+    commitment: ethers.solidityPackedKeccak256(['string', 'uint256'], ['commitment', index]),
+    slotAddress: ethers.getAddress('0x' + ethers.solidityPackedKeccak256(['string', 'uint256'], ['slot', index % 7]).slice(26)),
+    parentIndexPlusOne: index % 5,
+  }
+}
+
+/** `CRISPProgram.inputLeaf` of {@link inputPreimageAt}: `sha256(ctHash || commitment || slot || parent) mod p`. */
+export function inputLeafAt(index: number): bigint {
+  const p = inputPreimageAt(index)
+  return (
+    BigInt(
+      ethers.sha256(
+        ethers.solidityPacked(['bytes32', 'bytes32', 'address', 'uint40'], [p.ctHash, p.commitment, p.slotAddress, p.parentIndexPlusOne]),
+      ),
+    ) % FIELD_MODULUS
+  )
 }

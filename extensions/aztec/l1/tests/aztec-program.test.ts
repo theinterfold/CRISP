@@ -12,6 +12,7 @@ import {
   type CustomParamsInput,
   defaultWindow,
   deployFixture,
+  deployProgram,
   ethers,
   FIELD_MODULUS,
   MOCK_PARAMS_HASH,
@@ -83,7 +84,7 @@ describe('CRISPAztecProgram', function () {
       const [owner] = await ethers.getSigners()
       const imageId = await f.receiptVerifier.imageId()
       const deploy = (inbox: string, outbox: string, version: bigint) =>
-        ethers.deployContract('CRISPAztecProgram', [
+        deployProgram('CRISPAztecProgram', [
           owner.address,
           f.receiptVerifier.target,
           imageId,
@@ -117,7 +118,7 @@ describe('CRISPAztecProgram', function () {
       const f = await deployFixture()
       const [owner] = await ethers.getSigners()
       const deploy = (imageId: string, minVotingDuration: bigint) =>
-        ethers.deployContract('CRISPAztecProgram', [
+        deployProgram('CRISPAztecProgram', [
           owner.address,
           f.receiptVerifier.target,
           imageId,
@@ -327,7 +328,13 @@ describe('CRISPAztecProgram', function () {
       const commitment = BigInt(vectors.round.fields.nationalityCommitment)
       const { e3Id, inputWindow, tx, receipt } = await request(
         f,
-        customParams({ nationalityMode: 2, countries: ['PRK', 'IRN'], minAge: 21n, allowMockDocuments: false, nationalityCommitment: commitment }),
+        customParams({
+          nationalityMode: 2,
+          countries: ['PRK', 'IRN'],
+          minAge: 21n,
+          allowMockDocuments: false,
+          nationalityCommitment: commitment,
+        }),
       )
       await expect(tx).to.emit(f.program, 'RoundRules').withArgs(e3Id, 21, false, 2, ['PRK', 'IRN'], commitment)
 
@@ -638,7 +645,8 @@ describe('CRISPAztecProgram', function () {
   })
 
   describe('verify', function () {
-    async function submitted(numInputs = 5n) {
+    // No inputs, so `verify` reaches the proof checks; a round with unfinalized inputs is refused first (input-availability.test.ts).
+    async function submitted(numInputs = 0n) {
       const f = await deployFixture()
       const { e3Id } = await request(f)
       await toKeyPublished(f, e3Id)
@@ -680,7 +688,7 @@ describe('CRISPAztecProgram', function () {
         'InputRootNotSubmitted',
       )
 
-      await (await f.program.submitInputRoot(e3Id, INPUT_ROOT, 5, 1, 4, 0, tree.path(0))).wait()
+      await (await f.program.submitInputRoot(e3Id, INPUT_ROOT, 0, 1, 4, 0, tree.path(0))).wait()
       expect(await f.program.verify.staticCall(e3Id, ciphertextOutputHash, ciphertextCommitment, proof)).to.equal(true)
 
       // A proof over another root or params, or another output, is refused.

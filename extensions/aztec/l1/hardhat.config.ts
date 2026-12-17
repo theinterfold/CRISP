@@ -67,8 +67,8 @@ const config: HardhatUserConfig = {
   },
   solidity: {
     version: '0.8.28',
-    // Interfold's own mocks, built here so the tests can stand in for Interfold and the OpenVM and data-availability verifiers.
-    npmFilesToBuild: ['@interfold/contracts/contracts/test/MockDataAvailabilityVerifier.sol'],
+    // Interfold's own mocks, built here so the tests can stand in for Interfold and the OpenVM and data-availability verifiers, plus the Poseidon library the programs link.
+    npmFilesToBuild: ['@interfold/contracts/contracts/test/MockDataAvailabilityVerifier.sol', 'poseidon-solidity/PoseidonT3.sol'],
     settings: {
       evmVersion: 'paris',
       optimizer: { enabled: true, runs: 1 },

@@ -38,7 +38,11 @@ async function main() {
   const receiptVerifier = await ethers.deployContract('MockOpenVmReceiptVerifier')
   const dataAvailability = await ethers.deployContract('MockDataAvailabilityVerifier')
   const interfold = await ethers.deployContract('MockInterfold')
-  const program = await ethers.deployContract('CRISPAztecProgram', [
+  const poseidonT3 = await ethers.deployContract('PoseidonT3')
+  const programFactory = await ethers.getContractFactory('CRISPAztecProgram', {
+    libraries: { 'npm/poseidon-solidity@0.0.5/PoseidonT3.sol:PoseidonT3': await poseidonT3.getAddress() },
+  })
+  const program = await programFactory.deploy(
     await deployer.getAddress(),
     await receiptVerifier.getAddress(),
     await receiptVerifier.imageId(),
@@ -51,7 +55,7 @@ async function main() {
     bridge.rollupVersion,
     true,
     ethers.keccak256(await interfold.e3ProgramParams()),
-  ])
+  )
   await (await interfold.registerE3Program(await program.getAddress())).wait()
   await (await program.bindInterfold(await interfold.getAddress())).wait()
   await (await program.setL2Program(L2_PROGRAM)).wait()

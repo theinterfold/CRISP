@@ -12,6 +12,7 @@
   },
   "peerDependencies": {
     "@interfold/contracts": "0.20.0",
-    "@openzeppelin/contracts": "^5.0.2"
+    "@openzeppelin/contracts": "^5.0.2",
+    "poseidon-solidity": "^0.0.5"
   }
 }

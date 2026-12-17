@@ -74,6 +74,22 @@
     "inputs": [
       {
         "internalType": "uint256",
+        "name": "startIndex",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "chunkSize",
+        "type": "uint256"
+      }
+    ],
+    "name": "ChunkMisaligned",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
         "name": "e3Id",
         "type": "uint256"
       }
@@ -162,6 +178,11 @@
     "type": "error"
   },
   {
+    "inputs": [],
+    "name": "EmptyInputChunk",
+    "type": "error"
+  },
+  {
     "inputs": [
       {
         "internalType": "uint256",
@@ -196,6 +217,33 @@
       },
       {
         "internalType": "uint256",
+        "name": "missing",
+        "type": "uint256"
+      }
+    ],
+    "name": "InputAvailabilityPending",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "length",
+        "type": "uint256"
+      }
+    ],
+    "name": "InputChunkTooLarge",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "e3Id",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
         "name": "numInputs",
         "type": "uint256"
       },
@@ -206,6 +254,27 @@
       }
     ],
     "name": "InputCountExceedsLimit",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "e3Id",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "endIndex",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "numInputs",
+        "type": "uint256"
+      }
+    ],
+    "name": "InputIndexOutOfRange",
     "type": "error"
   },
   {
@@ -278,6 +347,17 @@
   {
     "inputs": [],
     "name": "InvalidImageId",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "e3Id",
+        "type": "uint256"
+      }
+    ],
+    "name": "InvalidInputPath",
     "type": "error"
   },
   {
@@ -424,6 +504,32 @@
     "type": "error"
   },
   {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "e3Id",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "startIndex",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "length",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "numInputs",
+        "type": "uint256"
+      }
+    ],
+    "name": "PartialChunkNotFinal",
+    "type": "error"
+  },
+  {
     "inputs": [],
     "name": "ProgramNotRegistered",
     "type": "error"
@@ -529,6 +635,22 @@
     "type": "error"
   },
   {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "expected",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "actual",
+        "type": "uint256"
+      }
+    ],
+    "name": "WrongPathLength",
+    "type": "error"
+  },
+  {
     "anonymous": false,
     "inputs": [
       {
@@ -545,6 +667,43 @@
       }
     ],
     "name": "CommitteeKeyRelayed",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "e3Id",
+        "type": "uint256"
+      },
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "index",
+        "type": "uint256"
+      },
+      {
+        "indexed": false,
+        "internalType": "bytes32",
+        "name": "ctHash",
+        "type": "bytes32"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint32",
+        "name": "blockNumber",
+        "type": "uint32"
+      },
+      {
+        "indexed": false,
+        "internalType": "uint128",
+        "name": "leafIndex",
+        "type": "uint128"
+      }
+    ],
+    "name": "InputPublished",
     "type": "event"
   },
   {
@@ -770,6 +929,19 @@
   },
   {
     "inputs": [],
+    "name": "MAX_FINALIZE_CHUNK",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
     "name": "MAX_INPUTS_PER_ROUND",
     "outputs": [
       {
@@ -981,6 +1153,85 @@
         "internalType": "uint256",
         "name": "e3Id",
         "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "startIndex",
+        "type": "uint256"
+      },
+      {
+        "components": [
+          {
+            "internalType": "bytes32",
+            "name": "ctHash",
+            "type": "bytes32"
+          },
+          {
+            "internalType": "bytes32",
+            "name": "commitment",
+            "type": "bytes32"
+          },
+          {
+            "internalType": "address",
+            "name": "slotAddress",
+            "type": "address"
+          },
+          {
+            "internalType": "uint40",
+            "name": "parentIndexPlusOne",
+            "type": "uint40"
+          },
+          {
+            "internalType": "bytes",
+            "name": "availabilityProof",
+            "type": "bytes"
+          }
+        ],
+        "internalType": "struct InputEntry[]",
+        "name": "entries",
+        "type": "tuple[]"
+      },
+      {
+        "internalType": "uint256[]",
+        "name": "upperPath",
+        "type": "uint256[]"
+      }
+    ],
+    "name": "finalizeInputs",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "e3Id",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "wordIndex",
+        "type": "uint256"
+      }
+    ],
+    "name": "finalizedBitmapWord",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "e3Id",
+        "type": "uint256"
       }
     ],
     "name": "getParamsHash",
@@ -1077,6 +1328,40 @@
     "type": "function"
   },
   {
+    "inputs": [
+      {
+        "internalType": "bytes32",
+        "name": "ctHash",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "commitment",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "address",
+        "name": "slotAddress",
+        "type": "address"
+      },
+      {
+        "internalType": "uint40",
+        "name": "parentIndexPlusOne",
+        "type": "uint40"
+      }
+    ],
+    "name": "inputLeaf",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "pure",
+    "type": "function"
+  },
+  {
     "inputs": [],
     "name": "interfold",
     "outputs": [
@@ -1084,6 +1369,30 @@
         "internalType": "contract IInterfold",
         "name": "",
         "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "e3Id",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "index",
+        "type": "uint256"
+      }
+    ],
+    "name": "isInputFinalized",
+    "outputs": [
+      {
+        "internalType": "bool",
+        "name": "",
+        "type": "bool"
       }
     ],
     "stateMutability": "view",
@@ -1162,6 +1471,25 @@
         "internalType": "address",
         "name": "",
         "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "e3Id",
+        "type": "uint256"
+      }
+    ],
+    "name": "pendingInputCount",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
       }
     ],
     "stateMutability": "view",

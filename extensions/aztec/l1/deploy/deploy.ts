@@ -74,13 +74,15 @@ function required(name: string): string {
  * - `CRISP_INITIAL_OWNER`: owner of the program (default: deployer). Required on Sepolia when governance owns Interfold.
  * - `CRISP_RENOUNCE_OWNERSHIP`: `true` renounces ownership once Interfold is bound and the L2 program is set, after which
  *   nobody can change either (default: true on mainnet, false elsewhere).
+ * - `POSEIDON_T3`: the `PoseidonT3` library the program links (`finalizeInputs` hashes the input tree with it). Default: the CRISP deploy
+ *   record, else a new one on localhost and Sepolia.
  * - `REDEPLOY=true`: deploy a new program even if one is recorded for this network.
  *
  * `--network mainnet` never selects an address from the CRISP deploy record (it only uses it to refuse a recorded mock) and never falls back to a mock: every address below is required, so
  * a mock verifier cannot be picked by name. It needs `INTERFOLD_ADDRESS`, `OPENVM_RECEIPT_VERIFIER`, `OPENVM_IMAGE_ID` (must
  * equal `imageId()` of that verifier, which pins the compute guest), `DATA_AVAILABILITY_VERIFIER`, `AZTEC_INBOX`, `AZTEC_OUTBOX`,
  * `AZTEC_ROLLUP_VERSION`, `CRISP_E3_PARAM_SET`, `MIN_VOTING_DURATION`, `CRISP_REMOTE_FINALITY_WINDOW`,
- * `CRISP_OUTPUT_PIPELINE_BUDGET` (all three non-zero) and `CRISP_INITIAL_OWNER`. Mock documents are always off.
+ * `CRISP_OUTPUT_PIPELINE_BUDGET` (all three non-zero), `POSEIDON_T3` and `CRISP_INITIAL_OWNER`. Mock documents are always off.
  *
  * The L2 contract takes this program's address as an immutable and this program takes the L2 address afterwards, so
  * the intended order is: run this script, deploy `crisp_aztec` with the printed L1 address, run this script again with
@@ -280,11 +282,19 @@ export async function deploy(): Promise<void> {
       bridge.outbox,
       bridge.rollupVersion,
     ]
-    const program = await ethers.deployContract(
-      contractName,
-      kind === 'zkpassport' ? [...common, allowMockDocuments, expectedParamsHash] : common,
-      deployer,
-    )
+    // The programs link the circom Poseidon library `CRISPProgram` links: the one recorded by the CRISP deploy, or a new one.
+    const poseidonT3 = process.env.POSEIDON_T3
+      ? ethers.getAddress(process.env.POSEIDON_T3)
+      : mainnet
+        ? ethers.getAddress(required('POSEIDON_T3'))
+        : (readCrispDeployment(chain, 'PoseidonT3')?.address ?? (await (await ethers.deployContract('PoseidonT3', deployer)).getAddress()))
+    if ((await ethers.provider.getCode(poseidonT3)) === '0x')
+      throw new Error(`The PoseidonT3 library ${poseidonT3} has no code on ${chain}`)
+    const factory = await ethers.getContractFactory(contractName, {
+      signer: deployer,
+      libraries: { 'npm/poseidon-solidity@0.0.5/PoseidonT3.sol:PoseidonT3': poseidonT3 },
+    })
+    const program = await factory.deploy(...(kind === 'zkpassport' ? [...common, allowMockDocuments, expectedParamsHash] : common))
     await program.waitForDeployment()
     programAddress = await program.getAddress()
     const receipt = await program.deploymentTransaction()!.wait()
@@ -302,6 +312,7 @@ export async function deploy(): Promise<void> {
         inbox: bridge.inbox,
         outbox: bridge.outbox,
         rollupVersion: bridge.rollupVersion.toString(),
+        poseidonT3,
         ...(kind === 'zkpassport' ? { allowMockDocuments, expectedParamsHash } : {}),
       },
     })

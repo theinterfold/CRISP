@@ -14,6 +14,7 @@ import { IOpenVmReceiptVerifier } from "@interfold/contracts/contracts/interface
 import { E3 } from "@interfold/contracts/contracts/interfaces/IE3.sol";
 import { OpenVmComputeProof } from "@interfold/contracts/contracts/lib/OpenVmComputeProof.sol";
 import { IDataAvailabilityVerifier, IE3ProgramDataAvailability } from "@interfold/contracts/contracts/interfaces/IDataAvailabilityVerifier.sol";
+import { PoseidonT3 } from "poseidon-solidity/PoseidonT3.sol";
 import { CRISPRemoteMessages } from "./CRISPRemoteMessages.sol";
 
 interface IInterfoldProgramRegistry {
@@ -33,6 +34,19 @@ struct BfvParameters {
   string error1Variance;
 }
 
+/// @notice One leaf of the input tree, as `CRISPProgram.inputLeaf` and the Noir `input_leaf` define it, with the Avail
+/// receipt for its ciphertext.
+struct InputEntry {
+  /// @notice `keccak256` of the serialized ciphertext: the Avail content hash.
+  bytes32 ctHash;
+  bytes32 commitment;
+  address slotAddress;
+  uint40 parentIndexPlusOne;
+  /// @notice Receipt for `ctHash` accepted by `dataAvailabilityVerifier`. Empty: the entry only supplies its leaf to the
+  /// subtree hash (an already-finalized input, or one whose receipt is not ready) and is not finalized.
+  bytes availabilityProof;
+}
+
 /// @title CRISPRemoteProgram
 /// @notice A CRISP E3 program whose ballots are collected on another chain (an L2).
 /// @dev Interfold only talks to L1, so this contract is the L1 face of a round that lives on an L2:
@@ -47,6 +61,11 @@ struct BfvParameters {
 /// The tree the L2 builds MUST be byte-identical to `CRISPProgram`'s input tree, because the compute side (OpenVM
 /// guest, program server) is shared; see `extensions/README.md`. This contract has no input tree and takes no
 /// inputs on L1, so `publishInput` always reverts.
+///
+/// Availability: every leaf of that tree is a ballot ciphertext the compute side must read, so `verify` refuses a round until
+/// every leaf has been finalized on L1 with an Avail receipt ({finalizeInputs}), as `CRISPProgram` does per input. The
+/// receipt binds `keccak256(ciphertext)`, the leaf preimage binds that hash to the leaf, and a Poseidon path binds the leaf to
+/// the root the L2 delivered. Receipts are poster-agnostic: whoever posted the bytes to Avail, anyone may finalize them.
 ///
 /// Voter admission rules (identity proofs, token census, ...) are the adapter's: they travel in `customParams`.
 ///
@@ -78,6 +97,11 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   /// @dev Bounds the L2 input tree (2^16 leaves): each L2 insert recomputes at most 16 Poseidon hashes, which is what
   /// fits a transaction on Aztec. Below `CRISPProgram.MAX_INPUTS_PER_ROUND`, so the BFV noise budget still holds.
   uint256 public constant MAX_INPUTS_PER_ROUND = 65_536;
+  /// @notice The most leaves one {finalizeInputs} call takes. A power of two that divides the 256 inputs of a bitmap word, so a
+  /// chunk touches one word; 256 hashes already fill a transaction (about 16M gas), so larger chunks are unusable anyway.
+  uint256 public constant MAX_FINALIZE_CHUNK = 256;
+  /// @notice The BN254 scalar field every tree node lives in.
+  uint256 internal constant SNARK_SCALAR_FIELD = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
   /// @notice The Interfold controller. Zero until {bindInterfold}.
   IInterfold public interfold;
@@ -103,6 +127,11 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   uint256 public immutable outputPipelineBudget;
 
   mapping(uint256 e3Id => Round) internal rounds;
+  /// @dev Kept out of {Round}, whose ABI (`getRound`) is consumed off chain.
+  /// Number of inputs finalized per round: the popcount of `finalizedBitmap`.
+  mapping(uint256 e3Id => uint256) internal finalizedCount;
+  /// @dev Bit `index % 256` of word `index / 256`: the input at `index` has its receipt verified.
+  mapping(uint256 e3Id => mapping(uint256 word => uint256)) internal finalizedBitmap;
 
   error CallerNotAuthorized();
   error E3AlreadyInitialized();
@@ -140,6 +169,22 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   error DataAvailabilityHashMismatch(bytes32 expected, bytes32 actual);
   /// @notice Inputs live on the remote chain; there is nothing to publish on L1.
   error InputsLiveOnRemoteChain();
+  /// @notice `missing` inputs of the round have no verified Avail receipt yet, so its tally cannot be accepted.
+  error InputAvailabilityPending(uint256 e3Id, uint256 missing);
+  /// @notice {finalizeInputs} was called with no entries.
+  error EmptyInputChunk();
+  /// @notice {finalizeInputs} was called with more than {MAX_FINALIZE_CHUNK} entries.
+  error InputChunkTooLarge(uint256 length);
+  /// @notice `startIndex` is not a multiple of `chunkSize`, the entries rounded up to a power of two.
+  error ChunkMisaligned(uint256 startIndex, uint256 chunkSize);
+  /// @notice The entries run past the last input of the round.
+  error InputIndexOutOfRange(uint256 e3Id, uint256 endIndex, uint256 numInputs);
+  /// @notice A chunk that is not a power of two long must end at the last input, where the tree is zero-padded.
+  error PartialChunkNotFinal(uint256 e3Id, uint256 startIndex, uint256 length, uint256 numInputs);
+  /// @notice `upperPath` must hold one sibling per tree level above the chunk.
+  error WrongPathLength(uint256 expected, uint256 actual);
+  /// @notice The entries and path do not hash to the round's input root.
+  error InvalidInputPath(uint256 e3Id);
 
   event InterfoldBound(address indexed interfold);
   /// @notice The round configuration was handed to the remote chain. `content` is what the bridge carries.
@@ -148,6 +193,8 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   event CommitteeKeyRelayed(uint256 indexed e3Id, bytes32 committeePublicKey);
   /// @notice The remote chain's input root was authenticated and recorded.
   event InputRootSubmitted(uint256 indexed e3Id, uint256 inputRoot, uint256 numInputs);
+  /// @notice The input at `index` was proven available on Avail; `blockNumber` and `leafIndex` locate its bytes.
+  event InputPublished(uint256 indexed e3Id, uint256 indexed index, bytes32 ctHash, uint32 blockNumber, uint128 leafIndex);
 
   /// @param _initialOwner Account that wires this program (bind Interfold, set the remote contract).
   /// @param _openVmVerifier OpenVM receipt verifier.
@@ -318,7 +365,101 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
     revert InputsLiveOnRemoteChain();
   }
 
+  /// @notice Finalize inputs `startIndex ..` of a round: prove their ciphertexts are on Avail and that they are the leaves of
+  /// the input tree the L2 delivered.
+  /// @dev Permissionless and idempotent per input, so a front-run or a replay cannot block or double count anything. The
+  /// entries must be a whole aligned subtree of `chunkSize = nextPowerOfTwo(entries.length)` leaves (`startIndex` a multiple
+  /// of it); a length that is not a power of two is only accepted at the end of the tree, where the missing leaves are zero.
+  /// An already-finalized input skips the receipt check and the event but its entry is still needed for the subtree hash; an
+  /// entry with an empty `availabilityProof` is used the same way and is not finalized. Any subset of an aligned range is
+  /// therefore one transaction. `upperPath` lists the siblings from the subtree root to the tree root (leaf-side first). A
+  /// call that finalizes nothing new returns without checking the path.
+  /// @param e3Id The round.
+  /// @param startIndex Index of `entries[0]` in the input tree.
+  /// @param entries Leaf preimages and receipts, in index order.
+  /// @param upperPath `depth(numInputs) - log2(chunkSize)` siblings, with `depth(n) = max(ceil(log2 n), 1)` as the L2 builds it.
+  function finalizeInputs(uint256 e3Id, uint256 startIndex, InputEntry[] calldata entries, uint256[] calldata upperPath) external {
+    Round storage round = rounds[e3Id];
+    uint256 chunkLevels = _checkChunk(e3Id, round, startIndex, entries.length, upperPath.length);
+
+    (uint256[] memory nodes, uint256 newlyFinalized) = _finalizeEntries(e3Id, startIndex, entries, 1 << chunkLevels);
+    if (newlyFinalized == 0) return;
+
+    // The bitmap written above is reverted with the call when the path is wrong, so the root check can come last.
+    if (_rootOf(nodes, startIndex >> chunkLevels, upperPath) != round.inputRoot) revert InvalidInputPath(e3Id);
+    finalizedCount[e3Id] += newlyFinalized;
+  }
+
+  /// @dev Validates the shape of a chunk and returns `log2(chunkSize)`.
+  function _checkChunk(
+    uint256 e3Id,
+    Round storage round,
+    uint256 startIndex,
+    uint256 length,
+    uint256 pathLength
+  ) internal view returns (uint256 chunkLevels) {
+    if (!round.rootSubmitted) revert InputRootNotSubmitted(e3Id);
+    if (interfold.getE3Stage(e3Id) != IInterfold.E3Stage.KeyPublished) revert KeyNotPublished(e3Id);
+    if (length == 0) revert EmptyInputChunk();
+    if (length > MAX_FINALIZE_CHUNK) revert InputChunkTooLarge(length);
+    uint256 numInputs = round.numInputs;
+    if (startIndex + length > numInputs) revert InputIndexOutOfRange(e3Id, startIndex + length, numInputs);
+
+    chunkLevels = _ceilLog2(length);
+    uint256 chunkSize = 1 << chunkLevels;
+    if (startIndex % chunkSize != 0) revert ChunkMisaligned(startIndex, chunkSize);
+    if (length != chunkSize && startIndex + length != numInputs) revert PartialChunkNotFinal(e3Id, startIndex, length, numInputs);
+    uint256 expectedPath = _treeDepth(numInputs) - chunkLevels;
+    if (pathLength != expectedPath) revert WrongPathLength(expectedPath, pathLength);
+  }
+
+  /// @dev Computes every entry's leaf (zero-padded to `chunkSize`) and finalizes the ones with a receipt that are not yet
+  /// finalized. An aligned chunk of at most {MAX_FINALIZE_CHUNK} lies within one bitmap word.
+  function _finalizeEntries(
+    uint256 e3Id,
+    uint256 startIndex,
+    InputEntry[] calldata entries,
+    uint256 chunkSize
+  ) internal returns (uint256[] memory nodes, uint256 newlyFinalized) {
+    nodes = new uint256[](chunkSize);
+    uint256 wordIndex = startIndex >> 8;
+    uint256 word = finalizedBitmap[e3Id][wordIndex];
+    uint256 wordBefore = word;
+    for (uint256 i = 0; i < entries.length; i++) {
+      InputEntry calldata entry = entries[i];
+      nodes[i] = inputLeaf(entry.ctHash, entry.commitment, entry.slotAddress, entry.parentIndexPlusOne);
+      if (entry.availabilityProof.length == 0) continue;
+
+      uint256 index = startIndex + i;
+      uint256 bit = 1 << (index & 0xff);
+      if (word & bit != 0) continue;
+
+      IDataAvailabilityVerifier.DataReference memory receipt = dataAvailabilityVerifier.verifyDataAvailability(
+        entry.ctHash,
+        entry.availabilityProof
+      );
+      if (receipt.contentHash != entry.ctHash) revert DataAvailabilityHashMismatch(entry.ctHash, receipt.contentHash);
+      word |= bit;
+      newlyFinalized++;
+      emit InputPublished(e3Id, index, entry.ctHash, receipt.blockNumber, receipt.leafIndex);
+    }
+    if (word != wordBefore) finalizedBitmap[e3Id][wordIndex] = word;
+  }
+
+  /// @dev Hashes the `nodes` (a power-of-two number of leaves, consumed in place) to their subtree root, then up
+  /// `upperPath` from the subtree at `position` of its level.
+  function _rootOf(uint256[] memory nodes, uint256 position, uint256[] calldata upperPath) internal pure returns (uint256 node) {
+    for (uint256 width = nodes.length; width > 1; width >>= 1) {
+      for (uint256 i = 0; i < width; i += 2) nodes[i >> 1] = PoseidonT3.hash([nodes[i], nodes[i + 1]]);
+    }
+    node = nodes[0];
+    for (uint256 level = 0; level < upperPath.length; level++) {
+      node = (position >> level) & 1 == 0 ? PoseidonT3.hash([node, upperPath[level]]) : PoseidonT3.hash([upperPath[level], node]);
+    }
+  }
+
   /// @inheritdoc IE3Program
+  /// @dev Reverts {InputAvailabilityPending} until every input of the round is finalized.
   function verify(
     uint256 e3Id,
     bytes32 ciphertextOutputHash,
@@ -327,6 +468,7 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   ) external view override returns (bool) {
     Round storage round = rounds[e3Id];
     if (!round.rootSubmitted) revert InputRootNotSubmitted(e3Id);
+    _requireInputsAvailable(e3Id, round.numInputs);
 
     E3 memory e3 = interfold.getE3(e3Id);
     bytes32 paramsHash = round.paramsHash;
@@ -382,6 +524,29 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
     return uint256(sha256(bytes(scopeOf(e3Id)))) >> 8;
   }
 
+  /// @notice Inputs of a round still without a verified Avail receipt. Meaningful once the input root is submitted; zero
+  /// before, when the round has no inputs on L1 yet.
+  function pendingInputCount(uint256 e3Id) external view returns (uint256) {
+    return rounds[e3Id].numInputs - finalizedCount[e3Id];
+  }
+
+  /// @notice Whether the input at `index` has a verified Avail receipt.
+  function isInputFinalized(uint256 e3Id, uint256 index) external view returns (bool) {
+    return finalizedBitmap[e3Id][index >> 8] & (1 << (index & 0xff)) != 0;
+  }
+
+  /// @notice Word `wordIndex` of the finalized-input bitmap: bit `i` is input `wordIndex * 256 + i`. Lets a finalizer see 256
+  /// inputs in one call.
+  function finalizedBitmapWord(uint256 e3Id, uint256 wordIndex) external view returns (uint256) {
+    return finalizedBitmap[e3Id][wordIndex];
+  }
+
+  /// @notice The leaf the L2 inserts for an input: `sha256(ctHash ‖ commitment ‖ slot ‖ parentIndexPlusOne) mod p`.
+  /// @dev Identical to `CRISPProgram.inputLeaf` and the Noir `input_leaf`.
+  function inputLeaf(bytes32 ctHash, bytes32 commitment, address slotAddress, uint40 parentIndexPlusOne) public pure returns (uint256) {
+    return uint256(sha256(abi.encodePacked(ctHash, commitment, slotAddress, parentIndexPlusOne))) % SNARK_SCALAR_FIELD;
+  }
+
   /// @notice The L1 record of a round. All zero for an unknown E3.
   function getRound(uint256 e3Id) external view returns (Round memory) {
     return rounds[e3Id];
@@ -427,6 +592,22 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   // ---------------------------------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------------------------------
+
+  function _requireInputsAvailable(uint256 e3Id, uint256 numInputs) internal view {
+    uint256 missing = numInputs - finalizedCount[e3Id];
+    if (missing != 0) revert InputAvailabilityPending(e3Id, missing);
+  }
+
+  /// @dev `ceil(log2 n)`, for `n >= 1`.
+  function _ceilLog2(uint256 n) internal pure returns (uint256 levels) {
+    while ((1 << levels) < n) levels++;
+  }
+
+  /// @dev Depth of the L2 input tree: `max(ceil(log2 n), 1)`.
+  function _treeDepth(uint256 n) internal pure returns (uint256) {
+    uint256 levels = _ceilLog2(n);
+    return levels == 0 ? 1 : levels;
+  }
 
   /// @notice The worst-case time from an E3 request to its published committee key.
   function _committeeReservation(IInterfold.E3TimeoutConfig memory timeouts) internal view returns (uint256) {

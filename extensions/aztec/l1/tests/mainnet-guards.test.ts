@@ -8,7 +8,7 @@
 
 import { expect } from 'chai'
 import { network } from 'hardhat'
-import { deployAztec, MOCK_PARAMS_HASH, ROLLUP_VERSION } from './utils'
+import { deployAztec, deployProgram, MOCK_PARAMS_HASH, ROLLUP_VERSION } from './utils'
 
 const { ethers } = await network.connect('mainnetSim')
 
@@ -34,19 +34,23 @@ async function deploy(contract: 'CRISPAztecProgram' | 'CRISPAztecVotesProgram', 
   const outbox = await deployAztec('Outbox', [rollup.address, ROLLUP_VERSION], ethers)
   const receiptVerifier = await ethers.deployContract('MockOpenVmReceiptVerifier')
   const dataAvailability = await ethers.deployContract('MockDataAvailabilityVerifier')
-  return ethers.deployContract(contract, [
-    owner.address,
-    receiptVerifier.target,
-    await receiptVerifier.imageId(),
-    dataAvailability.target,
-    minVotingDuration,
-    remoteFinalityWindow,
-    outputPipelineBudget,
-    inbox.target,
-    outbox.target,
-    ROLLUP_VERSION,
-    ...(contract === 'CRISPAztecProgram' ? [allowMockDocuments, expectedParamsHash] : []),
-  ])
+  return deployProgram(
+    contract,
+    [
+      owner.address,
+      receiptVerifier.target,
+      await receiptVerifier.imageId(),
+      dataAvailability.target,
+      minVotingDuration,
+      remoteFinalityWindow,
+      outputPipelineBudget,
+      inbox.target,
+      outbox.target,
+      ROLLUP_VERSION,
+      ...(contract === 'CRISPAztecProgram' ? [allowMockDocuments, expectedParamsHash] : []),
+    ],
+    ethers,
+  )
 }
 
 for (const contract of ['CRISPAztecProgram', 'CRISPAztecVotesProgram'] as const) {

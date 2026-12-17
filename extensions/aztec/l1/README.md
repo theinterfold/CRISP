@@ -8,7 +8,7 @@ L1 transaction (`Interfold.request`); everything else is a permissionless call t
 Interfold.request ─ validate ──ROUND──▶ Inbox ─▶ crisp_aztec.open_round (L2)
 Interfold key published ─ publishCommitteeKey ──KEY──▶ Inbox ─▶ crisp_aztec.publish_key
                               ballots and registrations on L2 (SponsoredFPC pays)
-crisp_aztec.close_round ──ROOT──▶ Outbox ─ submitInputRoot ─▶ verify(root)
+crisp_aztec.close_round ──ROOT──▶ Outbox ─ submitInputRoot ─▶ finalizeInputs (every leaf, Avail) ─▶ verify(root)
 ```
 
 ## Things that are not obvious
@@ -53,6 +53,35 @@ crisp_aztec.close_round ──ROOT──▶ Outbox ─ submitInputRoot ─▶ ve
   renounces after both. `l2Program` cannot be verified on-chain: recompute the Aztec address as described in
   [`../contracts/README.md`](../contracts/README.md#order-and-recomputing-the-address) before calling `setL2Program`. Neither contract is
   upgradeable, and an upgrade of the Interfold proxy is outside CRISP's control.
+- **Every input must be proven available on Avail before `verify` accepts the round**
+  (`InputAvailabilityPending(e3Id, missing)` until `pendingInputCount(e3Id)` is zero).
+  `finalizeInputs(e3Id, startIndex, entries, upperPath)` is permissionless: each entry is a leaf
+  preimage (`ctHash`, `commitment`, `slotAddress`, `parentIndexPlusOne`) with the Avail receipt for
+  `ctHash`. The contract checks the receipt with `dataAvailabilityVerifier`
+  (`receipt.contentHash == ctHash`), rebuilds the leaf as `inputLeaf` (the Noir `input_leaf`),
+  hashes an aligned chunk of `k = nextPow2(entries.length)` leaves to a subtree root with the linked
+  `PoseidonT3`, and climbs `upperPath` (`max(ceil(log2 numInputs), 1) - log2 k` siblings, leaf side
+  first) to the root the L2 delivered. Rules that trip a finalizer: `startIndex` is a multiple of
+  `k`; a length that is not a power of two is only accepted at the end of the tree (the missing
+  leaves are zero); at most 256 entries (`MAX_FINALIZE_CHUNK`, one bitmap word; about 44k gas per
+  input at 128 with a 16-level path, so 256 nearly fills a transaction); the round is `KeyPublished`
+  with its root delivered.
+  - **Idempotent per leaf.** State is a per-input bitmap (`isInputFinalized`,
+    `finalizedBitmapWord`), never per chunk, so the same leaf finalized in chunks of different sizes
+    counts once. An already-finalized input skips the receipt check and the
+    `InputPublished(e3Id, index, ctHash, blockNumber, leafIndex)` event but its entry is still
+    needed for the subtree hash; an entry with an empty `availabilityProof` supplies its leaf the
+    same way and is not finalized. One transaction shape therefore covers any subset of an aligned
+    range, and a front-run of one input cannot make a chunk revert. A call that finalizes nothing
+    new returns without checking the path.
+  - **Receipts are poster-agnostic.** Whoever posted the bytes to Avail, anyone may finalize them:
+    the receipt binds `keccak256(ciphertext)` only, and the leaf binds that hash to the
+    Aztec-delivered root.
+  - **Deploy needs the Poseidon library linked**
+    (`npm/poseidon-solidity@0.0.5/PoseidonT3.sol:PoseidonT3`, the one `CRISPProgram` links;
+    `POSEIDON_T3` in the deploy script).
+  - The round's compute proof is unchanged; this gate only refuses to tally what was never provably
+    published.
 - The ABIs the SDK, keeper and server read are tracked at `abi/CRISPAztecProgram.json` and `abi/CRISPAztecVotesProgram.json`; regenerate them with `pnpm export:abi` after
   any contract change (a test fails on drift).
 
