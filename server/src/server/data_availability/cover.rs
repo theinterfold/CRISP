@@ -51,8 +51,9 @@ const STAGE_RETRY: Duration = Duration::from_secs(60);
 const RANGE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 /// A state that lasts is logged again after this long.
 const LOG_REPEAT: Duration = Duration::from_secs(3_600);
-/// The alert that the round is lost unless its output is staged now repeats this often.
+/// A failure to stage a held output is logged again after this long.
 const STAGE_LOG_REPEAT: Duration = Duration::from_secs(600);
+/// The alert that the round is lost unless its output is staged now repeats this often.
 const LATE_ALERT_REPEAT: Duration = Duration::from_secs(600);
 /// An alert of the same level for the same round repeats no more often than this.
 const ALERT_REPEAT: Duration = Duration::from_secs(3_600);
