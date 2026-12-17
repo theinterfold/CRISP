@@ -318,6 +318,7 @@ def repeat_key(text):
 
 
 ALERT_JSON = re.compile(r"^\[[^\]]*\] \[[^\]]*\] - CRISP_ALERT (\{.*\})$")
+ALERT_MARKER = re.compile(r"^\[[^\]]*\] \[[^\]]*\] - CRISP_ALERT \{")  # the start of one, whatever follows
 ALERT_SEVERITY = {"warning": WARN, "critical": CRIT, "page": CRIT}
 ALERT_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 ALERT_ROUND = re.compile(r"^[0-9]{1,80}$")
@@ -326,23 +327,26 @@ KEEPER_PREFIX = re.compile(r"^\d{4}-\d\d-\d\dT[0-9:.]+Z ")
 
 
 def structured_alert(line):
-    """(level, text, repeat key, round) of a `CRISP_ALERT {json}` line, or None. Only `code`, `severity` and `e3_id` are read, and only
-    when they have the shape the server writes: `message` can quote a worker's or a caller's text and is never forwarded. The marker
-    must follow the logger's own header, so text that merely contains it (a caller's, in another line) is not an alert."""
+    """(level, text, repeat key) of a `CRISP_ALERT {json}` line, or None. Only `code`, `severity` and `e3_id` are read, and only when they
+    have the shape the server writes: `message` can quote a worker's or a caller's text and is never forwarded. The marker must follow
+    the logger's own header, so text that merely contains it (a caller's, in another line) is not an alert. A line that starts like one
+    but cannot be read (journald splits a line over its `LineMax`, 48 KiB by default, and the server does not bound every `message`)
+    is still an alert: a generic WARN, without its content. Whatever is wrong with a line, it is this line that is dropped, never the
+    batch: this runs after the cursor has moved."""
     found = ALERT_JSON.match(line)
     if not found:
-        return None
+        return (WARN, "unparsed CRISP_ALERT line (a journal line over LineMax is split)", "crisp_alert unparsed") if ALERT_MARKER.match(line) else None
     try:
         alert = json.loads(found.group(1))
-    except ValueError:
+        code, severity, e3_id = alert.get("code"), alert.get("severity"), alert.get("e3_id")
+        if not isinstance(code, str) or not ALERT_CODE.match(code) or severity not in ALERT_SEVERITY:
+            return None
+        if e3_id is not None and not (isinstance(e3_id, str) and ALERT_ROUND.match(e3_id)):
+            e3_id = None
+        text = f"{code} [{severity}]" + (f" e3_id={e3_id}" if e3_id else "")
+        return ALERT_SEVERITY[severity], text, f"crisp_alert {code} {e3_id}"
+    except Exception:  # not an object, a severity that is a list, JSON nested deeper than the interpreter allows, ...
         return None
-    code, severity, e3_id = alert.get("code"), alert.get("severity"), alert.get("e3_id")
-    if not isinstance(code, str) or not ALERT_CODE.match(code) or severity not in ALERT_SEVERITY:
-        return None
-    if e3_id is not None and not (isinstance(e3_id, str) and ALERT_ROUND.match(e3_id)):
-        e3_id = None
-    text = f"{code} [{severity}]" + (f" e3_id={e3_id}" if e3_id else "")
-    return ALERT_SEVERITY[severity], text, f"crisp_alert {code} {e3_id}", e3_id
 
 
 def read_journal(report, unit):
@@ -395,26 +399,19 @@ def report_alerts(report, name, alerts):
 
 def check_server_alerts(report):
     """Forward the server's alerts from its journal (already through the redacting wrapper). The server writes a `CRISP_ALERT {json}` line
-    for each alert that a monitor can act on, beside its human-readable line: those are read first, by `code`, `severity` and `e3_id`
-    only. Other lines are recognised by their words (`ALERT_LINE`), as before, for whatever the server has not given a code: the
-    human line of a round that has a structured alert in the same batch is dropped as its duplicate."""
-    lines = read_journal(report, "crisp-signal-server")
+    for each alert that a monitor can act on, beside its human-readable line: those are read by `code`, `severity` and `e3_id` only.
+    Other lines are recognised by their words (`ALERT_LINE`), for whatever the server has not given a code. Nothing is dropped because a
+    structured alert names the same round: a caller can make the server raise one for any round id (the loopback callback), and that must
+    not hide a different problem of that round. The two lines of one event are two alerts, each held to its own repeat window."""
     pattern = re.compile(env("ALERT_LINE_PATTERN") or ALERT_LINE.pattern)
-    alerts, covered = [], set()
-    for line in lines:
+    alerts = []
+    for line in read_journal(report, "crisp-signal-server"):
         alert = structured_alert(line)
         if alert:
-            level, text, key, e3_id = alert
-            alerts.append((level, text, key))
-            if e3_id:
-                covered.add(e3_id)
-    for line in lines:
-        if structured_alert(line) or not pattern.search(line):
-            continue
-        text = printable(LOG_PREFIX.sub("", line))
-        if any(f"e3_id={e3_id}]" in text for e3_id in covered):
-            continue
-        alerts.append((CRIT if CRITICAL_LINE.search(text) else WARN, text, repeat_key(text)))
+            alerts.append(alert)
+        elif pattern.search(line):
+            text = printable(LOG_PREFIX.sub("", line))
+            alerts.append((CRIT if CRITICAL_LINE.search(text) else WARN, text, repeat_key(text)))
     report_alerts(report, "server-alerts", alerts)
 
 

@@ -138,7 +138,9 @@ sudo /opt/crisp-signal/bin/crisp-signal-install-keeper /tmp/crisp-keeper-<commit
 sudo systemctl start crisp-signal-keeper
 ```
 
-The installer unpacks the bundle beside the old checkout, installs and builds it as the `crisp-signal` user, **computes the class id of the
+The installer unpacks the bundle (as root, into a root-owned 0700 directory, with no owner or permissions from the archive, setuid bits and
+group/world write stripped), hands it to the `crisp-signal-keeper` user and installs and builds it as that user, never as `crisp-signal`
+(the server's uid, which holds the server's secrets and database, and keeps running during the install), **computes the class id of the
 CrispAztec artifact it inlines (`bin/crisp-signal-class-id.mjs`) and refuses to install unless it equals `crispAztec.classId` of the bundle's own
 `mainnet-inputs.json`**, then swaps the directories and keeps the old one as `/opt/crisp-signal/src.old-<time>`. Tested on the host in a
 scratch root with a bundle of the current checkout: a wrong expected class refuses and leaves the old checkout in place, a matching one installs.
@@ -255,9 +257,12 @@ server's log. The availability cover is proved on the prover machine (`scripts/p
 - **the server's alerts**, forwarded from its journal. The server writes a `CRISP_ALERT {json}` line for each alert a monitor can act on (codes in
   `server/Readme.md`, "Alerts"); the monitor reads `code`, `severity` (`warning` is WARN, `critical` and `page` are CRIT) and `e3_id` only, and
   never the `message`, which can quote a worker's or a caller's text. Only a marker that follows the logger's header counts, so text that
-  merely contains it is not an alert. For what has no code yet, an urgent line is recognised by its words (the human line of a round that
-  has a structured alert in the same batch is dropped as its duplicate)
-  (`ALERT_LINE` in `bin/crisp-signal-monitor`): the severity words `ALERT`, `PAGE`, `CRITICAL` and `FATAL` anywhere in the line, the
+  merely contains it is not an alert, and a line that cannot be read is dropped alone (never the batch). journald splits a line longer than
+  its `LineMax` (48 KiB by default, and the server does not bound every `message`): the first piece of a split alert cannot be parsed, so it
+  is forwarded as a generic WARN ("unparsed CRISP_ALERT line"), without its content, and the human line beside it still reaches the word
+  patterns. For what has no code yet, an urgent line is recognised by its words, and no text alert is dropped because a structured one names
+  the same round (a caller of the loopback callback can make the server raise one for any round id); an event logged both ways is two
+  alerts, each held to its repeat window (`ALERT_LINE` in `bin/crisp-signal-monitor`): the severity words `ALERT`, `PAGE`, `CRITICAL` and `FATAL` anywhere in the line, the
   compute-deadline lines ("N s remain to the compute deadline and the output is not staged", "The round is lost unless ..."), the cover's
   range alerts, a post that Avail keeps refusing, "cannot compute until", a failed cover job or refused seal, a crashed worker task
   ("restarting in") and a spent fee budget. `tests/test_ops.py` renders the server's own `error!`, `warn!` and `format!` strings from

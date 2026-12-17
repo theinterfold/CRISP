@@ -383,16 +383,38 @@ class StructuredAlerts(unittest.TestCase):
         _, _, detail = self.run_with([self.line(code="cover_halted", e3_id="7; rm -rf /", severity="critical")])
         self.assertEqual(detail, "1 new: cover_halted [critical]")
 
-    def test_the_human_line_of_a_round_with_a_structured_alert_is_its_duplicate_and_other_text_alerts_stay(self):
+    def test_a_text_alert_is_not_dropped_because_a_structured_alert_names_the_same_round(self):
+        # The loopback callback lets a caller make the server raise an alert for any round id; the real problem of that round must still come through.
         journal = [
-            self.line(code="cover_halted", e3_id="7", severity="critical"),
-            "[2026-12-17 15:56:12] [cover.rs:1] - [e3_id=7] FATAL: no availability cover can be built now: x",
-            "[2026-12-17 15:56:13] [cover.rs:1] - [e3_id=8] FATAL: no availability cover can be built now: x",
+            self.line(code="compute_failed_callback", e3_id="7", severity="warning"),
+            "[2026-12-17 15:56:12] [indexer.rs:1] - [e3_id=7] Could not compute the round: the program server is gone",
+            "[2026-12-17 15:56:12] [cover.rs:1] - [e3_id=8] FATAL: no availability cover can be built now: x",
         ]
-        _, _, detail = self.run_with(journal)
-        self.assertIn("cover_halted [critical] e3_id=7", detail)
+        level, _, detail = self.run_with(journal)
+        self.assertEqual(level, "CRIT")
+        self.assertIn("compute_failed_callback [warning] e3_id=7", detail)
+        self.assertIn("[e3_id=7] Could not compute the round", detail)
         self.assertIn("[e3_id=8] FATAL", detail)
-        self.assertNotIn("[e3_id=7] FATAL", detail)
+
+    def test_a_bad_line_is_dropped_and_not_the_batch(self):
+        deep = "[2026-12-17 15:56:12] [alerts.rs:57] - CRISP_ALERT " + "[" * 200000
+        deeper_object = "[2026-12-17 15:56:12] [alerts.rs:57] - CRISP_ALERT " + '{"code":"x","severity":"page","e3_id":' + "[" * 200000 + "]" * 200000 + "}"
+        for bad in (
+            self.line(code="cover_halted", severity=["page"]),  # a list is not hashable
+            self.line(code=["x"], severity="page"),
+            deeper_object,
+            "[2026-12-17 15:56:12] [alerts.rs:57] - CRISP_ALERT [1,2]",  # JSON, but not an object
+        ):
+            level, _, detail = self.run_with([bad, self.line(code="cover_halted", e3_id="7", severity="page")])
+            self.assertEqual((level, detail), ("CRIT", "1 new: cover_halted [page] e3_id=7"), bad[:80])
+        self.assertIn("cover_halted [page] e3_id=7", self.run_with([deep, self.line(code="cover_halted", e3_id="7", severity="page")])[2])
+
+    def test_a_line_that_journald_split_is_a_generic_alert_without_its_content(self):
+        split = "[2026-12-17 15:56:12] [alerts.rs:57] - CRISP_ALERT {\"code\":\"cover_halted\",\"e3_id\":\"7\",\"message\":\"" + "A" * 100
+        level, _, detail = self.run_with([split])
+        self.assertEqual(level, "WARN")
+        self.assertIn("unparsed CRISP_ALERT line", detail)
+        self.assertNotIn("AAAA", detail)
 
     def test_the_codes_the_server_raises_have_the_shape_the_monitor_accepts(self):
         raised = set()
