@@ -1,4 +1,4 @@
-# Closes the EC2 metadata service (IMDS) to every uid but root and ubuntu. The instance profile that reads /crisp-signal/mainnet/* is
+# Closes the EC2 metadata service (IMDS) to every uid but root, ubuntu and ec2-instance-connect. The instance profile that reads /crisp-signal/mainnet/* is
 # reachable from any process that can open 169.254.169.254; only the secrets loader, which runs as root in ExecStartPre, needs it.
 # Default deny, so a service added later is closed too; governance (ubuntu) and root are unaffected.
 # Install as /etc/systemd/system/crisp-signal-firewall.service; the rule file is /etc/crisp-signal/firewall.nft (its own nftables
@@ -16,7 +16,7 @@ Wants=network-pre.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/crisp-signal/firewall.nft
-ExecStop=/usr/sbin/nft delete table inet crisp_signal
+ExecStop=-/usr/sbin/nft delete table inet crisp_signal
 
 [Install]
 WantedBy=multi-user.target

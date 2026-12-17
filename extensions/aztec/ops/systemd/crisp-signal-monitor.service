@@ -18,7 +18,7 @@ User=crisp-signal
 Group=crisp-signal
 # Reads the server's journal for its alert lines.
 SupplementaryGroups=systemd-journal
-TimeoutStartSec=180
+TimeoutStartSec=300
 RuntimeDirectory=crisp-signal-monitor
 RuntimeDirectoryMode=0700
 StateDirectory=crisp-signal-monitor

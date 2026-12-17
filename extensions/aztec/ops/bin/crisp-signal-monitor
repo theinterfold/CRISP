@@ -211,14 +211,14 @@ def check_aztec_proof_lag(report):
     report.add(level, "aztec-proven-lag", f"{lag} blocks between the proposed and the proven tip (warn > {warn:.0f}, crit > {crit:.0f})")
 
 
-def server_json(path, body=None):
+def server_json(path, body=None, timeout=15):
     request = urllib.request.Request(
         env("SERVER_URL", "http://127.0.0.1:4400") + path,
         data=None if body is None else json.dumps(body).encode(),
         headers={"content-type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         if error.code == 404:
@@ -226,41 +226,94 @@ def server_json(path, body=None):
         raise
 
 
+def worse(first, second):
+    return first if RANK[first] >= RANK[second] else second
+
+
 def check_covers(report):
-    """The availability cover of each recent round: `halted` needs an operator, `awaiting_seal` needs the prover machine and is
-    watched for how long it has waited. (The server itself alerts 48 hours before a compute deadline.)"""
+    """The availability cover of each recent round. `halted` needs an operator. Any cover that is not ready is judged by the time left to
+    the round's compute deadline (the end of its input window plus the compute window, 7 days on mainnet): the same 48 hours the server
+    warns at, and critical once less is left than the Avail finalization and the guest's margin need. `awaiting_seal` also escalates with
+    how long it has waited (the prover machine must run scripts/prove-cover.sh). The reads are bounded: a few seconds each, a minute in all."""
     if not report.active.get("crisp-signal-server"):
         report.add(OK, "covers", "the server is not running")
         return
-    rounds = server_json("/state/all", {"requesters": []}) or []
-    now = time.time()
+    started, budget = time.monotonic(), number("COVER_READ_BUDGET_SECONDS", 60)
+    rounds = server_json("/state/all", {"requesters": []}, timeout=10) or []
+    now, window = time.time(), number("COMPUTE_WINDOW_SECONDS", 7 * 86400)
+    rounds = [r for r in rounds if now - (float(r.get("end_time", 0)) + window) < 86400]  # until a day past the deadline
     recent = sorted((r for r in rounds if now - float(r.get("end_time", 0)) < number("COVER_ROUND_DAYS", 14) * 86400), key=lambda r: -float(r.get("end_time", 0)))[:20]
     waiting = report.state.setdefault("seal_since", {})
-    still = set()
+    still, skipped = set(), 0
     for entry in recent:
+        if time.monotonic() - started > budget:
+            skipped += 1
+            continue
         round_id = str(entry["round_id"])
-        view = server_json(f"/availability/cover/{round_id}")
+        view = server_json(f"/availability/cover/{round_id}", timeout=5)
         if view is None:
             continue
-        name, cover = f"cover-{round_id[-8:]}", view.get("cover")
+        name, cover, label = f"cover-{round_id[-8:]}", view.get("cover"), f"round ...{round_id[-8:]}"
         if cover == "halted":
-            report.add(CRIT, name, f"round ...{round_id[-8:]} cover halted: {str(view.get('detail'))[:150]}")
-        elif cover == "awaiting_seal":
+            report.add(CRIT, name, f"{label} cover halted: {str(view.get('detail'))[:150]}")
+            continue
+        if cover in ("ready", "not_required"):
+            report.add(OK, name, f"{label} cover {cover}")
+            continue
+        level, notes = OK, [f"cover {cover}"]
+        left = float(entry.get("end_time", 0)) + window - now
+        warn_left, crit_left = number("COVER_DEADLINE_WARN_HOURS", 48) * 3600, number("COVER_DEADLINE_CRIT_HOURS", 5) * 3600
+        if left <= crit_left:
+            level = worse(level, CRIT)
+        elif left <= warn_left:
+            level = worse(level, WARN)
+        notes.append(f"{left / 3600:.1f} h to the estimated compute deadline (warn <= {warn_left / 3600:.0f}, crit <= {crit_left / 3600:.0f})" if left >= 0 else f"{-left / 3600:.1f} h past the estimated compute deadline")
+        if cover == "awaiting_seal":
             still.add(round_id)
             hours = (now - waiting.setdefault(round_id, now)) / 3600
-            warn, crit = number("COVER_SEAL_WARN_HOURS", 6), number("COVER_SEAL_CRIT_HOURS", 24)
-            level = CRIT if hours >= crit else WARN if hours >= warn else OK
-            report.add(level, name, f"round ...{round_id[-8:]} has waited {hours:.1f} h for the cover seal (warn >= {warn:.0f}, crit >= {crit:.0f}): run scripts/prove-cover.sh")
-        else:
-            report.add(OK, name, f"round ...{round_id[-8:]} cover {cover}")
+            warn_h, crit_h = number("COVER_SEAL_WARN_HOURS", 6), number("COVER_SEAL_CRIT_HOURS", 24)
+            level = worse(level, CRIT if hours >= crit_h else WARN if hours >= warn_h else OK)
+            notes.append(f"waited {hours:.1f} h for the seal: run scripts/prove-cover.sh")
+        report.add(level, name, f"{label}: " + ", ".join(notes))
     for round_id in set(waiting) - still:
         del waiting[round_id]
-    if not recent:
+    if skipped:
+        report.add(WARN, "covers", f"{skipped} round(s) not read: the cover reads exceeded {budget:.0f} s")
+    elif not recent:
         report.add(OK, "covers", "no recent round")
 
 
-ALERT_LINE = re.compile(r"\] - (?:ALERT|PAGE)\b|\bFATAL\b|Fee ticket budget spent")
+# The server marks no log level, so an urgent line is recognised by its words. The set is derived from the server's own `error!` and
+# `warn!` strings (tests/test_ops.py renders them from the source and runs them through these patterns, so a new urgent message that
+# nothing matches fails the suite): the severity words, the cover's range alerts, the compute-deadline lines, a post that Avail keeps
+# refusing, a round that cannot compute or is lost unless something lands now, a failed cover job or refused seal, a crashed worker task
+# and a spent fee budget.
+ALERT_LINE = re.compile(
+    r"\b(?:ALERT|PAGE|CRITICAL|FATAL)\b"
+    r"|remain to the compute deadline and the output is not staged"
+    r"|The round is lost"
+    r"|The availability cover names"
+    r"|seal was refused"
+    r"|staging it failed and is retried"
+    r"|failed to post to Avail"
+    r"|cannot compute until|cannot be computed until"
+    r"|Could not compute the round"
+    r"|The availability cover job failed"
+    r"|fails its checksum"
+    r"|; restarting in"
+    r"|Fee ticket budget spent"
+)
+# Of those, the ones where a round is lost or about to be, and an operator must act now.
+CRITICAL_LINE = re.compile(
+    r"\b(?:PAGE|FATAL|CRITICAL)\b|The round is lost|failed to post to Avail|cannot compute until|cannot be computed until|Could not compute the round"
+)
 LOG_PREFIX = re.compile(r"^\[[^\]]*\] \[[^\]]*\] - ")
+
+
+def repeat_key(text):
+    """What makes two alert lines the same alert: the words, with their numbers blurred, except the round (`e3_id=7`, `round 7`)."""
+    rounds = re.findall(r"(?:e3_id=|round )\d+", text)
+    return " ".join(rounds) + "|" + re.sub(r"\d+", "#", text)
 
 
 def check_server_alerts(report):
@@ -284,21 +337,22 @@ def check_server_alerts(report):
     if lines and lines[-1].startswith("-- cursor: "):
         report.state["journal_cursor"] = lines.pop()[len("-- cursor: "):]
     pattern = re.compile(env("ALERT_LINE_PATTERN") or ALERT_LINE.pattern)
-    seen, now, repeat = report.state.setdefault("alerts_seen", {}), time.time(), number("ALERT_REPEAT_SECONDS", 6 * 3600)
+    seen, now = report.state.setdefault("alerts_seen", {}), time.time()
+    repeat_warn, repeat_crit = number("ALERT_REPEAT_SECONDS", 6 * 3600), number("ALERT_REPEAT_CRIT_SECONDS", 3600)
     fresh, worst = [], WARN
     for line in lines:
         if not pattern.search(line):
             continue
         text = "".join(character for character in LOG_PREFIX.sub("", line) if character.isprintable())[:300]
-        key = re.sub(r"\d+", "#", text)
-        if now - seen.get(key, 0) < repeat:
+        critical = bool(CRITICAL_LINE.search(text))
+        key = repeat_key(text)
+        if now - seen.get(key, 0) < (repeat_crit if critical else repeat_warn):
             continue
         seen[key] = now
         CONSUMED["keys"].append(key)
         fresh.append(text)
-        if re.search(r"\bFATAL\b|^PAGE\b", text):
-            worst = CRIT
-    for key in [key for key, when in seen.items() if now - when > 2 * repeat]:
+        worst = CRIT if critical else worst
+    for key in [key for key, when in seen.items() if now - when > 2 * repeat_warn]:
         del seen[key]
     if not fresh:
         report.add(OK, "server-alerts", "no new alert line")

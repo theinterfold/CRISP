@@ -14,8 +14,9 @@ variable named in REDACT_ENV is looked up in the environment, and every value in
 are replaced by `<NAME>` in every line the command writes:
 
 - the value, and each form a library may print it in: percent-encoded (`%2F`, and `+` for a space), with `/` escaped as JSON does;
-- a URL's parts: user and password, each host label that holds a digit (a key can be a host name; `eth-mainnet` is not one), each path
-  segment, the query as a whole, each `name=value` pair and each value;
+- a URL's parts: user and password, each host label and inner path segment that looks random (16 or more characters, a digit, 3 bits of
+  entropy per character: a key can be a host name, `us-east-1` or `eth-mainnet` is not one), the last path segment and the query as a
+  whole, each `name=value` pair and each value that looks random;
 - a private key as bare hex, whatever the case and with or without `0x`;
 - a seed phrase whole, and any run of three or more of its words in order, whatever separates them (`legal winner thank` of a longer
   phrase, a JSON array of words).
@@ -26,6 +27,7 @@ the child and flushes what is left.
 """
 
 import json
+import math
 import os
 import re
 import signal
@@ -35,7 +37,8 @@ import threading
 import urllib.parse
 
 MIN_LENGTH = 12  # a shorter whole value or last path segment would also match ordinary words
-MIN_PART = 8  # the shortest part of a URL (query value, host label) taken as a key, and only with a digit in it
+MIN_PART = 16  # the shortest part of a URL (query value, host label, inner path segment) taken as a key, and only if it is random-looking
+MIN_ENTROPY = 3.0  # bits per character: a key is, `us-east-1` or `aztec-mainnet` is not
 MIN_SEED_RUN = 3  # words of a seed phrase, in order, that are redacted together
 
 
@@ -58,17 +61,28 @@ def url_parts(value):
     segments = [segment for segment in parts.path.split("/") if segment]
     found = [(segments[-1], True)] if segments else []
     found += [(segment, False) for segment in segments[:-1]]
-    found += [(parts.username or "", False), (parts.password or "", False), (parts.query, True), (parts.fragment, False)]
+    found += [(parts.username or "", False), (parts.password or "", False), (parts.fragment, False)]
+    keyed_query = False
     for pair in filter(None, parts.query.split("&")):
-        found.append((pair, False))
-        found += [(urllib.parse.unquote_plus(part), False) for part in pair.split("=", 1)[1:]]
-        found += [(part, False) for part in pair.split("=", 1)[1:]]
+        raw = pair.split("=", 1)[1] if "=" in pair else ""
+        for decoded in {raw, urllib.parse.unquote_plus(raw)}:
+            if looks_like_a_key(decoded):  # `network=mainnet` stays readable; `apikey=<random>` does not
+                found += [(pair, True), (decoded, True)]
+                keyed_query = True
+    if keyed_query:
+        found.append((parts.query, True))
     found += [(label, False) for label in (parts.hostname or "").split(".")]
     return found
 
 
+def entropy(text):
+    return -sum(text.count(c) / len(text) * math.log2(text.count(c) / len(text)) for c in set(text))
+
+
 def looks_like_a_key(part):
-    return len(part) >= MIN_PART and any(character.isdigit() for character in part)
+    """A host label or inner path segment is a secret only if it looks random: long, with a digit, and varied. A region or network name
+    (`us-east-1`, `eth-mainnet`) must stay readable in the logs."""
+    return len(part) >= MIN_PART and any(character.isdigit() for character in part) and entropy(part) >= MIN_ENTROPY
 
 
 class Redactor:

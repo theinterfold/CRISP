@@ -5,6 +5,7 @@
 # or FITNESS FOR A PARTICULAR PURPOSE.
 """Checks of the ops files that a typo would otherwise ship: run `python3 -B -m unittest discover -s extensions/aztec/ops/tests`."""
 
+import fnmatch
 import importlib.machinery
 import importlib.util
 import pathlib
@@ -79,10 +80,10 @@ class Units(unittest.TestCase):
             self.assertIn("Requires=crisp-signal-firewall.service", text, name)
             self.assertIn("After=network-online.target crisp-signal-firewall.service", text, name)
 
-    def test_the_firewall_denies_the_metadata_service_to_every_uid_but_root_and_the_operator(self):
+    def test_the_firewall_denies_the_metadata_service_to_every_uid_but_root_the_operator_and_instance_connect(self):
         rules = (OPS / "firewall.nft").read_text()
         for family in ("ip daddr 169.254.169.254 meta l4proto tcp reject", "ip daddr 169.254.169.254 drop", "ip6 daddr fd00:ec2::254 drop"):
-            self.assertRegex(rules, rf"meta skuid != \{{ 0, 1000 \}} {re.escape(family)}")
+            self.assertRegex(rules, rf"meta skuid != \{{ 0, 109, 1000 \}} {re.escape(family)}")
         self.assertNotRegex(rules, r"skuid \{ 10")  # an allow-list of service uids would leave the next uid open
 
     def test_the_readme_pins_the_image_by_digest(self):
@@ -91,7 +92,15 @@ class Units(unittest.TestCase):
     def test_the_caddy_site_is_an_allow_list_without_the_internal_routes(self):
         site = (OPS / "caddy/crisp-signal-api.caddy").read_text()
         public = re.search(r"@public path ([^\n]+)", site).group(1).split()
-        self.assertEqual(public, ["/chain/*", "/voting/remote-input", "/voting/remote-input/*", "/availability/*"])
+        self.assertEqual(
+            public,
+            ["/chain/*", "/voting/remote-input", "/voting/remote-input/*", "/availability/*", "/rounds/public-key", "/state/previous-ciphertext"],
+        )
+        # Every route a client calls is public, and the internal ones are not.
+        for needed in ("/chain/rpc", "/voting/remote-input/fee-ticket", "/availability/cover-seal/1", "/rounds/public-key", "/state/previous-ciphertext"):
+            self.assertTrue(any(fnmatch.fnmatchcase(needed, pattern) for pattern in public), needed)
+        for internal in ("/state/add-result", "/rounds/request", "/voting/broadcast", "/state/all", "/rounds/current"):
+            self.assertFalse(any(fnmatch.fnmatchcase(internal, pattern) for pattern in public), internal)
         self.assertRegex(site, r"handle \{\s+respond \"Not found\" 404")
         # The proxy block sits inside the allow-list match, so no other path reaches the server.
         self.assertLess(site.index("handle @public"), site.index("reverse_proxy"))
@@ -188,6 +197,124 @@ class Monitor(unittest.TestCase):
         report.below("x", 10, "u", 20, 5)
         report.below("x", 1, "u", 20, 5)
         self.assertEqual([level for level, _, _ in report.results], ["OK", "WARN", "CRIT"])
+
+
+SERVER_SRC = REPO / "server/src"
+STRING = re.compile(r'"((?:[^"\\]|\\.)*)"', re.S)
+
+
+def server_messages(macro):
+    """(file, first format string) of every non-test `macro!(...)` call of the server, rendered the way the log prints it: Rust's `\\`
+    line continuations joined, `{{`/`}}` unescaped and every `{placeholder}` replaced by a sample."""
+    found = []
+    for path in sorted(SERVER_SRC.rglob("*.rs")):
+        text = path.read_text()
+        tests = re.search(r"#\[cfg\(test\)\]\s*mod \w+", text)  # a test-only fn earlier in the file is not the end of the code
+        text = text[: tests.start()] if tests else text
+        for call in re.finditer(r"\b" + macro + r"!\(", text):
+            depth, index = 1, call.end()
+            while depth and index < len(text):
+                if text[index] == '"':
+                    index += 1
+                    while text[index] != '"':
+                        index += 2 if text[index] == "\\" else 1
+                elif text[index] == "(":
+                    depth += 1
+                elif text[index] == ")":
+                    depth -= 1
+                index += 1
+            literals = STRING.findall(text[call.end() : index - 1])
+            if literals:
+                raw = re.sub(r"\\\n\s*", "", literals[0])
+                rendered = re.sub(r"\{[^{}]*\}", "7", raw.replace("{{", "\0").replace("}}", "\1")).replace("\0", "{").replace("\1", "}")
+                found.append((str(path.relative_to(SERVER_SRC)), rendered))
+    return found
+
+
+def server_line(message):
+    return f"[2026-12-17 15:56:12] [cover.rs:1] - {message}"
+
+
+class ServerAlertLines(unittest.TestCase):
+    monitor = load("crisp-signal-monitor")
+
+    URGENT = [  # (a piece of the message as the server's source has it, whether the monitor must treat it as critical)
+        ("remain to the compute deadline and the output is not staged", None),  # the warning (not critical) and the late one (critical)
+        ("The round is lost unless it is staged now", True),
+        ("The round is lost unless the posts land now", True),  # the gate: inputs not yet on Avail close to the compute deadline
+        ("A submitted seal was refused", False),
+        ("staging it failed and is retried", False),
+        ("The availability cover names", False),  # also behind "CRITICAL " and "PAGE " at the 80% and 100% levels
+        ("ALERT: proving the availability cover failed", False),
+        ("FATAL: no availability cover can be built now", True),
+        ("accepted input(s) failed to post to Avail", True),
+        ("cannot be computed until they are staged", True),
+        ("Could not compute the round", True),
+        ("The availability cover job failed", False),
+        ("fails its checksum", False),
+        ("ALERT fee tickets: round", False),
+        ("restarting in", False),
+    ]
+
+    def matches(self, message):
+        return bool(self.monitor.ALERT_LINE.search(server_line(message)))
+
+    def test_every_urgent_message_of_the_server_source_is_forwarded_and_the_critical_ones_are_critical(self):
+        messages = [message for macro in ("error", "warn", "format") for _, message in server_messages(macro)]
+        for anchor, expected in self.URGENT:
+            found = [message for message in messages if anchor.replace("(s)", "(s)") in message]
+            self.assertTrue(found, f"the server no longer says {anchor!r}: update this test and the monitor's pattern together")
+            for message in found:
+                self.assertTrue(self.matches(message), message)
+                critical = ("The round is lost" in message) if expected is None else expected
+                self.assertEqual(bool(self.monitor.CRITICAL_LINE.search(message)), critical, message)
+
+    def test_the_range_alert_prefixes_and_the_spent_budget_are_forwarded(self):
+        for message in ("CRITICAL [e3_id=7] The availability cover names 820 VectorX range(s)", "PAGE [e3_id=7] The availability cover names 1,024", "Fee ticket budget spent: round 7"):
+            self.assertTrue(self.matches(message), message)
+        self.assertTrue(self.monitor.CRITICAL_LINE.search("CRITICAL [e3_id=7] x"))
+
+    def test_every_error_of_the_servers_operations_is_forwarded_or_listed_as_not_urgent(self):
+        # `error!` has no level in the log, so a new one that nothing matches would reach nobody. Per-request failures (routes/, rpc.rs)
+        # are the callers' 5xx, not the operator's; the rest below was read and judged not urgent.
+        not_urgent = (
+            "Error checking E3 Program enabled", "Could not read the availability covers", "Fee tickets: ", "CRISP deadline pass failed",
+            "Deferred CRISP round activation failed", "Could not restore CRISP deadline callbacks", "Failed to release compute claim",
+            "Could not read the previous log-index", "Could not record log coverage", "Could not record the log-index",
+            "Could not read the head to pin the index start", "The upload of the output of the E3 was refused",
+        )
+        for file, message in server_messages("error"):
+            if file.startswith(("server/routes/", "server/rpc.rs")):
+                continue
+            self.assertTrue(self.matches(message) or any(known in message for known in not_urgent), f"{file}: {message!r} reaches nobody")
+
+    def test_two_rounds_with_the_same_alert_are_two_alerts_and_a_critical_one_repeats_sooner(self):
+        monitor = self.monitor
+        self.assertNotEqual(monitor.repeat_key("[e3_id=7] FATAL: no availability cover can be built now: 5 ranges"), monitor.repeat_key("[e3_id=8] FATAL: no availability cover can be built now: 5 ranges"))
+        self.assertEqual(monitor.repeat_key("[e3_id=7] 100 s remain to the compute deadline"), monitor.repeat_key("[e3_id=7] 90 s remain to the compute deadline"))
+
+    def test_the_monitor_forwards_critical_lines_every_hour_and_the_rest_every_six(self):
+        directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(directory))
+        journal = "\n".join([server_line("[e3_id=7] FATAL: no availability cover can be built now: x"), server_line("[e3_id=7] ALERT: proving the availability cover failed (attempt 1): x"), "-- cursor: s=1"])
+        script = directory / "journalctl"
+        script.write_text("#!/bin/sh\ncat <<'EOF'\n" + journal + "\nEOF\n")
+        script.chmod(0o755)
+        original_path = self.monitor.os.environ["PATH"]
+        self.monitor.os.environ["PATH"] = f"{directory}:{original_path}"
+        self.addCleanup(lambda: self.monitor.os.environ.__setitem__("PATH", original_path))
+        now = __import__("time").time()
+        state = {}
+        report = self.monitor.Report(state)
+        self.monitor.check_server_alerts(report)
+        self.assertEqual(report.results[0][0], "CRIT")
+        for key in list(state["alerts_seen"]):  # two hours later: only the critical line is due again
+            state["alerts_seen"][key] = now - 2 * 3600
+        again = self.monitor.Report(state)
+        self.monitor.check_server_alerts(again)
+        self.assertEqual(again.results[0][0], "CRIT")
+        self.assertIn("FATAL", again.results[0][2])
+        self.assertNotIn("ALERT: proving", again.results[0][2])
 
 
 class MonitorChecks(unittest.TestCase):
@@ -287,7 +414,7 @@ class MonitorChecks(unittest.TestCase):
     def test_a_cover_that_waits_for_its_seal_escalates_and_a_halted_one_is_critical(self):
         now = __import__("time").time()
         views = {"1": {"cover": "awaiting_seal"}, "2": {"cover": "halted", "detail": "the inputs are not a tree of the root"}, "3": {"cover": "ready"}}
-        self.patched(server_json=lambda path, body=None: [{"round_id": r, "end_time": now - 3600} for r in views] if path == "/state/all" else views[path.rsplit("/", 1)[1]])
+        self.patched(server_json=lambda path, body=None, timeout=15: [{"round_id": r, "end_time": now - 3600} for r in views] if path == "/state/all" else views[path.rsplit("/", 1)[1]])
 
         def run(waited_hours):
             report = self.monitor.Report({"seal_since": {"1": now - waited_hours * 3600}})
@@ -298,6 +425,46 @@ class MonitorChecks(unittest.TestCase):
         self.assertEqual(run(1), {"cover-1": "OK", "cover-2": "CRIT", "cover-3": "OK"})
         self.assertEqual(run(7)["cover-1"], "WARN")
         self.assertEqual(run(25)["cover-1"], "CRIT")
+
+    def test_a_cover_that_is_not_ready_escalates_with_the_time_left_to_the_compute_deadline(self):
+        now = __import__("time").time()
+        window = 7 * 86400
+
+        def run(hours_left, cover="tracking"):
+            ends = now + hours_left * 3600 - window
+            self.patched(server_json=lambda path, body=None, timeout=15: [{"round_id": "1", "end_time": ends}] if path == "/state/all" else {"cover": cover})
+            report = self.monitor.Report({})
+            report.active["crisp-signal-server"] = True
+            self.monitor.check_covers(report)
+            return report.results[0][0]
+
+        self.assertEqual(run(100), "OK")
+        self.assertEqual(run(40), "WARN")
+        self.assertEqual(run(4), "CRIT")
+        self.assertEqual(run(-3), "CRIT")  # past the deadline and still not covered: the round may be lost
+        self.assertEqual(run(4, cover="ready"), "OK")
+        self.assertEqual(run(-30), "OK")  # a day past the deadline the round is history: no reading at all, no alert
+
+    def test_the_cover_reads_stop_inside_their_budget(self):
+        now = __import__("time").time()
+        calls = []
+
+        def slow(path, body=None, timeout=15):
+            if path == "/state/all":
+                return [{"round_id": str(n), "end_time": now - 3600} for n in range(20)]
+            calls.append(timeout)
+            __import__("time").sleep(0.2)
+            return {"cover": "tracking"}
+
+        self.patched(server_json=slow)
+        self.monitor.os.environ["COVER_READ_BUDGET_SECONDS"] = "0.5"
+        self.addCleanup(lambda: self.monitor.os.environ.pop("COVER_READ_BUDGET_SECONDS", None))
+        report = self.monitor.Report({})
+        report.active["crisp-signal-server"] = True
+        self.monitor.check_covers(report)
+        self.assertLess(len(calls), 20)
+        self.assertTrue(all(timeout <= 5 for timeout in calls))
+        self.assertEqual(report.results[-1][:2], ("WARN", "covers"))
 
     def test_the_aztec_proven_lag_is_read_from_the_chain_tips(self):
         tips = {"proposed": {"number": 95_019}, "proven": {"block": {"number": 94_993}}}
@@ -367,6 +534,14 @@ class Redact(unittest.TestCase):
     def test_public_parts_of_a_provider_url_stay_readable(self):
         cleaned, _ = self.leaks("calling rpc.example.org network=mainnet on aztec-mainnet then eth-mainnet")
         self.assertEqual(cleaned, "calling rpc.example.org network=mainnet on aztec-mainnet then eth-mainnet")
+
+    def test_a_region_or_network_name_in_a_provider_url_is_not_a_needle(self):
+        secrets = self.redact.secrets_of(
+            {"REDACT_ENV": "U", "U": f"https://rpc.us-east-1.example.org/eth-mainnet-2/v2/{self.KEY}?region=us-east-1&network=mainnet-2024"}
+        )
+        line = "calling rpc.us-east-1.example.org in us-east-1 on eth-mainnet-2 (network=mainnet-2024)"
+        self.assertEqual(self.redact.scrub(line, secrets), line)
+        self.assertNotIn(self.KEY, self.redact.scrub(f"key {self.KEY}", secrets))
 
     def test_a_seed_word_alone_or_two_in_a_row_is_ordinary_text(self):
         self.assertEqual(self.leaks("the legal winner of the poll")[0], "the legal winner of the poll")
