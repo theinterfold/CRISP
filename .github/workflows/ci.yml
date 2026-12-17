@@ -497,22 +497,35 @@ jobs:
 
   # Builds each guest twice, on two runners from cold caches, in the pinned container of
   # docker/openvm-build, and asserts that the builds are byte-identical and equal the pins of
-  # openvm-images.json (the live image for the compute guest). The artifacts carry the
-  # provenance manifests.
+  # openvm-images.json (the live image for the compute guest). The first build runs on the
+  # ubuntu-26.04 runner image and the second on ubuntu-24.04 (host kernel, Docker and apt snapshot
+  # differ), which shows that nothing outside the container enters the executable. The artifacts
+  # carry the provenance manifests; on a push to main the executables are also published as a
+  # release, so the binary behind a pin never depends on a rebuild.
   openvm_repro_build:
     needs: [detect_changes]
     if: needs.detect_changes.outputs.openvm_repro == 'true'
     timeout-minutes: 90
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         guest: [guest, guest-avail]
         build: [1, 2]
+        include:
+          - build: 1
+            runner: ubuntu-26.04
+          - build: 2
+            runner: ubuntu-24.04
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - name: Build the guest in the container
-        run: bash scripts/repro-build.sh build ${{ matrix.guest }} "$RUNNER_TEMP/repro"
+        env:
+          # On a pull request HEAD is a merge commit that never reaches main; record the branch too.
+          SOURCE_HEAD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          grep PRETTY_NAME /etc/os-release
+          bash scripts/repro-build.sh build ${{ matrix.guest }} "$RUNNER_TEMP/repro"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: repro-${{ matrix.guest }}-${{ matrix.build }}
@@ -532,7 +545,7 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: repro-${{ matrix.guest }}-*
+          pattern: repro-${{ matrix.guest }}-[12]
           path: ${{ runner.temp }}/repro
       - name: Compare the two builds and the pin
         run: |
@@ -540,6 +553,50 @@ jobs:
           bash scripts/repro-build.sh pin "$RUNNER_TEMP/repro/repro-${{ matrix.guest }}-1" ${{ matrix.guest }}
           bash scripts/repro-build.sh check "$RUNNER_TEMP/repro/repro-${{ matrix.guest }}-1" ${{ matrix.guest }}
 
+  # The executables behind the pins of openvm-images.json, kept as a release of the commit that
+  # produced them: a verifier that pins an exe commit forever must not depend on rebuilding it.
+  openvm_repro_release:
+    needs: [openvm_repro]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: repro-*-1
+          path: ${{ runner.temp }}/repro
+      # One release per pin set, named after the digest of openvm-images.json: a later push with the
+      # same pins must produce the executables the release already holds, byte for byte.
+      - name: Publish the guests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="openvm-guests-$(sha256sum openvm-images.json | cut -c1-12)"
+          built="$RUNNER_TEMP"/repro/repro-*-1
+          if gh release view "$tag" >/dev/null 2>&1; then
+            if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" != false ]; then
+              echo "$tag is a draft: publish or delete it" >&2
+              exit 1
+            fi
+            mkdir "$RUNNER_TEMP/published"
+            gh release download "$tag" --pattern '*.vmexe' --dir "$RUNNER_TEMP/published"
+            for exe in $built/*.vmexe; do
+              published="$RUNNER_TEMP/published/$(basename "$exe")"
+              [ -f "$published" ] || { echo "$tag has no $(basename "$exe")" >&2; exit 1; }
+              if [ "$(sha256sum < "$exe")" != "$(sha256sum < "$published")" ]; then
+                echo "$(basename "$exe") differs from the one published in $tag" >&2
+                exit 1
+              fi
+            done
+            echo "$tag holds the executables this build produced"
+            exit 0
+          fi
+          gh release create "$tag" $built/*.vmexe $built/*.provenance.json openvm-images.json \
+            --target "$GITHUB_SHA" --latest=false --title "OpenVM guests $tag" \
+            --notes "Reproducible builds of the compute and availability guests (scripts/repro-build.sh) at $GITHUB_SHA; the pins are openvm-images.json."
   # Builds CRISP's program runner image (e3-support) and smoke-tests it. Pushes on main.
   build_runner_image:
     needs: [detect_changes]

@@ -12,6 +12,14 @@ case "$OPENVM_GUEST" in
   *) echo "unknown guest $OPENVM_GUEST" >&2; exit 2 ;;
 esac
 : "${SOURCE_COMMIT:?SOURCE_COMMIT is the git commit of the source tree}"
+: "${SOURCE_TREE:?SOURCE_TREE is the git tree of the source}"
+: "${OPENVM_RUST_TOOLCHAIN:?the image sets the guest toolchain}"
+# `fhe`'s build script would regenerate its protobuf sources with a `protoc` on the PATH; the
+# pinned builds use the checked-in ones (see the Dockerfile).
+if command -v protoc >/dev/null; then
+  echo "protoc is installed: the build would not be the canonical one" >&2
+  exit 1
+fi
 
 work="$OPENVM_WORKDIR"
 cache="$work/.interfold/caches/openvm"
@@ -35,6 +43,8 @@ sha256="$(sha256sum "$exe" | cut -d' ' -f1)"
 jq -n \
   --arg guest "$OPENVM_GUEST" \
   --arg source_commit "$SOURCE_COMMIT" \
+  --arg source_tree "$SOURCE_TREE" \
+  --arg head_commit "${SOURCE_HEAD_COMMIT:-$SOURCE_COMMIT}" \
   --arg exe_commit "$(jq -r .app_exe_commit "$commit")" \
   --arg vm_commit "$(jq -r .app_vm_commit "$commit")" \
   --arg vmexe_sha256 "$sha256" \
@@ -42,10 +52,11 @@ jq -n \
   --arg home "$HOME" \
   --arg rustflags "$OPENVM_RUSTFLAGS" \
   --arg rustc "$(rustc --version)" \
-  --arg guest_rustc "$(rustc +nightly-2026-01-18 --version)" \
+  --arg guest_rustc "$(rustc "+$OPENVM_RUST_TOOLCHAIN" --version)" \
   --arg cargo_openvm "$(cargo openvm --version)" \
-  --arg base_image "$(cat /etc/os-release | sed -n 's/^PRETTY_NAME=//p')" \
-  '{guest: $guest, source_commit: $source_commit, exe_commit: $exe_commit, vm_commit: $vm_commit,
+  --arg base_image "$(. /etc/os-release && echo "$PRETTY_NAME")" \
+  '{guest: $guest, source_commit: $source_commit, source_tree: $source_tree,
+    head_commit: $head_commit, exe_commit: $exe_commit, vm_commit: $vm_commit,
     vmexe_sha256: $vmexe_sha256,
     environment: {workdir: $workdir, home: $home, rustflags: $rustflags, rustc: $rustc,
                   guest_rustc: $guest_rustc, cargo_openvm: $cargo_openvm, os: $base_image,

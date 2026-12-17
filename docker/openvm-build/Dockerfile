@@ -9,6 +9,10 @@
 #              Neither the path nor the user can change without changing the commitment.
 # guest-avail  the availability guest (guest-avail/): neutral fixed paths under /build, and
 #              the cargo and rustup roots remapped in the panic strings.
+#
+# Do not install `protoc` here: the build script of `fhe` 0.6.0 regenerates its protobuf sources with
+# prost when `protoc` is on the PATH and otherwise uses the checked-in ones, and the pins were
+# made without it. `build.sh` refuses to run if it finds one.
 FROM --platform=linux/amd64 ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS base
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -25,7 +29,10 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors \
  && rm /tmp/cargo-openvm.tar.gz
 COPY build.sh /usr/local/bin/openvm-build
 ARG RUST_TOOLCHAIN=1.91.1
-ARG OPENVM_TOOLCHAIN=nightly-2026-01-18
+# The toolchain that `cargo openvm build` compiles the guest with: cargo-openvm reads
+# OPENVM_RUST_TOOLCHAIN (default nightly-2026-01-18), and `build.sh` reports the same variable.
+ARG OPENVM_RUST_TOOLCHAIN=nightly-2026-01-18
+ENV OPENVM_RUST_TOOLCHAIN=${OPENVM_RUST_TOOLCHAIN}
 
 FROM base AS guest
 RUN useradd -m -d /home/ace -s /bin/bash ace
@@ -34,14 +41,14 @@ ENV HOME=/home/ace
 WORKDIR /home/ace
 # rustup into the default /home/ace/.rustup and /home/ace/.cargo (CARGO_HOME and RUSTUP_HOME unset).
 RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain ${RUST_TOOLCHAIN} \
- && /home/ace/.cargo/bin/rustup toolchain install ${OPENVM_TOOLCHAIN} --profile minimal -c rust-src \
+ && /home/ace/.cargo/bin/rustup toolchain install ${OPENVM_RUST_TOOLCHAIN} --profile minimal -c rust-src \
  && /home/ace/.cargo/bin/rustup default ${RUST_TOOLCHAIN}
 ENV PATH=/home/ace/.cargo/bin:$PATH
 # The aggregation keys that `cargo openvm commit` needs.
 RUN cargo openvm setup
 ENV OPENVM_GUEST=guest \
     OPENVM_WORKDIR=/home/ace/agent/v020-openvm/crisp \
-    OPENVM_RUSTFLAGS=" --cfg crisp_openvm --cfg crisp_fhe_optimized"
+    OPENVM_RUSTFLAGS="--cfg crisp_openvm --cfg crisp_fhe_optimized"
 ENTRYPOINT ["/usr/local/bin/openvm-build"]
 
 FROM base AS guest-avail
@@ -51,7 +58,7 @@ USER build
 ENV HOME=/build/home CARGO_HOME=/build/cargo RUSTUP_HOME=/build/rustup
 WORKDIR /build
 RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain ${RUST_TOOLCHAIN} \
- && /build/cargo/bin/rustup toolchain install ${OPENVM_TOOLCHAIN} --profile minimal -c rust-src \
+ && /build/cargo/bin/rustup toolchain install ${OPENVM_RUST_TOOLCHAIN} --profile minimal -c rust-src \
  && /build/cargo/bin/rustup default ${RUST_TOOLCHAIN}
 ENV PATH=/build/cargo/bin:$PATH
 RUN cargo openvm setup

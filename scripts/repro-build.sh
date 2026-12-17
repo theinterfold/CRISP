@@ -33,9 +33,12 @@ case "$command" in
     image="crisp-openvm-build-$guest"
     docker build --platform linux/amd64 --target "$guest" -t "$image" "$CRISP/docker/openvm-build"
     mkdir -p "$out"
+    # The tree is what is built; on a pull request HEAD is a merge commit that will never exist on
+    # main, so CI also passes the commit of the branch (SOURCE_HEAD_COMMIT).
     commit="$(git -C "$CRISP" rev-parse HEAD)"
     git -C "$CRISP" archive --format=tar HEAD \
-      | docker run --rm -i --platform linux/amd64 -e SOURCE_COMMIT="$commit" "$image" \
+      | docker run --rm -i --platform linux/amd64 -e SOURCE_COMMIT="$commit" \
+          -e SOURCE_TREE="$(git -C "$CRISP" rev-parse 'HEAD^{tree}')" -e SOURCE_HEAD_COMMIT="${SOURCE_HEAD_COMMIT:-$commit}" "$image" \
       | tar -x -C "$out"
     ;;
   compare)
