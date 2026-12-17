@@ -8,7 +8,7 @@ import { connect } from './context'
 import { namedConstructorArgs, positionalConstructorArgs } from './constructor-args'
 import { assertReviewedInputs, crossCheckMainnet } from './mainnet'
 import { type AztecBridge, localAztecBridge, readCrispDeployment, readDeployment, SEPOLIA_AZTEC, storeDeployment } from './networks'
-import { receiptVerifierCode } from './receipt-code'
+import { checkReceiptVerifierCode } from './receipt-code'
 import { DRY_RUN_HINT, isMainnetRules, sendEnabled } from './safety'
 
 /** Same minimum as `CRISPProgram`: voting must last an hour, and start after the worst-case committee setup. */
@@ -23,7 +23,7 @@ const SEPOLIA_REMOTE_FINALITY_WINDOW = 10_800n
  * What the compute side needs once the root is on L1: re-ingest from proven blocks, FHE sum, OpenVM proof, Avail + VectorX
  * attestation, `publishCiphertextOutput`. `validate` requires `computeWindow >= finality window + this`.
  */
-const SEPOLIA_OUTPUT_PIPELINE_BUDGET = 3_600n
+const SEPOLIA_OUTPUT_PIPELINE_BUDGET = 86_400n
 /** The identity of the stand-in availability receipt verifier a local network gets (it checks nothing a real one would not). */
 const LOCAL_AVAIL_IMAGE_ID = '0x' + Buffer.from('CRISP_AVAIL_COVER_LOCAL').toString('hex').padEnd(64, '0')
 /** `BfvProtocol` param set indices of Interfold: insecure-64 is the dev preset, secure-8192 the production one. */
@@ -126,7 +126,7 @@ async function availabilityInputs(ethers: any, chain: string, mainnet: boolean, 
  * - `CRISP_REMOTE_FINALITY_WINDOW`: seconds Interfold's compute window must cover for the Aztec round to close and settle
  *   (`validate` reverts below it); 0 disables the check. Default: 0 on localhost, 10800 on Sepolia.
  * - `CRISP_OUTPUT_PIPELINE_BUDGET`: seconds the compute window must cover on top of that, for the compute side after the root
- *   is on L1. Default: 0 on localhost, 3600 on Sepolia.
+ *   is on L1. Default: 0 on localhost, 86400 on Sepolia.
  * - `OPENVM_AVAIL_RECEIPT_VERIFIER`, `OPENVM_AVAIL_IMAGE_ID` (must equal that verifier's `imageId()`; required on mainnet, optional elsewhere), `AVAIL_BRIDGE`,
  *   `AVAIL_VECTORX`: the availability guest's receipt verifier and the Avail bridge and VectorX a round's cover is checked against
  *   (`CRISPRemoteProgram.verify`). Required on Sepolia and mainnet; on mainnet the receipt verifier is the one `pnpm deploy:avail-verifier` deployed,
@@ -245,8 +245,6 @@ export async function deploy(): Promise<void> {
   if (kind !== 'zkpassport' && kind !== 'votes') throw new Error(`CRISP_AZTEC_KIND must be zkpassport or votes, got ${kind}`)
   if (mainnet && kind === 'votes') throw new Error('CRISPAztecVotesProgram is not deployed on mainnet (CRISP_AZTEC_KIND=votes)')
   if (mainnet) {
-    const code = await receiptVerifierCode()
-    if (code.problem) throw new Error(code.problem)
     const { passed, info } = await crossCheckMainnet(
       ethers.provider,
       (address, abi) => new ethers.Contract(address, abi, ethers.provider),
@@ -257,7 +255,7 @@ export async function deploy(): Promise<void> {
         dataAvailability,
         bridge,
         avail,
-        receiptCode: { hashAt: async (address) => code.hashOf(await ethers.provider.getCode(address)), compiledHash: code.compiledHash },
+        receiptCode: (address, pins) => checkReceiptVerifierCode(ethers.provider, address, pins),
       },
     )
     console.log(`Mainnet cross-checks passed:\n  ${passed.join('\n  ')}\nFor reference:\n  ${info.join('\n  ')}`)

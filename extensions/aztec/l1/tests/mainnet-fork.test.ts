@@ -103,16 +103,25 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     anvil = spawn('anvil', args, { stdio: ['ignore', 'ignore', 'pipe'] })
     anvil.stderr!.on('data', (chunk) => (anvilStderr = `${anvilStderr}${chunk}`.slice(-2000)))
     anvil.once('exit', (code, signal) => (anvilExit = `code ${code}, signal ${signal}: ${anvilStderr}`))
+    // Without anvil on the PATH there is no 'exit', only 'error'.
+    anvil.once('error', (error) => (anvilExit = `could not start anvil: ${error.message}`))
     provider = new JsonRpcProvider(forkUrl, undefined, { staticNetwork: true, batchMaxCount: 1 })
-    for (let attempt = 0; ; attempt++) {
-      if (anvilExit) throw new Error(`anvil exited before it was ready (${anvilExit}); is it installed, and is the fork RPC reachable?`)
-      try {
-        await provider.getBlockNumber()
-        break
-      } catch (error) {
-        if (attempt > 100) throw error
-        await new Promise((resolve) => setTimeout(resolve, 500))
+    try {
+      for (let attempt = 0; ; attempt++) {
+        if (anvilExit) throw new Error(`anvil exited before it was ready (${anvilExit}); is it installed, and is the fork RPC reachable?`)
+        try {
+          await provider.getBlockNumber()
+          break
+        } catch (error) {
+          if (attempt > 100) throw error
+          await new Promise((resolve) => setTimeout(resolve, 500))
+        }
       }
+    } catch (error) {
+      // The provider keeps retrying its connection and would keep the process alive: stop everything before failing the suite.
+      provider.destroy()
+      anvil.kill()
+      throw error
     }
     expect((await provider.getNetwork()).chainId).to.equal(1n)
     await provider.send('anvil_setBalance', [owner.address, '0x8AC7230489E80000'])
@@ -137,6 +146,7 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
   })
 
   after(function () {
+    provider?.destroy()
     anvil?.kill()
     if (outDir) rmSync(outDir, { recursive: true, force: true })
   })
@@ -162,7 +172,7 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     const dry = run('deploy-receipt-verifier')
     expect(dry.ok, dry.output).to.equal(true)
     expect(dry.output).to.contain('Cross-checks passed')
-    expect(dry.output).to.contain('compiled runtime code (immutables zeroed) hashes like the live compute verifier')
+    expect(dry.output).to.contain('The compiled constructor returns the live compute verifier code byte for byte')
     expect(dry.output).to.contain('Dry run: nothing was sent')
     expect(await provider.getTransactionCount(owner.address)).to.equal(nonce)
     expect(run('deploy-receipt-verifier', { CRISP_SEND: 'true' }).output).to.contain('CRISP_CONFIRM_CHAIN_ID=1')
@@ -192,10 +202,32 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     expect(await new Contract(impostorAddress, receiptAbi, provider).imageId()).to.equal(guest.image_id)
     const impostorVerifier = run('deploy-receipt-verifier', { OPENVM_AVAIL_RECEIPT_VERIFIER: impostorAddress })
     expect(impostorVerifier.ok).to.equal(false)
-    expect(impostorVerifier.output).to.contain('Deployed verifier: runtime code (immutables zeroed)')
+    expect(impostorVerifier.output).to.contain('Deployed verifier: runtime code equals the constructor output byte for byte')
     const impostorProgram = run('deploy', { ...SEND, OPENVM_AVAIL_RECEIPT_VERIFIER: impostorAddress })
     expect(impostorProgram.ok).to.equal(false)
-    expect(impostorProgram.output).to.contain('The availability receipt verifier runs the OpenVmReceiptVerifier code')
+    expect(impostorProgram.output).to.contain('The availability receipt verifier code equals the OpenVmReceiptVerifier constructor output')
+
+    // The crafted case: the genuine runtime code with only the Halo2 verifier address that `verify` calls replaced by a contract that
+    // does nothing (an immutable sits at two offsets, the getter's and `verify`'s; the getter's is left alone, so every getter answers
+    // right and a check that blanks the immutables, or reads the getters, sees nothing). Refused by both commands.
+    const halo2Word = readOpenVmImages().halo2_verifier.toLowerCase().slice(2).padStart(64, '0')
+    const stop = '0x00000000000000000000000000000000000057a9'
+    await provider.send('anvil_setCode', [stop, '0x00'])
+    const genuine = (await provider.getCode(address)).toLowerCase()
+    const spots = [...genuine.matchAll(new RegExp(halo2Word, 'g'))].map((match) => match.index!)
+    expect(spots, 'the Halo2 verifier address appears at two offsets').to.have.length(2)
+    const crafted = `${genuine.slice(0, spots[1])}${stop.slice(2).padStart(64, '0')}${genuine.slice(spots[1] + 64)}`
+    const craftedAddress = '0x00000000000000000000000000000000000c0de1'
+    await provider.send('anvil_setCode', [craftedAddress, crafted])
+    const craftedDeployed = new Contract(craftedAddress, receiptAbi, provider)
+    expect(await craftedDeployed.verifier()).to.equal(readOpenVmImages().halo2_verifier)
+    expect(await craftedDeployed.imageId()).to.equal(guest.image_id)
+    const craftedVerifier = run('deploy-receipt-verifier', { OPENVM_AVAIL_RECEIPT_VERIFIER: craftedAddress })
+    expect(craftedVerifier.ok).to.equal(false)
+    expect(craftedVerifier.output).to.contain('Deployed verifier: runtime code equals the constructor output byte for byte')
+    const craftedProgram = run('deploy', { ...SEND, OPENVM_AVAIL_RECEIPT_VERIFIER: craftedAddress })
+    expect(craftedProgram.ok).to.equal(false)
+    expect(craftedProgram.output).to.contain('The availability receipt verifier code equals the OpenVmReceiptVerifier constructor output')
 
     // A rerun finds it, and an address that is not guest B's verifier (here the compute guest's) is refused.
     expect(run('deploy-receipt-verifier').output).to.contain('Already deployed and correct')

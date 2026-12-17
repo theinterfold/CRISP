@@ -54,7 +54,7 @@ crisp_aztec.close_round ──ROOT──▶ Outbox ─ submitInputRoot ─▶ ve
   between the end of voting and a deliverable root (Aztec must close the round and an epoch proof
   containing it must reach the Outbox); `outputPipelineBudget` is what the compute side needs after
   the root is on L1 (re-ingest, FHE sum, OpenVM proof, DA attestation, `publishCiphertextOutput`).
-  Deploy defaults: 10800 s and 3600 s on Sepolia, 0 locally (`CRISP_REMOTE_FINALITY_WINDOW`,
+  Deploy defaults: 10800 s and 86400 s on Sepolia, 0 locally (`CRISP_REMOTE_FINALITY_WINDOW`,
   `CRISP_OUTPUT_PIPELINE_BUDGET`). The availability inputs are `OPENVM_AVAIL_RECEIPT_VERIFIER`,
   `AVAIL_BRIDGE` and `AVAIL_VECTORX` (required on Sepolia and mainnet; the local deploy records
   stand-in contracts that accept only what a test configures, so a local round with inputs needs a
@@ -177,11 +177,12 @@ sending command is signed by `PRIVATE_KEY` or `MNEMONIC` (never the public Hardh
 program owner, `CRISP_INITIAL_OWNER`. Run the
 [mainnet checklist](../contracts/README.md#mainnet-checklist) first.
 
-Load the reviewed inputs of `deploy/mainnet-inputs.json` into the shell for steps 3 and 7 to 9
-(`set -a; eval "$(jq -r 'to_entries[] | "\(.key)=\(.value)"' deploy/mainnet-inputs.json)"; set +a`),
-**again after the step-2 pin** (a shell loaded earlier still holds the empty verifier address), and
-set `MAINNET_RPC_URL`, the signer (`PRIVATE_KEY` or `MNEMONIC`) and `CRISP_INITIAL_OWNER`. A value
-that differs from the file is refused on mainnet: change the file in a reviewed commit instead.
+Only step 3 needs the reviewed inputs in the shell: load them with
+`set -a; eval "$(jq -r 'to_entries[] | "\(.key)=\(.value)"' deploy/mainnet-inputs.json)"; set +a`,
+**after the step-2 pin** (a shell loaded earlier still holds the empty verifier address). Every L1
+step needs `MAINNET_RPC_URL` and the signer (`PRIVATE_KEY` or `MNEMONIC`), step 3 also
+`CRISP_INITIAL_OWNER`. The other steps read the file themselves. A value that differs from the file
+is refused on mainnet: change the file in a reviewed commit instead.
 
 1. **Deploy the availability guest's receipt verifier** (`pnpm deploy:avail-verifier`). The receipt
    identity is bound inside `OpenVmReceiptVerifier` (`imageId` = hash of the Halo2 verifier and both
@@ -189,18 +190,24 @@ that differs from the file is refused on mainnet: change the file in a reviewed 
    deploys one from `openvm-images.json` (`guests["guest-avail"]`, image id `0x52ea…3705`) on the
    same Halo2 verifier. It checks that the Halo2 verifier has the recorded code and is the one the
    live verifier wraps, that guest B shares the compute guest's VM commitment, that the derived
-   image id equals the file's and `OPENVM_AVAIL_IMAGE_ID`, and that the compiled contract runs the
-   live verifier's code apart from its immutables; it reads all four immutables back and records the
+   image id equals the file's and `OPENVM_AVAIL_IMAGE_ID`, and that the compiled constructor, run in
+   an `eth_call` with the compute guest's pins, returns the live verifier's runtime code byte for
+   byte. After the send it reads all four immutables back, requires the deployed code to equal the
+   constructor's output for guest B's pins byte for byte (every offset of every immutable: getters
+   alone prove nothing, and blanking the immutables hides a changed `verify`), and records the
    deployment.
 2. **Pin it**: set `OPENVM_AVAIL_RECEIPT_VERIFIER` in `deploy/mainnet-inputs.json` to the printed
-   address in a reviewed commit. `deploy.ts` refuses chain id 1 while it is empty.
+   address in a reviewed commit. `deploy.ts` refuses chain id 1 while it is empty, and from then on
+   requires the pinned address to hold exactly that code.
 3. **Deploy the program** (`pnpm deploy:mainnet`). Before sending it cross-checks the Interfold and
    its owner, the Inbox, Outbox and version against the Aztec registry's canonical rollup, both
    receipt verifiers and image ids against `openvm-images.json` and each other (same Halo2 verifier
-   and VM commitment, different guests), the data-availability verifier, the Avail bridge and
-   VectorX against the reviewed pins, and the live `CRISPProgram` as a reference; it prints the
-   constructor arguments in force before the gas estimate. It only deploys: it never registers,
-   binds or renounces. Commit the `mainnet` entries of `deployed_contracts.json`.
+   and VM commitment, different guests), both verifiers' code byte for byte, the protocol ciphertext
+   verifier the Interfold has for `fhe.rs:BFV` (it must check the compute receipt verifier and image
+   id: the program's `validate` refuses a round otherwise), the data-availability verifier, the
+   Avail bridge and VectorX against the reviewed pins, and the live `CRISPProgram` as a reference;
+   it prints the constructor arguments in force before the gas estimate. It only deploys: it never
+   registers, binds or renounces. Commit the `mainnet` entries of `deployed_contracts.json`.
 4. **Deploy `crisp_aztec` on Aztec mainnet** with the L1 address, then recompute its address from
    the class id and constructor arguments
    ([order and recomputing the address](../contracts/README.md#order-and-recomputing-the-address)):

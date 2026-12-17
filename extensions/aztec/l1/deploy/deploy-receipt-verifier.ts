@@ -8,7 +8,7 @@ import { connect } from './context'
 import { MAINNET_INPUTS } from './mainnet'
 import { readCrispDeployment, readDeployment, storeDeployment } from './networks'
 import { imageIdOf, readOpenVmImages } from './openvm-images'
-import { receiptVerifierCode } from './receipt-code'
+import { checkReceiptVerifierCode } from './receipt-code'
 import { DRY_RUN_HINT, isMainnetRules, sendEnabled } from './safety'
 
 const RECORD = 'OpenVmAvailReceiptVerifier'
@@ -71,15 +71,19 @@ async function main() {
   expect('Image id derived from the pins equals openvm-images.json', derived, guest.image_id)
   expect('Image id equals OPENVM_AVAIL_IMAGE_ID of mainnet-inputs.json', guest.image_id, MAINNET_INPUTS.OPENVM_AVAIL_IMAGE_ID)
 
-  // The same source, compiler and settings as the audited compute verifier: its runtime code differs only in its immutables.
-  const code = await receiptVerifierCode()
-  if (code.problem) failed.push(code.problem)
-  else {
-    expect(
-      'The compiled runtime code (immutables zeroed) hashes like the live compute verifier',
-      code.compiledHash,
-      code.hashOf(await ethers.provider.getCode(MAINNET_INPUTS.OPENVM_RECEIPT_VERIFIER)),
-    )
+  // The compiled contract is the audited one: its constructor, run with the compute guest's pins, returns exactly the code of the
+  // live compute verifier (every byte, the immutables at all their offsets included).
+  const computeCode = await checkReceiptVerifierCode(ethers.provider, MAINNET_INPUTS.OPENVM_RECEIPT_VERIFIER, {
+    halo2Verifier: halo2,
+    appExeCommit: compute.exe_commit,
+    appVmCommit: compute.vm_commit,
+  })
+  expect('The compiled constructor returns the live compute verifier code byte for byte', computeCode.actualHash, computeCode.expectedHash)
+  const availPins = { halo2Verifier: halo2, appExeCommit: guest.exe_commit, appVmCommit: guest.vm_commit }
+  /** Pins the code at `address` against what the constructor returns for guest B's pins. */
+  const expectCode = async (what: string, address: string) => {
+    const check = await checkReceiptVerifierCode(ethers.provider, address, availPins)
+    expect(what, check.actualHash, check.expectedHash)
   }
 
   // On the fork an already deployed verifier may be named in the environment (a rehearsal rerun); on mainnet only the reviewed file counts.
@@ -98,12 +102,8 @@ async function main() {
     expect('Deployed verifier: execution commitment', await deployed.appExeCommit(), guest.exe_commit)
     expect('Deployed verifier: VM commitment', await deployed.appVmCommit(), guest.vm_commit)
     expect('Deployed verifier: image id', await deployed.imageId(), guest.image_id)
-    // The getters are not the proof: it must run the code of OpenVmReceiptVerifier, not only answer like it.
-    expect(
-      'Deployed verifier: runtime code (immutables zeroed)',
-      code.hashOf(await ethers.provider.getCode(alreadyThere)),
-      code.compiledHash,
-    )
+    // The getters are not the proof: the code must be what the constructor returns for the pins, at every offset.
+    await expectCode('Deployed verifier: runtime code equals the constructor output byte for byte', alreadyThere)
     if (failed.length > 0) throw new Error(`${alreadyThere} is not the availability guest's receipt verifier:\n  ${failed.join('\n  ')}`)
     console.log(`Already deployed and correct: OPENVM_AVAIL_RECEIPT_VERIFIER=${alreadyThere}`)
     return
@@ -130,7 +130,7 @@ async function main() {
   expect('Deployed verifier: execution commitment', await deployed.appExeCommit(), guest.exe_commit)
   expect('Deployed verifier: VM commitment', await deployed.appVmCommit(), guest.vm_commit)
   expect('Deployed verifier: image id', await deployed.imageId(), guest.image_id)
-  expect('Deployed verifier: runtime code (immutables zeroed)', code.hashOf(await ethers.provider.getCode(address)), code.compiledHash)
+  await expectCode('Deployed verifier: runtime code equals the constructor output byte for byte', address)
   if (failed.length > 0) throw new Error(`The deployed verifier ${address} reads back wrong:\n  ${failed.join('\n  ')}`)
   if (chain !== 'mainnetFork') {
     storeDeployment(chain, RECORD, {

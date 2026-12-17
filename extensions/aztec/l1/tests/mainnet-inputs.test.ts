@@ -36,7 +36,9 @@ describe('Reviewed mainnet inputs', function () {
       expect(imageIdOf(images.halo2_verifier, guest.exe_commit, guest.vm_commit)).to.equal(guest.image_id)
     }
     expect(unpinnedInputs(unpinned)).to.deep.equal(['OPENVM_AVAIL_RECEIPT_VERIFIER'])
-    expect(() => assertReviewedInputs('mainnet', unpinned)).to.throw('no reviewed value for OPENVM_AVAIL_RECEIPT_VERIFIER yet')
+    expect(() => assertReviewedInputs('mainnet', unpinned, undefined, unpinned)).to.throw(
+      'no reviewed value for OPENVM_AVAIL_RECEIPT_VERIFIER yet',
+    )
     // The fork may rehearse with stand-ins, printed as overrides.
     const lines: string[] = []
     assertReviewedInputs('mainnetFork', { ...unpinned, OPENVM_AVAIL_RECEIPT_VERIFIER: reviewed.OPENVM_AVAIL_RECEIPT_VERIFIER }, (line) =>

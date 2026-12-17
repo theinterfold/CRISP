@@ -5,35 +5,53 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
 import hre from 'hardhat'
-import { keccak256 } from 'ethers'
+import { AbiCoder, keccak256 } from 'ethers'
 
-type References = Record<string, { start: number; length: number }[]>
+/** The three constructor arguments of `OpenVmReceiptVerifier`: its identity is these and nothing else. */
+export interface ReceiptPins {
+  halo2Verifier: string
+  appExeCommit: string
+  appVmCommit: string
+}
 
-/** `code` with every immutable set to zero, so that two deployments can be compared by what they run, not by what they were built with. */
-export function withoutImmutables(code: string, references: References): string {
-  const bytes = Buffer.from(code.replace(/^0x/, ''), 'hex')
-  // Code too short to hold the immutables is not the contract at all: leave it as it is, so that it hashes differently.
-  if (Object.values(references).some((spots) => spots.some(({ start, length }) => start + length > bytes.length))) return code
-  for (const spots of Object.values(references)) for (const { start, length } of spots) bytes.fill(0, start, start + length)
-  return `0x${bytes.toString('hex')}`
+export interface CodeCheck {
+  /** The code at the address is, byte for byte, what the constructor returns for the pins. */
+  matches: boolean
+  expectedHash: string
+  actualHash: string
 }
 
 /**
- * The runtime code of the compiled `OpenVmReceiptVerifier` (the contract of the audited compute verifier: same source, compiler and
- * settings) as a hash with its four immutables zeroed, and a function that hashes the code at an address the same way. A contract
- * with the right getters but other code (one that accepts any proof) hashes differently.
+ * The runtime code the compiled `OpenVmReceiptVerifier` constructor produces for `pins`, obtained by running the creation code
+ * (with the constructor arguments) in an `eth_call`: the immutables are filled in at every offset they have, the getters' and
+ * `verify`'s alike, so nothing is masked and nothing is assumed about where they are. Needs code at the Halo2 verifier (the
+ * constructor checks), so it is run against the chain the verifier lives on.
  */
-export async function receiptVerifierCode(): Promise<{
-  /** Why the compiled artifact cannot serve as a reference, if it cannot. */
-  problem?: string
-  compiledHash: string
-  hashOf: (code: string) => string
-}> {
+export async function expectedReceiptVerifierCode(
+  provider: { call(tx: { data: string }): Promise<string> },
+  pins: ReceiptPins,
+): Promise<string> {
   const artifact = await hre.artifacts.readArtifact('OpenVmReceiptVerifier')
-  const references = (artifact as unknown as { immutableReferences?: References }).immutableReferences
-  if (!references || Object.keys(references).length !== 4) {
-    return { problem: 'The compiled OpenVmReceiptVerifier does not report its four immutables', compiledHash: '', hashOf: () => '' }
+  const args = AbiCoder.defaultAbiCoder().encode(
+    ['address', 'bytes32', 'bytes32'],
+    [pins.halo2Verifier, pins.appExeCommit, pins.appVmCommit],
+  )
+  const code = await provider.call({ data: artifact.bytecode + args.slice(2) })
+  if (code === '0x') throw new Error(`The OpenVmReceiptVerifier constructor reverts for ${JSON.stringify(pins)}`)
+  return code
+}
+
+/** Whether the code at `address` is exactly what `OpenVmReceiptVerifier` built from `pins` runs: not only that its getters answer. */
+export async function checkReceiptVerifierCode(
+  provider: { call(tx: { data: string }): Promise<string>; getCode(address: string): Promise<string> },
+  address: string,
+  pins: ReceiptPins,
+): Promise<CodeCheck> {
+  const expected = await expectedReceiptVerifierCode(provider, pins)
+  const actual = await provider.getCode(address)
+  return {
+    matches: expected.toLowerCase() === actual.toLowerCase(),
+    expectedHash: keccak256(expected),
+    actualHash: keccak256(actual),
   }
-  const hashOf = (code: string) => keccak256(withoutImmutables(code, references))
-  return { compiledHash: hashOf(artifact.deployedBytecode), hashOf }
 }
