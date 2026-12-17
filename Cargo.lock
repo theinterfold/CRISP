@@ -1702,6 +1702,7 @@ dependencies = [
  "alloy-sol-types",
  "ark-bn254 0.4.0",
  "ark-ff 0.4.2",
+ "avail-cover",
  "e3-compute-provider",
  "e3-fhe-params",
  "e3-user-program",

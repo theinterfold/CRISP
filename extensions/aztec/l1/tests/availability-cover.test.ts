@@ -32,7 +32,10 @@ type F = Fixture
 type Range = { rangeHash: string; commitment: string }
 
 const vectors = JSON.parse(readFileSync(new URL('./fixtures/message-vectors.json', import.meta.url), 'utf8'))
-const journalVectors = JSON.parse(readFileSync(new URL('./fixtures/journal-vectors.json', import.meta.url), 'utf8'))
+// The crate owns the file: the Rust test that regenerates it and this test read the same bytes.
+const journalVectors = JSON.parse(
+  readFileSync(new URL('../../../../crates/avail-cover/tests/data/journal-vectors.json', import.meta.url), 'utf8'),
+)
 const INPUT_ROOT = vectors.root.fields.inputRoot as string
 const COMMITTEE_KEY = vectors.key.fields.committeePublicKey as string
 const AVAIL_DOMAIN = ethers.id('CRISP_AVAIL_COVER_V1')
