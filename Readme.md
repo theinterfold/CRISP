@@ -264,8 +264,9 @@ Before starting the CRISP server with Avail:
    unless `MOCK_DATA_AVAILABILITY=false` keeps Avail. It does not select a compute mock: every
    network except the isolated local chain deploys the real OpenVM receipt verifier, unless
    `CRISP_UNPROVED_TEST=1` and `ALLOW_SEPOLIA_UNPROVED_COMPUTE=true` opt in to the unproved verifier
-   on Sepolia. Ciphernodes read all inputs on a chain from one data-availability source, so keep
-   Avail on a shared network. A Sepolia ciphernode with `mode: mock_http` cannot fetch the outputs and stalls
+   on Sepolia. Ciphernodes read only the aggregate output, not the inputs (the server alone reads
+   inputs), but they read it from one data-availability source, so keep Avail on a shared network.
+   A Sepolia ciphernode with `mode: mock_http` cannot fetch the outputs and stalls
    decryption. VectorX proves Avail blocks to Sepolia with a lag of about two hours, so a round result
    arrives a few hours after its input window closes.
 5. Schedule voting after the current on-chain committee setup budget. The server reads that bound

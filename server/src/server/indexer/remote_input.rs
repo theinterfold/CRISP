@@ -9,7 +9,9 @@
 
 use super::*;
 use alloy_primitives::B256;
-use crisp_remote_input::{readiness, Readiness, RemoteInput, RemoteInputSource};
+use crisp_remote_input::{
+    readiness, CensusRootPage, InputPage, Readiness, RemoteInput, RemoteInputSource,
+};
 use e3_compute_provider::{ComputeInput, FHEInputs, PublishedData};
 use e3_user_program::policy::crisp;
 use fhe::bfv::BfvParameters;
@@ -188,6 +190,7 @@ pub(super) async fn handle_e3_requested<S: DataStore>(
 pub(super) async fn handle_input_root_submitted<S: DataStore>(
     event: InputRootSubmitted,
     ctx: Arc<IndexerContext<S, ReadWrite>>,
+    availability: Arc<AvailabilityService>,
 ) -> eyre::Result<()> {
     let e3_id = event.e3Id.to_string();
     let num_inputs = u64::try_from(event.numInputs).map_err(|_| {
@@ -210,7 +213,7 @@ pub(super) async fn handle_input_root_submitted<S: DataStore>(
         },
     )
     .await?;
-    compute_if_ready(&e3_id, store).await
+    compute_if_ready(&e3_id, store, &availability).await
 }
 
 async fn record_input_root<S: DataStore>(
@@ -344,7 +347,14 @@ async fn verify_input_root(
 ///
 /// The L1 contract is the authority on the count, as in the deadline pass: starting short would
 /// tally a subset and derive a root the contract rejects.
-async fn compute_if_ready<S: DataStore>(e3_id: &str, store: SharedStore<S>) -> eyre::Result<()> {
+///
+/// A round is also held until every accepted input is posted to Avail: the result of a tally over
+/// a ciphertext that Avail does not hold cannot be checked by anyone else. The poll retries it.
+async fn compute_if_ready<S: DataStore>(
+    e3_id: &str,
+    store: SharedStore<S>,
+    availability: &AvailabilityService,
+) -> eyre::Result<()> {
     let root = submitted_root(&store, e3_id).await?;
     let mut repo = CrispE3Repository::new(store, e3_id);
     let Some(round) = repo.try_get_crisp().await? else {
@@ -356,8 +366,15 @@ async fn compute_if_ready<S: DataStore>(e3_id: &str, store: SharedStore<S>) -> e
     {
         return Ok(());
     }
-    let snapshot = repo.get_input_snapshot().await?;
     let root = root.expect("a gate that passes has a root");
+    let unposted = availability
+        .unposted_inputs(e3_id_to_u256(e3_id).map_err(report)?, root.num_inputs)
+        .map_err(report)?;
+    if unposted > 0 {
+        info!("[e3_id={e3_id}] Holding the computation: {unposted} accepted input(s) are not on Avail yet");
+        return Ok(());
+    }
+    let snapshot = repo.get_input_snapshot().await?;
     if compute_gate(Some(&root), &round.status, snapshot.ciphertexts.len())? == ComputeGate::NotYet
     {
         return Ok(());
@@ -465,12 +482,58 @@ where
     }
 }
 
+/// A source that keeps the leaf preimage of every proven input it returns, so that the finalizer
+/// knows the round's tree whatever the ingest could store.
+struct RecordingSource<'a> {
+    inner: &'a dyn RemoteInputSource,
+    availability: &'a AvailabilityService,
+}
+
+#[async_trait::async_trait]
+impl RemoteInputSource for RecordingSource<'_> {
+    async fn fetch_inputs(&self, e3_id: U256, after: Option<&str>) -> eyre::Result<InputPage> {
+        let page = self.inner.fetch_inputs(e3_id, after).await?;
+        for input in &page.inputs {
+            self.availability
+                .record_remote_leaf(input)
+                .map_err(report)?;
+        }
+        Ok(page)
+    }
+
+    async fn fetch_unproven_inputs(
+        &self,
+        e3_id: U256,
+        after: Option<&str>,
+    ) -> eyre::Result<InputPage> {
+        self.inner.fetch_unproven_inputs(e3_id, after).await
+    }
+
+    async fn census_roots(
+        &self,
+        e3_id: U256,
+        after: Option<&str>,
+        proven_only: bool,
+    ) -> eyre::Result<CensusRootPage> {
+        self.inner.census_roots(e3_id, after, proven_only).await
+    }
+
+    async fn latest_timestamp(&self) -> eyre::Result<u64> {
+        self.inner.latest_timestamp().await
+    }
+}
+
 async fn ingest_round<S: DataStore>(
     e3_id: &str,
     store: SharedStore<S>,
     availability: &AvailabilityService,
     source: &dyn RemoteInputSource,
 ) -> eyre::Result<Ingested> {
+    let source = RecordingSource {
+        inner: source,
+        availability,
+    };
+    let source = &source;
     let e3_value = e3_id_to_u256(e3_id).map_err(report)?;
     let e3 = CrispE3Repository::new(store.clone(), e3_id)
         .get_e3()
@@ -588,6 +651,10 @@ pub(super) async fn run_ingest<S: DataStore>(
                 continue;
             }
 
+            let Ok(e3_value) = e3_id_to_u256(&e3_id) else {
+                continue;
+            };
+            availability.track_remote_round(e3_value);
             match ingest_round(&e3_id, store.clone(), &availability, source.as_ref()).await {
                 Ok(Ingested {
                     stored,
@@ -613,6 +680,18 @@ pub(super) async fn run_ingest<S: DataStore>(
                         release_expired(&e3_id, clock, &availability);
                     }
                     match missing {
+                        // A post this server paid for can bring the bytes back from Avail.
+                        Some(missing)
+                            if availability
+                                .recover_staged_input(e3_value, missing.1)
+                                .await
+                                .unwrap_or(false) =>
+                        {
+                            info!(
+                                "[e3_id={e3_id}] Recovered input {} (ciphertext {}) from Avail",
+                                missing.0, missing.1
+                            );
+                        }
                         Some(missing) if reported_missing.get(&e3_id) != Some(&missing) => {
                             warn!(
                                 "[e3_id={e3_id}] Remote input {} (ciphertext {}) was accepted \
@@ -640,7 +719,7 @@ pub(super) async fn run_ingest<S: DataStore>(
             {
                 continue;
             }
-            if let Err(error) = compute_if_ready(&e3_id, store.clone()).await {
+            if let Err(error) = compute_if_ready(&e3_id, store.clone(), &availability).await {
                 error!("[e3_id={e3_id}] Could not compute the round: {error:#}");
                 last_compute.insert(e3_id, Instant::now());
             }
@@ -654,6 +733,9 @@ fn release_staged(e3_id: &str, availability: &AvailabilityService) {
     let Ok(e3_value) = e3_id_to_u256(e3_id) else {
         return;
     };
+    // The round has its output (every input was finalized for that) or can no longer get one,
+    // so nothing is left to post or finalize.
+    availability.untrack_remote_round(e3_value);
     match availability.release_remote_objects(e3_value) {
         Ok(0) => {}
         Ok(released) => info!("[e3_id={e3_id}] Released {released} staged input(s)"),

@@ -288,6 +288,31 @@ impl RemoteInputSource for AztecInputSource {
         })
     }
 
+    async fn fetch_unproven_inputs(&self, e3_id: U256, after: Option<&str>) -> Result<InputPage> {
+        let logs = self.logs(INPUT_COMMITTED_TAG, after, None).await?;
+        let mut inputs = Vec::new();
+        for (position, fields) in &logs {
+            let committed = InputCommitted::decode(fields)?;
+            if e3_id_of(self.interfold, committed.round_id) == e3_id {
+                inputs.push(RemoteInput {
+                    e3_id,
+                    index: committed.index,
+                    slot: committed.slot,
+                    commitment: committed.commitment,
+                    ciphertext_hash: committed.vote_hash,
+                    parent_index_plus_one: committed.parent_index_plus_one,
+                    cursor: position.render(),
+                });
+            }
+        }
+        Ok(InputPage {
+            inputs,
+            scanned_to: logs.last().map(|(position, _)| position.render()),
+            more: logs.len() >= PAGE_SIZE,
+            proven_timestamp: None,
+        })
+    }
+
     async fn census_roots(
         &self,
         e3_id: U256,

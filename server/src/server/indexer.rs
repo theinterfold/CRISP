@@ -1514,9 +1514,14 @@ async fn register_handlers<S: DataStore>(
         })
         .await;
     if CONFIG.is_aztec() {
+        let root_availability = Arc::clone(&availability);
         indexer
-            .add_event_handler(|event: InputRootSubmitted, ctx| {
-                remote_input::handle_input_root_submitted(event, ctx)
+            .add_event_handler(move |event: InputRootSubmitted, ctx| {
+                remote_input::handle_input_root_submitted(
+                    event,
+                    ctx,
+                    Arc::clone(&root_availability),
+                )
             })
             .await;
     } else {

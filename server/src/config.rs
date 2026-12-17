@@ -75,6 +75,11 @@ pub struct Config {
     /// Avail signer URI.
     #[serde(default)]
     pub avail_seed: Option<String>,
+    /// Further Avail signer URIs, comma-separated. Each is its own funded account, so inputs are
+    /// posted in parallel instead of one at a time through finality. `AVAIL_SEED` stays valid and
+    /// is the first signer when both are set.
+    #[serde(default)]
+    pub avail_seeds: Option<String>,
     /// Maximum bytes the service accepts for unfinished availability jobs.
     #[serde(default = "default_da_pending_bytes")]
     pub data_availability_max_pending_bytes: u64,
@@ -410,6 +415,23 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    /// The Avail signer URIs: `AVAIL_SEED` first, then each of `AVAIL_SEEDS` that differs.
+    pub fn avail_signer_seeds(&self) -> Vec<String> {
+        let mut seeds: Vec<String> = Vec::new();
+        for seed in self
+            .avail_seed
+            .iter()
+            .map(String::as_str)
+            .chain(self.avail_seeds.iter().flat_map(|list| list.split(',')))
+        {
+            let seed = seed.trim();
+            if !seed.is_empty() && !seeds.iter().any(|held| held == seed) {
+                seeds.push(seed.to_owned());
+            }
+        }
+        seeds
     }
 
     /// `AVAIL_PROOF_LEAD_SECONDS`, or the Avail finalization window when it is unset.
@@ -959,6 +981,17 @@ mod tests {
         assert_eq!(config.cron_api_key, None);
         assert_eq!(config.voting_start_buffer_seconds, 120);
         assert_eq!(config.relay_max_inputs_per_slot, 3);
+    }
+
+    #[test]
+    fn avail_signers_keep_the_single_seed_first_and_skip_repeats() {
+        let seeds = |value: serde_json::Value| config_with(value).avail_signer_seeds();
+        assert_eq!(seeds(serde_json::json!({})), Vec::<String>::new());
+        assert_eq!(seeds(serde_json::json!({"avail_seed": "//A"})), ["//A"]);
+        assert_eq!(
+            seeds(serde_json::json!({"avail_seed": "//A", "avail_seeds": " //B, //A,,//C "})),
+            ["//A", "//B", "//C"]
+        );
     }
 
     fn config_with(program: serde_json::Value) -> Config {

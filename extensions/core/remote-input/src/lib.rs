@@ -102,6 +102,19 @@ pub trait RemoteInputSource: Send + Sync {
         proven_only: bool,
     ) -> eyre::Result<CensusRootPage>;
 
+    /// The inputs of `e3_id` accepted after `after`, read through the newest block rather than
+    /// the newest proven one. Those blocks can still be dropped and replaced, so a position taken
+    /// from such a page must NOT be kept as a resume point of `fetch_inputs`. It is for work that
+    /// tolerates a dropped input, such as paying to publish a ciphertext early. A source that cannot
+    /// read them returns an empty page.
+    async fn fetch_unproven_inputs(
+        &self,
+        _e3_id: U256,
+        _after: Option<&str>,
+    ) -> eyre::Result<InputPage> {
+        Ok(InputPage::default())
+    }
+
     /// The timestamp of the newest remote block, in the clock the remote contract compares an
     /// attestation's `expiresAt` against.
     async fn latest_timestamp(&self) -> eyre::Result<u64>;

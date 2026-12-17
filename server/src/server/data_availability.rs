@@ -44,10 +44,13 @@ use tracing::{info, warn};
 
 mod output_upload;
 mod remote_input;
+mod remote_posting;
+mod remote_tree;
 mod staging_pass;
 use output_upload::{OutputUploader, UploadRetries};
 pub use remote_input::RemoteInputRequest;
 use remote_input::RemoteInputs;
+use remote_posting::RemotePosting;
 
 const JOB_POLL_INTERVAL: Duration = Duration::from_secs(30);
 // An Avail submission can use 20 seconds to connect, 30 seconds to submit, 300 seconds to
@@ -795,6 +798,8 @@ pub struct AvailabilityService {
     fee_ledger: FeeLedger,
     /// Set when this instance serves a remote program.
     remote: Option<RemoteInputs>,
+    /// Avail posting of a remote program's inputs (`remote_posting`).
+    remote_posting: Option<Arc<RemotePosting>>,
     input_duration_seconds: u64,
     proof_lead_seconds: u64,
     max_pending_bytes: u64,
@@ -828,25 +833,48 @@ impl Drop for ActiveJobGuard<'_> {
 
 impl AvailabilityService {
     pub fn new(db: &Db, config: &Config) -> anyhow::Result<Self> {
+        // One publisher per signer. The first is the governance path's; a remote program posts
+        // through all of them.
+        let mut signers: Vec<Arc<AvailPublisher>> = Vec::new();
+        let mut avail_reader: Option<Arc<dyn DataAvailabilityReader>> = None;
         let backend = match config.data_availability_mode().as_str() {
             "mock" => Backend::Mock,
             "avail" => {
                 let rpc_url = required(config.avail_rpc_url.as_deref(), "AVAIL_RPC_URL")?;
-                Backend::Avail {
-                    publisher: Arc::new(AvailPublisher::new(
+                let seeds = config.avail_signer_seeds();
+                anyhow::ensure!(!seeds.is_empty(), "AVAIL_SEED or AVAIL_SEEDS is required");
+                for seed in &seeds {
+                    signers.push(Arc::new(AvailPublisher::new(
                         rpc_url,
                         required(config.avail_app_id, "AVAIL_APP_ID")?,
-                        required(config.avail_seed.as_deref(), "AVAIL_SEED")?,
+                        seed,
                         required(
                             config.avail_bridge_api_url.as_deref(),
                             "AVAIL_BRIDGE_API_URL",
                         )?,
                         config.chain_id,
-                    )?),
-                    reader: Arc::new(AvailReader::new(rpc_url)?),
+                    )?));
+                }
+                let reader = Arc::new(AvailReader::new(rpc_url)?);
+                avail_reader = Some(Arc::clone(&reader) as Arc<dyn DataAvailabilityReader>);
+                Backend::Avail {
+                    publisher: Arc::clone(&signers[0]),
+                    reader,
                 }
             }
             other => anyhow::bail!("unsupported DATA_AVAILABILITY_MODE '{other}'"),
+        };
+        let remote_posting = if config.is_aztec() {
+            Some(Arc::new(RemotePosting::new(
+                db,
+                signers
+                    .iter()
+                    .map(|signer| Arc::clone(signer) as Arc<dyn DataAvailabilityPublisher>)
+                    .collect(),
+                avail_reader,
+            )?))
+        } else {
+            None
         };
         let relayed_inputs = db.open_tree("data-availability-relayed-inputs")?;
         let remote_objects = db.open_tree("data-availability-remote-objects")?;
@@ -887,6 +915,7 @@ impl AvailabilityService {
                 staging_tags: db.open_tree("data-availability-staging-tags")?,
                 fee_ledger: FeeLedger::open(db)?,
                 remote: RemoteInputs::from_config(config)?,
+                remote_posting,
                 input_duration_seconds: config.e3_duration,
                 proof_lead_seconds: config.avail_proof_lead(),
                 max_pending_bytes: config.data_availability_max_pending_bytes,
@@ -1701,7 +1730,14 @@ impl AvailabilityService {
                 tokio::time::sleep(JOB_POLL_INTERVAL).await;
             }
         };
-        tokio::join!(jobs, uploads);
+        // Only a remote program has inputs to post. Posting waits for Avail finality, so it has a
+        // loop of its own.
+        let remote_posting = async {
+            if self.remote_posting.is_some() {
+                self.run_remote_posting().await;
+            }
+        };
+        tokio::join!(jobs, uploads, remote_posting);
         Ok(())
     }
 
@@ -2827,6 +2863,7 @@ mod tests {
             staging_tags: db.open_tree("staging-tags").unwrap(),
             fee_ledger: FeeLedger::open(db).unwrap(),
             remote: None,
+            remote_posting: None,
             input_duration_seconds: 0,
             proof_lead_seconds: 0,
             max_pending_bytes,

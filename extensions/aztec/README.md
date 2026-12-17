@@ -46,6 +46,11 @@ See `contracts/README.md` for the entry points and the nationality commitment.
   can register twice.
 - **Availability.** Ciphertexts stay off-chain: the server stages them against a **staging pass** and signs an `InputAvailability`
   attestation that `cast` verifies, as on L1.
+- **Posting to Avail.** With `DATA_AVAILABILITY_MODE=avail` the server posts the ciphertext of every input the Aztec contract
+  accepted to Avail (`submit_data`, content hash `keccak256(ct)`, the hash in the input's `INPUT_COMMITTED` log) and keeps the
+  coordinates and the VectorX bridge proof of each post. Staged ciphertexts that were never cast are never posted. The server
+  holds the computation of a round until every accepted input is posted (`numInputs` from the root on L1 is the count it waits
+  for). Posting is idempotent across restarts; see the risks below.
 - **Finality.** The ROOT message is consumable on L1 only after the Aztec epoch proof; deployments set `remoteFinalityWindow`.
 
 ## Server
@@ -183,6 +188,15 @@ is built with `INTERFOLD_ADDRESS` and maps each log's 96-bit `round_id` to the f
   naming one node you operate, or sticky routing to one, and after checking on it that `node_getPublicLogsByTags` with
   `toBlock = proven + 1` returns the logs through the proven tip (`node_getChainTips`), also while the node syncs. Off, staged bytes
   stay until their round ends and `STAGING_ROUND_SHARE_PERCENT` bounds what one round can hold.
+- **Avail posting costs and limits.** One signer posts one ciphertext at a time and waits for Avail finality, so a round needs a
+  pool (`AVAIL_SEEDS`, plus `AVAIL_SEED`) sized to its leaves; every post is paid from those accounts, including masks and
+  superseded re-votes, because they are leaves too. Posting starts from `INPUT_COMMITTED` logs in blocks that are not proven yet,
+  so an input in a block that is later dropped is paid for and unused. A post is recorded as an intent before it is sent and as
+  coordinates right after, keyed by content hash. A crash between Avail accepting a call and the coordinates reaching the
+  database can pay for one ciphertext twice, and a post that errors after Avail accepted it is retried. A server that lacks the
+  bytes of an accepted input (another server's attestation made it) cannot post it, and the round is then held. The mock backend
+  posts nothing and holds nothing back. Posting is not an L1 check: whether the program refuses a tally without it is decided
+  by the program, not by this server.
 - **One signer.** The attestation key is the server's `PRIVATE_KEY`. Rotating it requires a new Aztec deployment, and two servers
   cannot both serve one Aztec round.
 - **Chain clocks.** `expires_at` is compared with the Aztec block time, which lags the wall clock on an idle chain; the server uses
