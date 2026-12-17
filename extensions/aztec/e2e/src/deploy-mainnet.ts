@@ -26,6 +26,11 @@
 // yet, and the contract class of the artifact equal to the one the apps vendor. The mainnet-only values cannot be overridden by a flag. What a program does
 // not answer on L1 fails there too, unless it is named in `--waive-l1-program-checks`; the confirmation prompt lists what was waived.
 //
+// On the mainnet the deployment's own values (the availability signer, the validity period, the verification-key hashes, the contract classes, the salt, the deployer,
+// the FPC admin, ticket signer and policy, and the addresses they give) come from `mainnet-inputs.json`, a reviewed file: a flag or variable that differs from it is
+// refused ("change the file in a reviewed commit"), one that equals it is a cross-check. The L1 program and the two expected addresses are empty until the L1 deployment
+// exists; a mainnet dry run takes the program from `--l1-program`, a send needs all three pinned.
+//
 // Inputs are flags or the environment variables named in `OPTIONS`. Imports go to the SDK's source, not its build.
 
 import { execFileSync } from 'node:child_process'
@@ -119,6 +124,40 @@ export const MAINNET = {
   maxValiditySeconds: 7n * 24n * 3600n,
 } as const
 
+/** `mainnet-inputs.json`: what this deployment is made of. `''` is a value that does not exist yet (see the header). */
+type MainnetInputs = {
+  deployer: string
+  crispAztec: {
+    l1Program: string
+    expectedAddress: string
+    classId: string
+    salt: string
+    zkpassportValiditySeconds: string
+    availabilitySignerAddress: string
+    availabilitySignerPublicKey: string
+    vkHashes: { preset: string; encryption: string; crisp: string }
+    zkpassportDomain: string
+    zkpassportRegistry: string
+    zkpassportCircuitsVersion: string
+    interfold: string
+  }
+  crispFpc: {
+    expectedAddress: string
+    classId: string
+    salt: string
+    admin: string
+    ticketSignerAddress: string
+    ticketSignerPublicKey: string
+    maxL2Gas: string
+    maxDaGas: string
+    maxFeePerL2Gas: string
+    maxFeePerDaGas: string
+    maxPriorityFeePerL2Gas: string
+    maxPriorityFeePerDaGas: string
+  }
+}
+const INPUTS = JSON.parse(readFileSync(join(E2E_DIR, 'mainnet-inputs.json'), 'utf8')) as MainnetInputs
+
 /** `CrispFpc`'s documented policy caps (`contracts/crisp_fpc/README.md`, "Sizing"); on the mainnet the gas caps are exactly these. */
 const FPC_GAS_CAPS = FPC_POLICY_CAPS
 
@@ -185,6 +224,7 @@ const { values: flags, positionals } = parseArgs({
     ...Object.fromEntries(Object.keys(OPTIONS).map((name) => [name, { type: 'string' as const }])),
     send: { type: 'boolean' },
     'allow-mock-documents': { type: 'boolean' },
+    'waive-server-check': { type: 'boolean' },
     mint: { type: 'boolean' },
     force: { type: 'boolean' },
   },
@@ -200,6 +240,26 @@ const required = (name: keyof typeof OPTIONS): string => {
   return value
 }
 const send = flags.send === true
+
+/**
+ * The value of `name` on the mainnet: the reviewed one from `mainnet-inputs.json`. A flag or variable may repeat it (a cross-check) but not change it.
+ * `pin === ''` is not pinned yet: the flag decides (undefined when there is none). Off the mainnet the file is not used.
+ */
+const reviewed = (
+  mainnetChain: boolean,
+  name: keyof typeof OPTIONS,
+  pin: string,
+  same: (a: string, b: string) => boolean = (a, b) => a.toLowerCase() === b.toLowerCase(),
+) => {
+  const given = option(name)
+  if (!mainnetChain || pin === '') return given
+  if (given !== undefined && !same(given, pin))
+    throw new Error(
+      `--${name} (${given}) is not the reviewed value in mainnet-inputs.json (${pin}); change the file in a reviewed commit instead`,
+    )
+  return pin
+}
+const sameNumber = (a: string, b: string) => BigInt(a) === BigInt(b)
 
 // -------------------------------------------------------------------------------------------------------------------------------
 // Checks
@@ -384,7 +444,7 @@ const usedWaivers: string[] = []
 const confirmSend = async (phrase: string, network: Network, l1Chain = network.l1ChainId) => {
   if (!send) return
   if (l1Chain !== MAINNET.l1ChainId) return
-  if (usedWaivers.length > 0) console.log(`WAIVED L1 program checks: ${usedWaivers.join(', ')}`)
+  if (usedWaivers.length > 0) console.log(`WAIVED checks: ${usedWaivers.join(', ')}`)
   const given = option('confirm')
   if (given !== undefined) {
     if (given !== phrase) throw new Error(`--confirm does not match: expected "${phrase}"`)
@@ -840,11 +900,14 @@ const vendoredMainnetConstants = () => {
   return { registry, version: version ? Number(version) : undefined }
 }
 
-const publicKeyOf = async (): Promise<{ key: Hex; signer?: Address; chainId?: number; program?: Address; source: string }> => {
+const publicKeyOf = async (
+  pinned?: string,
+): Promise<{ key: Hex; signer?: Address; chainId?: number; program?: Address; source: string }> => {
   const given = option('signer-public-key')
   const serverUrl = option('server-url')
   if (given && serverUrl) throw new Error('Give the availability signer public key or the CRISP server URL, not both')
   if (given) return { key: given as Hex, source: 'flag' }
+  if (!serverUrl && pinned) return { key: pinned as Hex, source: 'mainnet-inputs.json' }
   if (!serverUrl)
     throw new Error(
       '--signer-public-key or --server-url is required (the availability signer: the CRISP server PRIVATE_KEY, as GET /voting/remote-input/config reports it)',
@@ -890,12 +953,27 @@ const buildCrispParams = async (
   if (preset !== 'insecure-64' && preset !== 'secure-8192') throw new Error('--preset is insecure-64 or secure-8192')
 
   const interfold = getAddress(network.mainnet ? (option('interfold') ?? MAINNET.interfold) : required('interfold'))
-  const { key, signer, chainId, program, source } = await publicKeyOf()
+  const pins = INPUTS.crispAztec
+  const { key, signer, chainId, program, source } = await publicKeyOf(network.mainnet ? pins.availabilitySignerPublicKey : undefined)
   const signerPublicKey = normalizePublicKey(key)
-  const validity = option('validity-seconds')
+  if (network.mainnet)
+    check(
+      signerPublicKey === normalizePublicKey(pins.availabilitySignerPublicKey as Hex),
+      'the availability signer is the reviewed one (mainnet-inputs.json)',
+      publicKeyToAddress(`0x04${signerPublicKey.slice(2)}`),
+    )
+  // The server signs the attestations the contract checks: before a send on the mainnet the running server must say it is that signer, on this chain and program.
+  if (network.mainnet && send && !option('server-url')) {
+    if (flags['waive-server-check'] !== true)
+      throw new Error(
+        'A mainnet send needs --server-url <CRISP server>: its GET /voting/remote-input/config must report the pinned availability signer. --waive-server-check sends without that check (the prompt lists it).',
+      )
+    usedWaivers.push('server-signer-check')
+  }
+  const validity = reviewed(network.mainnet, 'validity-seconds', pins.zkpassportValiditySeconds, sameNumber)
   if (network.mainnet && validity === undefined)
     throw new Error(
-      '--validity-seconds is required on the mainnet: it is immutable and the server FEE_ZKPASSPORT_VALIDITY_SECONDS must equal it',
+      'mainnet-inputs.json has no zkpassportValiditySeconds: it is immutable and the server FEE_ZKPASSPORT_VALIDITY_SECONDS must equal it',
     )
 
   const domain = network.mainnet ? MAINNET.zkpassportDomain : (option('zkpassport-domain') ?? ZKPASSPORT_DOMAIN)
@@ -962,6 +1040,73 @@ const buildCrispParams = async (
   return { params, vkSource, domain }
 }
 
+/** The reviewed file must agree with itself and with the protocol facts in this file; a hand edit that breaks one fails before anything else runs. */
+const checkInputsFile = () => {
+  const c = INPUTS.crispAztec
+  const f = INPUTS.crispFpc
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+  const signerAddress = (key: string) => publicKeyToAddress(`0x04${normalizePublicKey(key as Hex).slice(2)}`)
+  check(same(c.interfold, MAINNET.interfold), 'mainnet-inputs.json: the Interfold is the mainnet one', c.interfold)
+  check(
+    same(c.zkpassportRegistry, MAINNET.registry),
+    'mainnet-inputs.json: the registry is the ZKPassport mainnet registry',
+    c.zkpassportRegistry,
+  )
+  check(c.zkpassportDomain === MAINNET.zkpassportDomain, 'mainnet-inputs.json: the ZKPassport domain', c.zkpassportDomain)
+  check(c.zkpassportCircuitsVersion === MAINNET.circuitsVersion, 'mainnet-inputs.json: the circuits version', c.zkpassportCircuitsVersion)
+  check(
+    c.vkHashes.preset === MAINNET.preset,
+    'mainnet-inputs.json: the verification-key hashes are those of secure-8192',
+    c.vkHashes.preset,
+  )
+  check(
+    getAddress(signerAddress(c.availabilitySignerPublicKey)) === getAddress(c.availabilitySignerAddress),
+    'mainnet-inputs.json: the availability signer address is that of its public key',
+    c.availabilitySignerAddress,
+  )
+  check(
+    getAddress(signerAddress(f.ticketSignerPublicKey)) === getAddress(f.ticketSignerAddress),
+    'mainnet-inputs.json: the ticket signer address is that of its public key',
+    f.ticketSignerAddress,
+  )
+  check(
+    c.availabilitySignerPublicKey.toLowerCase() !== f.ticketSignerPublicKey.toLowerCase(),
+    'the availability signer and the fee ticket signer are different keys',
+  )
+  check(
+    BigInt(f.maxL2Gas) === BigInt(FPC_GAS_CAPS.l2Gas) && BigInt(f.maxDaGas) === BigInt(FPC_GAS_CAPS.daGas),
+    'mainnet-inputs.json: the policy gas caps are the documented ones',
+    `${f.maxL2Gas} L2, ${f.maxDaGas} DA`,
+  )
+}
+
+const checkDeployer = (deployer: AztecAddress) =>
+  check(
+    deployer.toString().toLowerCase() === INPUTS.deployer.toLowerCase(),
+    'the deployer is the reviewed one (mainnet-inputs.json)',
+    deployer.toString(),
+  )
+
+/**
+ * The address a deployment will have, against the reviewed one. An empty pin (the L1 program does not exist yet) is a warning in a dry run, and stops a send:
+ * the address is what the L1 program is wired to and what the apps and the server are configured with.
+ */
+const checkPinnedAddress = (what: string, address: AztecAddress, pin: string, l1ProgramPin?: string) => {
+  if (pin === '' || l1ProgramPin === '') {
+    if (send)
+      throw new Error(
+        `mainnet-inputs.json has no reviewed ${pin === '' ? `${what} address` : 'L1 program'} yet: pin it (with the address this dry run prints) in a reviewed commit before the send`,
+      )
+    warn(`the ${what} address is not pinned in mainnet-inputs.json`, 'a send needs it (and the L1 program) pinned in a reviewed commit')
+    return
+  }
+  check(
+    address.toString().toLowerCase() === pin.toLowerCase(),
+    `the ${what} address is the reviewed one (mainnet-inputs.json)`,
+    address.toString(),
+  )
+}
+
 const crispMainnetChecks = async (network: Network, params: DeployParams, l1Program: Address, vkSource: string, domain: string) => {
   const vendored = vendoredMainnetConstants()
   check(
@@ -1024,8 +1169,8 @@ const crispMainnetChecks = async (network: Network, params: DeployParams, l1Prog
   )
 
   check(
-    `0x${params.encryptionVkHash.toString(16).padStart(64, '0')}` === MAINNET.vkHashes.encryption &&
-      `0x${params.crispVkHash.toString(16).padStart(64, '0')}` === MAINNET.vkHashes.crisp,
+    `0x${params.encryptionVkHash.toString(16).padStart(64, '0')}` === INPUTS.crispAztec.vkHashes.encryption.toLowerCase() &&
+      `0x${params.crispVkHash.toString(16).padStart(64, '0')}` === INPUTS.crispAztec.vkHashes.crisp.toLowerCase(),
     `the verification-key hashes are the documented secure-8192 ones (${vkSource})`,
     `${toHex(params.encryptionVkHash, { size: 32 })}, ${toHex(params.crispVkHash, { size: 32 })}`,
   )
@@ -1290,7 +1435,9 @@ const commands: Record<string, () => Promise<void>> = {
     const network = await connectNetwork()
     if (send) lockState(network)
     const state = loadState(network)
-    const l1Program = getAddress(required('l1-program'))
+    const pinnedProgram = reviewed(network.mainnet, 'l1-program', INPUTS.crispAztec.l1Program)
+    const l1Program = getAddress(pinnedProgram ?? required('l1-program'))
+    if (network.mainnet) checkInputsFile()
     note(
       'network',
       `L1 chain ${network.l1ChainId}, rollup version ${network.rollupVersion}, node ${network.nodeVersion}${network.mainnet ? ' (Aztec mainnet)' : ''}`,
@@ -1309,18 +1456,22 @@ const commands: Record<string, () => Promise<void>> = {
 
     const session = await connect(network, state, send)
     try {
-      const deploy = crispAztecDeployMethod(session, params, { salt: new Fr(BigInt(option('salt') ?? 0)) })
+      if (network.mainnet) checkDeployer(session.address)
+      const salt = reviewed(network.mainnet, 'salt', INPUTS.crispAztec.salt, sameNumber)
+      const deploy = crispAztecDeployMethod(session, params, { salt: new Fr(BigInt(salt ?? 0)) })
       const instance = await deploy.getInstance()
       const classId = (await getContractClassFromArtifact(CrispAztecContractArtifact)).id.toString()
-      const expectedClass = option('expect-class-id') ?? MAINNET.crispAztecClassId
+      const expectedClass = reviewed(network.mainnet, 'expect-class-id', INPUTS.crispAztec.classId) ?? INPUTS.crispAztec.classId
       const sameClass = classId.toLowerCase() === expectedClass.toLowerCase()
       check(
         sameClass || (!network.mainnet && option('expect-class-id') === undefined),
         'the contract class is the expected one',
-        `${classId}${sameClass ? '' : network.mainnet ? ` (expected ${expectedClass}; --expect-class-id names a deliberate new class, and the apps' vendored artifact must then be swapped)` : ' (not the mainnet class: fine here)'}`,
+        `${classId}${sameClass ? '' : network.mainnet ? ` (expected ${expectedClass}; a new class is a reviewed change of mainnet-inputs.json, and the apps' vendored artifact must then be swapped)` : ' (not the mainnet class: fine here)'}`,
       )
       check(instance.currentContractClassId.toString() === classId, 'the instance is of that class')
       note('expected CrispAztec address', instance.address.toString())
+      if (network.mainnet)
+        checkPinnedAddress('CrispAztec', instance.address, INPUTS.crispAztec.expectedAddress, INPUTS.crispAztec.l1Program)
       note('salt / deployer', `${instance.salt.toString()} / ${session.address.toString()}`)
       note('L1 program', l1Program)
       note(
@@ -1372,14 +1523,22 @@ const commands: Record<string, () => Promise<void>> = {
       'network',
       `L1 chain ${network.l1ChainId}, rollup version ${network.rollupVersion}, node ${network.nodeVersion}${network.mainnet ? ' (Aztec mainnet)' : ''}`,
     )
-    const admin = parseAztecAddress(required('admin'), '--admin')
-    const signerKey = normalizePublicKey(required('ticket-signer-public-key') as Hex)
+    const fp = INPUTS.crispFpc
+    if (network.mainnet) checkInputsFile()
+    const admin = parseAztecAddress(reviewed(network.mainnet, 'admin', fp.admin) ?? required('admin'), '--admin')
+    const signerKey = normalizePublicKey(
+      (reviewed(network.mainnet, 'ticket-signer-public-key', fp.ticketSignerPublicKey) ?? required('ticket-signer-public-key')) as Hex,
+    )
     const min = await network.node.getCurrentMinFees()
-    const env = (name: 'max-fee-per-l2-gas' | 'max-fee-per-da-gas', fallback: bigint) => BigInt(option(name) ?? fallback)
+    const env = (name: 'max-fee-per-l2-gas' | 'max-fee-per-da-gas', fallback: bigint) => {
+      const pin = name === 'max-fee-per-l2-gas' ? fp.maxFeePerL2Gas : fp.maxFeePerDaGas
+      return BigInt(reviewed(network.mainnet, name, pin, sameNumber) ?? fallback)
+    }
     const policy = {
       ...policySignerHalves(signerKey),
-      max_l2_gas: FPC_GAS_CAPS.l2Gas,
-      max_da_gas: FPC_GAS_CAPS.daGas,
+      max_l2_gas: network.mainnet ? Number(fp.maxL2Gas) : FPC_GAS_CAPS.l2Gas,
+      max_da_gas: network.mainnet ? Number(fp.maxDaGas) : FPC_GAS_CAPS.daGas,
+      // (mainnet: the priorities are pinned at 0 in mainnet-inputs.json and checked below)
       max_fee_per_l2_gas: env('max-fee-per-l2-gas', BigInt(min.feePerL2Gas) * 3n),
       max_fee_per_da_gas: env('max-fee-per-da-gas', BigInt(min.feePerDaGas) * 3n + 1_000_000_000n),
       max_priority_fee_per_l2_gas: 0n,
@@ -1395,9 +1554,14 @@ const commands: Record<string, () => Promise<void>> = {
     try {
       check(!admin.equals(session.address), 'the admin is not the deployer account', admin.toString())
       check(!admin.isZero(), 'the admin is set')
-      note('admin', `${admin.toString()} (cannot be verified on chain: a multisig account created offline is not deployed)`)
+      note('admin', `${admin.toString()} (an account whose keys are held elsewhere: nothing on chain proves the address is that account)`)
       if (network.mainnet)
         check(!isDevKeyAddress(publicKeyToAddress(`0x04${signerKey.slice(2)}`)), 'the ticket signer is not a well-known development key')
+      if (network.mainnet)
+        check(
+          fp.maxPriorityFeePerL2Gas === '0' && fp.maxPriorityFeePerDaGas === '0',
+          'the policy has no priority fee (mainnet-inputs.json)',
+        )
       note(
         'ticket signer',
         `${publicKeyToAddress(`0x04${signerKey.slice(2)}`)} (the address of the CRISP server FEE_TICKET_KEY; its private key must exist only there)`,
@@ -1418,24 +1582,27 @@ const commands: Record<string, () => Promise<void>> = {
         `${policy.max_fee_per_da_gas} vs price ${min.feePerDaGas}`,
       )
 
+      if (network.mainnet) checkDeployer(session.address)
+      const salt = reviewed(network.mainnet, 'salt', fp.salt, sameNumber)
       const deploy = CrispFpcContract.deploy(session.wallet, admin, policy, {
         deployer: session.address,
-        salt: new Fr(BigInt(option('salt') ?? 0)),
+        salt: new Fr(BigInt(salt ?? 0)),
       })
       const instance = await deploy.getInstance()
       const classId = (await getContractClassFromArtifact(CrispFpcContractArtifact)).id.toString()
       note('CrispFpc class', classId)
-      const expected = option('expect-class-id')
+      const expected = reviewed(network.mainnet, 'expect-class-id', fp.classId)
       if (expected)
         check(classId.toLowerCase() === expected.toLowerCase(), 'the class is the expected one', `${classId}, expected ${expected}`)
       else if (network.mainnet)
         check(
           false,
           'the class is pinned',
-          '--expect-class-id is required on the mainnet: the artifact is a local build, pass the class id of the reviewed one',
+          'mainnet-inputs.json has no reviewed class id for CrispFpc: the artifact is a local build, pin the class id of the reviewed one',
         )
       else note('compare the class with the one of the reviewed build', '(--expect-class-id)')
       note('expected CrispFpc address', instance.address.toString())
+      if (network.mainnet) checkPinnedAddress('CrispFpc', instance.address, fp.expectedAddress)
       const existing = await network.node.getContract(instance.address)
       check(existing === undefined, 'nothing is deployed at that address yet', existing ? 'already deployed' : '')
 

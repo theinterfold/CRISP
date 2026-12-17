@@ -1,0 +1,35 @@
+{
+  "deployer": "0x0cbbe0d9ca9ad10c4153d6acce3ccdd021f165fbb2f680bf4dd6368a2dded6c0",
+  "crispAztec": {
+    "l1Program": "",
+    "expectedAddress": "",
+    "classId": "0x167b53970c14303deabbbc1ebaee6bf271ba44d1aa967574a9953f314a3a7d3d",
+    "salt": "0",
+    "zkpassportValiditySeconds": "604800",
+    "availabilitySignerAddress": "0x1b97236cd22a6004e16FF0cCc345D531afb2B8b2",
+    "availabilitySignerPublicKey": "0x7a13ad823b9fe2d3dbc6d5f02c8a57c01189c36a8e74340f5a3b88b1c458b824acd97fecc89fcb904e7b98ed114592258c33b1a6bc8e9e453c041e6f3210d15e",
+    "vkHashes": {
+      "preset": "secure-8192",
+      "encryption": "0x2d3310e93b6dbb75dce12dea382f47cac8b552cd26fe060390495c173bfeb28a",
+      "crisp": "0x057ee1af2d57713a105f42ae78b645861ee996ff505fbfea8671407b4dce11d7"
+    },
+    "zkpassportDomain": "poll.theinterfold.com",
+    "zkpassportRegistry": "0x1478d06759c62f151751aa08e2ce8950dd49e9891c40b9a93774a4686000e8fc",
+    "zkpassportCircuitsVersion": "0.23.0",
+    "interfold": "0x28cF63B459e6218C69EA97ea7D90541cf648c715"
+  },
+  "crispFpc": {
+    "expectedAddress": "0x074b12622a7477fcf1538d949140d67bfa9b44a8b6473300f303bfc7df1a68b0",
+    "classId": "0x27eaa881fac8b4c2e930ff1f629bb60717db88f81ce7430a8889c3c7e0473930",
+    "salt": "0",
+    "admin": "0x031099fdd28ffc8aa4161b7d7741f75728774686965b0cfd89683ceb25e6597f",
+    "ticketSignerAddress": "0x032d89557947772845F00A9B2b73f988Bc6fe082",
+    "ticketSignerPublicKey": "0xf33780e493a20572acd701c3650ba6c9e55d800416371fc224b3c78974eb7fd34c17ea20a9c2ad928ce4a50646bfe0ae3cfd4e291da2ee3296a5fe8fde11235f",
+    "maxL2Gas": "6500000",
+    "maxDaGas": "2560",
+    "maxFeePerL2Gas": "10300000000000",
+    "maxFeePerDaGas": "1000000000",
+    "maxPriorityFeePerL2Gas": "0",
+    "maxPriorityFeePerDaGas": "0"
+  }
+}

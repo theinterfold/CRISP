@@ -193,10 +193,17 @@ tool that sends to the Aztec mainnet. Everything that sends is a dry run unless 
 confirmation it prints (`--confirm "<phrase>"` when there is no terminal). On a node of L1 chain 1 `crisp` asserts the checklist above before it
 sends anything: mock documents off, the registry, circuits 0.23.0, the secure-8192 hashes (derived with `pnpm base-vk-hashes secure-8192` and compared with the table
 above), the `poll.theinterfold.com` domain hash, the separators of `(1, <L1 program>)`, the Interfold, an L1 program that has code, no `l2Program` and this rollup's Inbox,
-Outbox and version, and the contract class equal to the vendored one (`--expect-class-id` for a deliberate new class). It prints the expected address (fixed by the
+Outbox and version, and the contract class equal to the vendored one. It prints the expected address (fixed by the
 `--salt`, default 0, and the deployer) and checks the deployed one against it. The confirmation phrase names that address. On the mainnet an L1 program read that does not
 answer fails the check unless it is named in `--waive-l1-program-checks=<list>` (for a program of another shape); the prompt lists what was waived. A `--server-url`
-must serve chain 1 and the given L1 program, and the availability and ticket signers must not be well-known development keys. `fpc` needs `--expect-class-id` on the mainnet.
+must serve chain 1 and the given L1 program, and the availability and ticket signers must not be well-known development keys. 
+
+On the mainnet the deployment's own values are not flags but the reviewed file [`e2e/mainnet-inputs.json`](../e2e/mainnet-inputs.json): the deployer, the availability signer (public key and
+address), the validity period (the server's `FEE_ZKPASSPORT_VALIDITY_SECONDS`; its default is the same 604,800), the verification-key hashes, the contract class ids, the salt, the FPC admin, the
+ticket signer and the policy (gas caps, fee caps, priorities), and the addresses these give. A flag or variable that differs from the file is refused ("change the file in a reviewed commit");
+one that equals it is a cross-check. A mainnet `--send` also needs `--server-url`: the running CRISP server's `GET /voting/remote-input/config` must report the pinned availability signer (its `PRIVATE_KEY`), L1 chain 1 and the given L1 program (`--waive-server-check` sends without it, and the prompt lists that). The driver also checks the file against itself (a signer address is the one of its public
+key) and against the node, the vendored verifier and the derived hashes. `l1Program` and the two `expectedAddress` pins are empty until the L1 program is deployed: a mainnet dry run takes the program
+from `--l1-program` and prints the address to pin, and a send refuses until all three are pinned in a reviewed commit. A new class or a moved fee cap is the same kind of change.
 
 1. `init` makes the deployer account (a state file under `e2e/.work/`; back it up) and prints its address. There is no SponsoredFPC on the mainnet.
 2. Fund it with Fee Juice: `bridge <amount>` (an L1 key holding the fee asset: `L1_PRIVATE_KEY`, `L1_RPC_URL`; an L1 transaction, so also dry run by default) or a
@@ -204,9 +211,9 @@ must serve chain 1 and the given L1 program, and the availability and ticket sig
    every unspent claim (`status` lists them; `--claim <message hash>` picks one when several are eligible); after a crash the next command finds the deposit on L1 again, and
    no new bridge starts while one is unresolved (`forget <secret hash> --l1-rpc …` drops one only after it read L1 to the end and found no deposit, or a reverted one; a recorded transaction with no receipt needs `--force`). A command that sends holds a lock file next to the state file, so two cannot run at once. The first transaction pays with `FeeJuicePaymentMethodWithClaim`; the dry run
    prints the Fee Juice it needs (simulated gas at the current price, twice over).
-3. `crisp --l1-program <addr> --server-url <CRISP server> | --signer-public-key <x‖y> --validity-seconds <≤ 7 d>`, then `--send`.
-4. `fpc --admin <address> --ticket-signer-public-key <x‖y>` deploys `CrispFpc` with the documented policy (6.5M L2 gas, 2,560 DA gas, fee caps 3x the price);
-   the ticket key is the CRISP server's **public** key. The fee caps default to the current price and are constructor arguments, so a moved price changes the address: pass the dry run's `--max-fee-per-l2-gas` / `--max-fee-per-da-gas` to the send. `pnpm fpc policy|balance <address>` read it back (they only read, and run on the mainnet).
+3. `crisp` (mainnet: `--l1-program <addr>` until the file pins it; `--server-url <CRISP server>` to cross-check the signer; off the mainnet also `--signer-public-key <x‖y> --validity-seconds <≤ 7 d>`), then `--send`.
+4. `fpc` deploys `CrispFpc` with the documented policy (6.5M L2 gas, 2,560 DA gas, fee caps about 3x the price; off the mainnet `--admin <address> --ticket-signer-public-key <x‖y>`);
+   the ticket key is the CRISP server's **public** key. The fee caps are constructor arguments, so they are pinned in the file (a price outside 1.5x to 10x of the cap fails the check: pin new ones in a reviewed change); off the mainnet they default to the current price and the dry run prints what to pass. `pnpm fpc policy|balance <address>` read it back (they only read, and run on the mainnet).
 5. Fund the FPC in steps once its policy is in effect (one hour): `bridge <amount> --to <FPC address> --send`, then `claim --send` (the deployer pays for the claim).
 
 ### Order and recomputing the address
@@ -289,7 +296,7 @@ Storage is merged into `Counts` and `SlotState` structs because the contract's s
 
 ## Gas and gates
 
-Public L2 gas is limited to 6,000,000 per transaction in the AVM. Each circom Poseidon `hash_2` costs about 270,000 L2 gas, so an
+A transaction may declare at most what the node reports in `txsLimits` (`node_getNodeInfo`): 6,540,000 L2 gas on the Aztec mainnet node (6.2.0, read 2026-12-17), and the `CrispFpc` policy caps a sponsored one at 6,500,000. Each circom Poseidon `hash_2` costs about 270,000 L2 gas, so an
 insert costs one hash per trailing one bit of its index (16 at most) and `close_round` one hash per level: at index 65535
 `_add_member`, `_append_input` and `close_round` use 4.5 to 4.7M. Private gates (`aztec profile gates target`): `cast` 227,954,
 `register` 22,944; the ZKPassport proof itself is verified by the registry (`assert_proof_valid`, 25,175 gates). A mock-document
