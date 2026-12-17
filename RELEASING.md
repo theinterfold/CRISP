@@ -110,9 +110,13 @@ all four packages, builds the SDK against the channel's preset set, and publishe
 order (`zk-inputs`, `sdk`, `contracts`, `aztec`). It never tags and never pushes.
 
 `pnpm publish:packages` runs `tsx` from the root devDependencies, so a plain `pnpm install` is
-enough. Circuits are compiled only for a preset whose staged artifacts no longer match the circuit
-sources (the content digest in `circuits/dist/<preset>/preset.json`), so a retried release does not
-compile them again. `pnpm build:presets --force` compiles regardless.
+enough. A preset's circuits are compiled only when its staged archive is out of date, so a retried
+release does not compile them again. `circuits/dist/<preset>/preset.json` records what the archive
+was built from, and the build (and `check-staged-preset.mjs`) compares it with the tree. It covers
+the `crisp`, `crisp_onchain`, `fold`, `fold_onchain` and library sources, the `nargo` and `bb`
+versions, and the hashes of the compiled fold circuits and generated verifiers, which the SDK and
+the contracts package ship straight from the same compile pass. Any difference compiles again.
+`pnpm build:presets --force` compiles regardless.
 
 ### npm web authentication
 
@@ -153,10 +157,12 @@ pnpm publish:packages --channel prod --resume 0.20.0
 ```
 
 `--resume` skips exact versions that npm already serves and accepts the version bump that the
-stopped attempt kept; any other uncommitted change still stops it. Use it only for the same release
-attempt. Before you resume, wait until npm serves every version that it accepted, for example with
-`npm view @crisp-e3/zk-inputs@0.20.0 version`. To give up instead, restore the bumped files with the
-`git checkout --` command that the failure prints.
+stopped attempt kept; any other uncommitted change still stops it. It refuses another version or
+channel than the one that attempt kept (the attempt records what it replaced in the git directory,
+which also makes `--skip-git` resumes restore correctly). Before you resume, wait until npm serves
+every version that it accepted, for example with `npm view @crisp-e3/zk-inputs@0.20.0 version`. To
+give up instead, restore the bumped files with the `git checkout --` command that the failure
+prints.
 
 npm processes a publish asynchronously, and it can take about an hour to serve the new version. The
 publisher therefore publishes all packages first. Then it waits until npm serves each new version,

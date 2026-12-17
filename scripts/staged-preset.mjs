@@ -14,7 +14,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { circuitSourcesDigest } from './circuit-sources.mjs'
+import { circuitSourcesDigest, foldOutputHashes, toolchainVersions } from './circuit-sources.mjs'
 
 const CRISP = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -62,6 +62,37 @@ export const inspectStaged = (preset) => {
         `${preset} is staged from circuits that have changed since.`,
         `  staged from: ${manifest.sources.digest.slice(0, 12)} (${manifest.sources.fileCount} source files)`,
         `  tree now at: ${digest.slice(0, 12)} (${fileCount} source files)`,
+      ],
+    }
+  }
+
+  // The compile pass also produced the fold circuits and the verifiers, which the archive does not
+  // hold. They must still be what staging saw, or a skipped compile would ship stale ones.
+  const fold = foldOutputHashes()
+  const changedFold = Object.entries(fold).filter(([path, hash]) => hash === null || hash !== manifest.fold?.[path])
+
+  if (changedFold.length > 0) {
+    return {
+      current: false,
+      digest,
+      problems: [
+        `${preset}: files from the same compile pass are missing or differ from when it was staged:`,
+        ...changedFold.map(([path, hash]) => `  ${path}${hash === null ? ' (missing)' : ''}`),
+      ],
+    }
+  }
+
+  const toolchain = toolchainVersions()
+  const staged = manifest.toolchain ?? {}
+  const changedTools = Object.keys(toolchain).filter((tool) => toolchain[tool] !== staged[tool])
+
+  if (changedTools.length > 0) {
+    return {
+      current: false,
+      digest,
+      problems: [
+        `${preset} was compiled with other tool versions than are installed now:`,
+        ...changedTools.map((tool) => `  ${tool}: staged with ${staged[tool] ?? 'no record'}, installed ${toolchain[tool]}`),
       ],
     }
   }

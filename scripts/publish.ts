@@ -4,7 +4,7 @@
 // This file is provided WITHOUT ANY WARRANTY;
 // without even the implied warranty of MERCHANTABILITY
 // or FITNESS FOR A PARTICULAR PURPOSE.
-import { readFileSync, writeFileSync, existsSync } from 'fs'
+import { readFileSync, writeFileSync, existsSync, rmSync } from 'fs'
 import { join, resolve, dirname, relative } from 'path'
 import { execSync } from 'child_process'
 import { fileURLToPath } from 'url'
@@ -102,17 +102,94 @@ class CRISPPublisher {
    */
   private snapshot: Map<string, string> | null = null
 
+  /**
+   * Where a kept bump records what it replaced, inside the git directory so it never shows as a
+   * change. Null when this is not a git checkout.
+   */
+  private snapshotFile(): string | null {
+    try {
+      const path = execSync('git rev-parse --git-path crisp-publish-snapshot.json', { cwd: this.crispDir, encoding: 'utf-8' }).trim()
+      return resolve(this.crispDir, path)
+    } catch {
+      return null
+    }
+  }
+
+  /** The record a stopped attempt left, or null when there is none. */
+  private keptAttempt(): { version: string; channel: string; files: Record<string, string> } | null {
+    const file = this.snapshotFile()
+    if (!file || !existsSync(file)) return null
+
+    // A record only describes a tree that still carries its bump. After a manual restore it is stale.
+    const record = JSON.parse(readFileSync(file, 'utf-8'))
+    const bumped = JSON.parse(readFileSync(join(this.crispDir, 'packages/crisp-sdk/package.json'), 'utf-8')).version
+    return bumped === record.version ? record : null
+  }
+
+  private forgetKeptAttempt(): void {
+    const file = this.snapshotFile()
+    if (file) rmSync(file, { force: true })
+  }
+
+  /**
+   * A resumed run continues the attempt that kept a bump, and only that attempt: another version or
+   * channel would re-bump a tree whose "before" is the earlier attempt's, and the earlier attempt's
+   * packages may already be on npm.
+   */
+  private checkResumeTarget(): void {
+    const kept = this.keptAttempt()
+
+    if (!kept) {
+      // No record: an attempt that predates them, or none at all. A tree already bumped to some other
+      // version than the one asked for is still not this release's.
+      if (this.options.skipGit) return
+      const sdkPath = 'packages/crisp-sdk/package.json'
+      const head = JSON.parse(execSync(`git show HEAD:${sdkPath}`, { cwd: this.crispDir, encoding: 'utf-8' })).version
+      const now = JSON.parse(readFileSync(join(this.crispDir, sdkPath), 'utf-8')).version
+      if (now !== head && now !== this.newVersion) {
+        throw new Error(
+          `--resume ${this.newVersion} does not match the bump in the tree (${now}). Resume ${now}, or restore: git checkout -- ${OWNED_PATHS.join(' ')}`,
+        )
+      }
+      return
+    }
+
+    if (kept.version !== this.newVersion || kept.channel !== this.channel) {
+      throw new Error(
+        `--resume ${this.newVersion} (${this.channel}) does not match the stopped attempt, which kept the bump for ${kept.version} (${kept.channel}). ` +
+          `Resume that one, or restore the tree first: git checkout -- ${OWNED_PATHS.join(' ')}`,
+      )
+    }
+  }
+
+  /**
+   * Remember the files as they were before this attempt bumped them.
+   *
+   * A first attempt reads them from the tree and records them in the git directory. A resumed attempt
+   * starts from the bump that the stopped one kept, so it takes the record, which also covers
+   * `--skip-git`. Without a record (an attempt from before records existed) it falls back to HEAD,
+   * which is right because a tree had to be clean to publish unless `--skip-git` was given.
+   */
   private takeSnapshot(): void {
     const paths = OWNED_PATHS.map((path) => join(this.crispDir, path))
+    const kept = this.options.resume ? this.keptAttempt() : null
 
-    // A resumed attempt starts from the bump the failed attempt kept, so the memory of "before" is
-    // what git holds. The tree had to be clean for the first attempt, which is what makes HEAD right.
-    const read = (path: string): string =>
-      this.options.resume && !this.options.skipGit
-        ? execSync(`git show HEAD:${relative(this.crispDir, path)}`, { cwd: this.crispDir, encoding: 'utf-8', maxBuffer: 1 << 28 })
-        : readFileSync(path, 'utf-8')
+    const read = (path: string): string => {
+      const relativePath = relative(this.crispDir, path)
+      if (kept) return kept.files[relativePath]
+      if (this.options.resume && !this.options.skipGit) {
+        return execSync(`git show HEAD:${relativePath}`, { cwd: this.crispDir, encoding: 'utf-8', maxBuffer: 1 << 28 })
+      }
+      return readFileSync(path, 'utf-8')
+    }
 
     this.snapshot = new Map(paths.filter((path) => existsSync(path)).map((path) => [path, read(path)]))
+
+    const file = this.snapshotFile()
+    if (file && !kept) {
+      const files = Object.fromEntries([...this.snapshot].map(([path, content]) => [relative(this.crispDir, path), content]))
+      writeFileSync(file, JSON.stringify({ version: this.newVersion, channel: this.channel, files }))
+    }
   }
 
   /**
@@ -129,6 +206,7 @@ class CRISPPublisher {
     for (const [path, content] of this.snapshot) {
       writeFileSync(path, content)
     }
+    this.forgetKeptAttempt()
 
     console.log(`\n↩️  Restored the working tree (${reason}).`)
     console.log(`   Package versions are back at ${this.oldVersion ?? 'their previous value'}; npm keeps what was published.`)
@@ -207,6 +285,10 @@ class CRISPPublisher {
       console.log(`📌 Current version: ${this.oldVersion || 'unknown'}`)
 
       this.reportClientPin()
+
+      if (this.options.resume && !this.options.dryRun) {
+        this.checkResumeTarget()
+      }
 
       // Check for uncommitted changes
       if (!this.options.skipGit && !this.options.dryRun) {
@@ -309,6 +391,7 @@ class CRISPPublisher {
         if (!this.options.skipGit && !this.options.dryRun) {
           this.performGitOperations()
         }
+        this.forgetKeptAttempt()
       } else {
         this.restoreSnapshot(`channel "${this.channel}" does not bump the repository`)
       }

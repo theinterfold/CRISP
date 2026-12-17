@@ -19,7 +19,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { circuitSourcesDigest } from './circuit-sources.mjs'
+import { circuitSourcesDigest, foldOutputHashes, toolchainVersions } from './circuit-sources.mjs'
 import { extractCircuits } from './interfold-release.mjs'
 
 const CRISP = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -81,6 +81,14 @@ for (const { name, from } of ARTIFACTS) {
 // recomputes it, so a later channel build cannot use an archive the circuits have moved past.
 const { digest, fileCount } = circuitSourcesDigest()
 
-const manifest = { preset, circuits: staged.map((s) => s.name), sources: { digest, fileCount } }
+// The fold circuits and verifiers come from the same compile pass and are not archived here, so
+// their hashes and the toolchain go in the manifest for the staged check to compare.
+const manifest = {
+  preset,
+  circuits: staged.map((s) => s.name),
+  sources: { digest, fileCount },
+  toolchain: toolchainVersions(),
+  fold: foldOutputHashes(),
+}
 writeFileSync(join(outDir, 'preset.json'), `${JSON.stringify(manifest, null, 2)}\n`)
 console.log(`✓ staged ${staged.length} artifact(s) for ${preset}: ${staged.map((s) => s.name).join(', ')}`)
