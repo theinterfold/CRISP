@@ -1,0 +1,17 @@
+{
+  "halo2_verifier": "0x75cECF62f1ADe2C7b95d5a93460f450c6885F904",
+  "guests": {
+    "guest": {
+      "exe_commit": "0x0018def64b32f6e0a829d166ebe017c8a766f0547ee002d686929b51f2bdd4d4",
+      "vm_commit": "0x009034802c4d22df352e22772fc613453a77e387b95479ef296bbef78edc588a",
+      "vmexe_sha256": "760161a201f14b001a4f0b7dc5646d49170a17d3af7b651500286ccd0d0a0b79",
+      "image_id": "0xf810ab105e2397c44571e876baf278fc55de8202d460dcc97fdbec067c9af06f"
+    },
+    "guest-avail": {
+      "exe_commit": "",
+      "vm_commit": "0x009034802c4d22df352e22772fc613453a77e387b95479ef296bbef78edc588a",
+      "vmexe_sha256": "",
+      "image_id": ""
+    }
+  }
+}
