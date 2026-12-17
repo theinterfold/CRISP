@@ -14,7 +14,11 @@ const bare = (name: string) => name.replace(/^_/, '')
  * getter), so grouping inputs in a struct changes nothing for the name -> getter rule.
  */
 export function constructorInputNames(inputs: readonly ParamType[]): string[] {
-  return inputs.flatMap((input) => (input.components ? constructorInputNames(input.components) : [bare(input.name)]))
+  const names = inputs.flatMap((input) => (input.components ? constructorInputNames(input.components) : [bare(input.name)]))
+  const duplicate = names.find((name, i) => names.indexOf(name) !== i)
+  // Two inputs of one name would share a getter and one value in the name -> value map.
+  if (duplicate !== undefined) throw new Error(`The constructor has two inputs named ${duplicate}`)
+  return names
 }
 
 /**
