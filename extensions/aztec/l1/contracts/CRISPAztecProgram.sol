@@ -8,6 +8,7 @@ pragma solidity >=0.8.27;
 import { Strings } from "@openzeppelin/contracts/utils/Strings.sol";
 import { IOpenVmReceiptVerifier } from "@interfold/contracts/contracts/interfaces/IOpenVmReceiptVerifier.sol";
 import { IDataAvailabilityVerifier } from "@interfold/contracts/contracts/interfaces/IDataAvailabilityVerifier.sol";
+import { IAvailBridgeVectorx, IVectorxCommitments } from "@crisp-e3/extension-core/contracts/CRISPRemoteProgram.sol";
 import { CRISPAztecTransport } from "./CRISPAztecTransport.sol";
 import { CRISPRemoteMessages } from "@crisp-e3/extension-core/contracts/CRISPRemoteMessages.sol";
 import { E3 } from "@interfold/contracts/contracts/interfaces/IE3.sol";
@@ -86,23 +87,33 @@ contract CRISPAztecProgram is CRISPAztecTransport {
     uint256 _minVotingDuration,
     uint256 _remoteFinalityWindow,
     uint256 _outputPipelineBudget,
+    IOpenVmReceiptVerifier _availReceiptVerifier,
+    bytes32 _availImageId,
+    IAvailBridgeVectorx _availBridge,
+    IVectorxCommitments _vectorx,
     IAztecInbox _inbox,
     IAztecOutbox _outbox,
     uint256 _rollupVersion,
     bool _allowMockDocuments,
     bytes32 _expectedParamsHash
-  ) CRISPAztecTransport(
-    _initialOwner,
-    _openVmVerifier,
-    _imageId,
-    _dataAvailabilityVerifier,
-    _minVotingDuration,
-    _remoteFinalityWindow,
-    _outputPipelineBudget,
-    _inbox,
-    _outbox,
-    _rollupVersion
-  ) {
+  )
+    CRISPAztecTransport(
+      _initialOwner,
+      _openVmVerifier,
+      _imageId,
+      _dataAvailabilityVerifier,
+      _minVotingDuration,
+      _remoteFinalityWindow,
+      _outputPipelineBudget,
+      _availReceiptVerifier,
+      _availImageId,
+      _availBridge,
+      _vectorx,
+      _inbox,
+      _outbox,
+      _rollupVersion
+    )
+  {
     if (_allowMockDocuments && block.chainid == 1) revert MockDocumentsOnMainnet();
     if (_expectedParamsHash == bytes32(0)) revert InvalidExpectedParamsHash();
 
@@ -129,14 +140,7 @@ contract CRISPAztecProgram is CRISPAztecTransport {
     CRISPRemoteMessages.RoundConfig memory config = _roundConfig(e3Id, e3, params, plaintextModulus);
     censusLimitOf[e3Id] = config.censusLimit;
 
-    emit RoundRules(
-      e3Id,
-      params.minAge,
-      params.allowMockDocuments,
-      params.nationalityMode,
-      params.countries,
-      params.nationalityCommitment
-    );
+    emit RoundRules(e3Id, params.minAge, params.allowMockDocuments, params.nationalityMode, params.countries, params.nationalityCommitment);
 
     return (CRISPRemoteMessages.round(config), config.numOptions, MAX_INPUTS_PER_ROUND);
   }

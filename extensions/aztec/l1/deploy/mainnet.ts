@@ -54,7 +54,14 @@ const crispProgramAbi = [
   'function dataAvailabilityVerifier() view returns (address)',
   'function interfold() view returns (address)',
 ]
-const receiptVerifierAbi = ['function verifier() view returns (address)']
+const receiptVerifierAbi = [
+  'function verifier() view returns (address)',
+  'function appVmCommit() view returns (bytes32)',
+  'function imageId() view returns (bytes32)',
+]
+const daVerifierAbi = ['function bridge() view returns (address)', 'function vectorx() view returns (address)']
+const availBridgeAbi = ['function vectorx() view returns (address)']
+const vectorxAbi = ['function frozen() view returns (bool)']
 const registeredAbi = ['function e3Programs(address) view returns (bool)']
 
 export interface MainnetInputs {
@@ -64,6 +71,8 @@ export interface MainnetInputs {
   imageId: string
   dataAvailability: string
   bridge: AztecBridge
+  /** The availability guest's receipt verifier and image id, and the Avail bridge and VectorX a cover is checked against. */
+  avail: { verifier: string; imageId: string; bridge: string; vectorx: string }
 }
 
 const same = (a: unknown, b: unknown) => String(a).toLowerCase() === String(b).toLowerCase()
@@ -118,6 +127,27 @@ export async function crossCheckMainnet(
     await newContract(MAINNET.interfold, registeredAbi).e3Programs(MAINNET.crispProgram),
     true,
   )
+  // The availability guest shares the Halo2 verifier and the VM commit with the compute guest (the identical `openvm.toml`), and
+  // differs in the image; the bridge and VectorX are the ones the pinned data-availability verifier reads.
+  const { avail } = input
+  const availReceipt = newContract(avail.verifier, receiptVerifierAbi)
+  const computeReceipt = newContract(input.verifier, receiptVerifierAbi)
+  expect(
+    "Availability receipt verifier wraps the compute receipt verifier's Halo2 verifier",
+    await availReceipt.verifier(),
+    await computeReceipt.verifier(),
+  )
+  expect(
+    "Availability receipt verifier has the compute receipt verifier's VM commit",
+    await availReceipt.appVmCommit(),
+    await computeReceipt.appVmCommit(),
+  )
+  expect('Availability image id is the one its receipt verifier accepts', avail.imageId, await availReceipt.imageId())
+  if (same(avail.imageId, input.imageId) || same(avail.verifier, input.verifier)) failed.push('The availability guest is the compute guest')
+  const da = newContract(MAINNET.dataAvailabilityVerifier, daVerifierAbi)
+  expect('AVAIL_BRIDGE is the bridge of the data-availability verifier', avail.bridge, await da.bridge())
+  expect('AVAIL_VECTORX is the VectorX of the data-availability verifier', avail.vectorx, await da.vectorx())
+  expect('The Avail bridge points at AVAIL_VECTORX', await newContract(avail.bridge, availBridgeAbi).vectorx(), avail.vectorx)
   const liveImageId: string = await crisp.imageId()
   const liveDa: string = await crisp.dataAvailabilityVerifier()
   info.push(
@@ -133,6 +163,8 @@ export async function crossCheckMainnet(
     if ((await provider.getCode(address)) === '0x') failed.push(`${what} ${address} has no code`)
   }
   if (failed.length > 0) throw new Error(`Mainnet cross-checks failed:\n  ${failed.join('\n  ')}`)
+  // Read only once VectorX is the pinned one: an address that is not VectorX would revert here and hide the failed checks.
+  info.push(`VectorX frozen: ${await newContract(input.avail.vectorx, vectorxAbi).frozen()}`)
   return { passed, info }
 }
 
@@ -144,6 +176,10 @@ const CONSTRUCTOR_INPUT_ENV: Record<string, string> = {
   minVotingDuration: 'MIN_VOTING_DURATION',
   remoteFinalityWindow: 'CRISP_REMOTE_FINALITY_WINDOW',
   outputPipelineBudget: 'CRISP_OUTPUT_PIPELINE_BUDGET',
+  // `availReceiptVerifier` and `availImageId` are not pinned yet: they exist once the availability guest's image is built and
+  // its receipt verifier deployed.
+  availBridge: 'AVAIL_BRIDGE',
+  vectorx: 'AVAIL_VECTORX',
   inbox: 'AZTEC_INBOX',
   outbox: 'AZTEC_OUTBOX',
   rollupVersion: 'AZTEC_ROLLUP_VERSION',

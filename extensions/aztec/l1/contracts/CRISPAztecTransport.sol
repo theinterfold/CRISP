@@ -5,7 +5,7 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 pragma solidity >=0.8.27;
 
-import { CRISPRemoteProgram } from "@crisp-e3/extension-core/contracts/CRISPRemoteProgram.sol";
+import { CRISPRemoteProgram, IAvailBridgeVectorx, IVectorxCommitments } from "@crisp-e3/extension-core/contracts/CRISPRemoteProgram.sol";
 import { CRISPRemoteMessages } from "@crisp-e3/extension-core/contracts/CRISPRemoteMessages.sol";
 import { IOpenVmReceiptVerifier } from "@interfold/contracts/contracts/interfaces/IOpenVmReceiptVerifier.sol";
 import { IDataAvailabilityVerifier } from "@interfold/contracts/contracts/interfaces/IDataAvailabilityVerifier.sol";
@@ -63,6 +63,10 @@ abstract contract CRISPAztecTransport is CRISPRemoteProgram {
     uint256 _minVotingDuration,
     uint256 _remoteFinalityWindow,
     uint256 _outputPipelineBudget,
+    IOpenVmReceiptVerifier _availReceiptVerifier,
+    bytes32 _availImageId,
+    IAvailBridgeVectorx _availBridge,
+    IVectorxCommitments _vectorx,
     IAztecInbox _inbox,
     IAztecOutbox _outbox,
     uint256 _rollupVersion
@@ -74,7 +78,11 @@ abstract contract CRISPAztecTransport is CRISPRemoteProgram {
       _dataAvailabilityVerifier,
       _minVotingDuration,
       _remoteFinalityWindow,
-      _outputPipelineBudget
+      _outputPipelineBudget,
+      _availReceiptVerifier,
+      _availImageId,
+      _availBridge,
+      _vectorx
     )
   {
     if (address(_inbox) == address(0)) revert InboxAddressZero();
@@ -146,11 +154,7 @@ abstract contract CRISPAztecTransport is CRISPRemoteProgram {
 
     content = sha256ToField(message);
     uint256 index;
-    (leaf, index) = inbox.sendL2Message(
-      AztecDataStructures.L2Actor({ actor: l2Program, version: rollupVersion }),
-      content,
-      SECRET_HASH
-    );
+    (leaf, index) = inbox.sendL2Message(AztecDataStructures.L2Actor({ actor: l2Program, version: rollupVersion }), content, SECRET_HASH);
 
     emit L1ToL2MessageSent(e3Id, content, leaf, index);
   }

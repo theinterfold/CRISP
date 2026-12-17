@@ -37,6 +37,26 @@
         "type": "uint256"
       },
       {
+        "internalType": "contract IOpenVmReceiptVerifier",
+        "name": "_availReceiptVerifier",
+        "type": "address"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "_availImageId",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "contract IAvailBridgeVectorx",
+        "name": "_availBridge",
+        "type": "address"
+      },
+      {
+        "internalType": "contract IVectorxCommitments",
+        "name": "_vectorx",
+        "type": "address"
+      },
+      {
         "internalType": "contract IAztecInbox",
         "name": "_inbox",
         "type": "address"
@@ -54,6 +74,26 @@
     ],
     "stateMutability": "nonpayable",
     "type": "constructor"
+  },
+  {
+    "inputs": [],
+    "name": "AvailGuestNotDistinct",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "AvailImageIdMismatch",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "AvailReceiptVerifierAddressZero",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "BridgeVectorXChanged",
+    "type": "error"
   },
   {
     "inputs": [],
@@ -95,6 +135,11 @@
       }
     ],
     "name": "ComputeWindowTooShort",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "CoverMissing",
     "type": "error"
   },
   {
@@ -252,6 +297,11 @@
   },
   {
     "inputs": [],
+    "name": "InvalidAvailBridge",
+    "type": "error"
+  },
+  {
+    "inputs": [],
     "name": "InvalidComputeContext",
     "type": "error"
   },
@@ -308,6 +358,11 @@
     "type": "error"
   },
   {
+    "inputs": [],
+    "name": "InvalidVectorX",
+    "type": "error"
+  },
+  {
     "inputs": [
       {
         "internalType": "uint256",
@@ -336,6 +391,11 @@
   {
     "inputs": [],
     "name": "MinVotingPowerBelowScale",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "NonCanonicalProof",
     "type": "error"
   },
   {
@@ -378,6 +438,27 @@
   {
     "inputs": [
       {
+        "internalType": "bytes32",
+        "name": "rangeHash",
+        "type": "bytes32"
+      },
+      {
+        "internalType": "bytes32",
+        "name": "commitment",
+        "type": "bytes32"
+      }
+    ],
+    "name": "RangeNotCommitted",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "RangesNotAscending",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
         "internalType": "uint256",
         "name": "expected",
         "type": "uint256"
@@ -410,6 +491,17 @@
       }
     ],
     "name": "StringsInsufficientHexLength",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "count",
+        "type": "uint256"
+      }
+    ],
+    "name": "TooManyRanges",
     "type": "error"
   },
   {
@@ -809,6 +901,45 @@
     "name": "acceptOwnership",
     "outputs": [],
     "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "availBridge",
+    "outputs": [
+      {
+        "internalType": "contract IAvailBridgeVectorx",
+        "name": "",
+        "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "availImageId",
+    "outputs": [
+      {
+        "internalType": "bytes32",
+        "name": "",
+        "type": "bytes32"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "availReceiptVerifier",
+    "outputs": [
+      {
+        "internalType": "contract IOpenVmReceiptVerifier",
+        "name": "",
+        "type": "address"
+      }
+    ],
+    "stateMutability": "view",
     "type": "function"
   },
   {
@@ -1438,6 +1569,19 @@
       }
     ],
     "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "vectorx",
+    "outputs": [
+      {
+        "internalType": "contract IVectorxCommitments",
+        "name": "",
+        "type": "address"
+      }
+    ],
+    "stateMutability": "view",
     "type": "function"
   },
   {

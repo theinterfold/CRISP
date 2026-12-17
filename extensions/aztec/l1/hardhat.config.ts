@@ -77,10 +77,17 @@ const config: HardhatUserConfig = {
   solidity: {
     version: '0.8.28',
     // Interfold's own mocks, built here so the tests can stand in for Interfold and the OpenVM and data-availability verifiers.
-    npmFilesToBuild: ['@interfold/contracts/contracts/test/MockDataAvailabilityVerifier.sol'],
+    npmFilesToBuild: [
+      '@interfold/contracts/contracts/test/MockDataAvailabilityVerifier.sol',
+      '@interfold/contracts/contracts/verifiers/bfv/OpenVmBfvCiphertextVerifier.sol',
+      '@interfold/contracts/contracts/verifiers/OpenVmReceiptVerifier.sol',
+    ],
     settings: {
       evmVersion: 'paris',
       optimizer: { enabled: true, runs: 1 },
+      // The program constructors take 14 to 16 inputs (the four availability immutables are separate inputs so that each has a
+      // same-named getter for `deploy/constructor-args.ts`); the legacy code generator overflows the stack decoding them.
+      viaIR: true,
       metadata: { bytecodeHash: 'none' },
     },
   },

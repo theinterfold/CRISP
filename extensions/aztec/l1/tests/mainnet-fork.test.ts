@@ -20,7 +20,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect } from 'chai'
-import { Contract, JsonRpcProvider, Wallet, ZeroAddress, ZeroHash } from 'ethers'
+import { Contract, ContractFactory, JsonRpcProvider, Wallet, ZeroAddress, ZeroHash } from 'ethers'
 import { MAINNET_INPUTS } from '../deploy/mainnet'
 
 const upstream = process.env.MAINNET_FORK_RPC_URL
@@ -88,9 +88,34 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     expect((await provider.getNetwork()).chainId).to.equal(1n)
     await provider.send('anvil_setBalance', [owner.address, '0x8AC7230489E80000'])
     outDir = mkdtempSync(path.join(tmpdir(), 'crisp-aztec-fork-'))
+
+    // The availability guest's receipt verifier is not deployed on mainnet yet: rehearse with one built from the live Halo2 verifier
+    // and VM commit and a stand-in executable commit, the shape the real one will have.
+    const live = new Contract(
+      MAINNET_ENV.OPENVM_RECEIPT_VERIFIER,
+      ['function verifier() view returns (address)', 'function appVmCommit() view returns (bytes32)'],
+      provider,
+    )
+    const artifact = JSON.parse(
+      readFileSync(
+        new URL(
+          '../artifacts/@interfold/contracts/contracts/verifiers/OpenVmReceiptVerifier.sol/OpenVmReceiptVerifier.json',
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+    )
+    const availVerifier = await new ContractFactory(artifact.abi, artifact.bytecode, owner.connect(provider)).deploy(
+      await live.verifier(),
+      `0x${'00'.repeat(31)}01`,
+      await live.appVmCommit(),
+    )
+    await availVerifier.waitForDeployment()
+
     env = {
       ...process.env,
       ...MAINNET_ENV,
+      OPENVM_AVAIL_RECEIPT_VERIFIER: await availVerifier.getAddress(),
       PRIVATE_KEY: owner.privateKey,
       CRISP_INITIAL_OWNER: owner.address,
       LOCAL_FORK_URL: forkUrl,
@@ -138,6 +163,12 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     const otherDa = run('deploy', { ...SEND, DATA_AVAILABILITY_VERIFIER: MAINNET_ENV.OPENVM_RECEIPT_VERIFIER })
     expect(otherDa.ok).to.equal(false)
     expect(otherDa.output).to.contain('Data-availability verifier is the reviewed pin')
+    const otherVectorx = run('deploy', { ...SEND, AVAIL_VECTORX: MAINNET_ENV.AVAIL_BRIDGE })
+    expect(otherVectorx.ok).to.equal(false)
+    expect(otherVectorx.output).to.contain('AVAIL_VECTORX is the VectorX of the data-availability verifier')
+    const computeAsAvail = run('deploy', { ...SEND, OPENVM_AVAIL_RECEIPT_VERIFIER: MAINNET_ENV.OPENVM_RECEIPT_VERIFIER })
+    expect(computeAsAvail.ok).to.equal(false)
+    expect(computeAsAvail.output).to.contain('The availability guest is the compute guest')
     const votes = run('deploy', { ...SEND, CRISP_AZTEC_KIND: 'votes' })
     expect(votes.ok).to.equal(false)
     expect(votes.output).to.contain('not deployed on mainnet')
@@ -148,6 +179,7 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     expect(shorter.output).to.contain(`CRISP_REMOTE_FINALITY_WINDOW=7200 (reviewed: ${MAINNET_INPUTS.CRISP_REMOTE_FINALITY_WINDOW})`)
     expect(shorter.output).to.contain('remoteFinalityWindow: 7200')
     expect(dry.output).to.contain(`openVmVerifier: ${MAINNET_ENV.OPENVM_RECEIPT_VERIFIER}`)
+    expect(dry.output).to.contain(`availBridge: ${MAINNET_ENV.AVAIL_BRIDGE}`)
     // A made-up image id is printed as an override before the verifier's own image id refuses it.
     const otherImage = run('deploy', { ...SEND, OPENVM_IMAGE_ID: `0x${'11'.repeat(32)}` })
     expect(otherImage.ok).to.equal(false)

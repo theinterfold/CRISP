@@ -82,6 +82,7 @@ describe('CRISPAztecProgram', function () {
       const f = await deployFixture()
       const [owner] = await ethers.getSigners()
       const imageId = await f.receiptVerifier.imageId()
+      const availImageId = await f.availVerifier.imageId()
       const deploy = (inbox: string, outbox: string, version: bigint) =>
         ethers.deployContract('CRISPAztecProgram', [
           owner.address,
@@ -91,6 +92,10 @@ describe('CRISPAztecProgram', function () {
           0n,
           0n,
           0n,
+          f.availVerifier.target,
+          availImageId,
+          f.availBridge.target,
+          f.vectorx.target,
           inbox,
           outbox,
           version,
@@ -116,6 +121,7 @@ describe('CRISPAztecProgram', function () {
     it('refuses an image id the receipt verifier does not accept and a sub-hour minimum voting window', async function () {
       const f = await deployFixture()
       const [owner] = await ethers.getSigners()
+      const availImageId = await f.availVerifier.imageId()
       const deploy = (imageId: string, minVotingDuration: bigint) =>
         ethers.deployContract('CRISPAztecProgram', [
           owner.address,
@@ -125,6 +131,10 @@ describe('CRISPAztecProgram', function () {
           minVotingDuration,
           0n,
           0n,
+          f.availVerifier.target,
+          availImageId,
+          f.availBridge.target,
+          f.vectorx.target,
           f.inbox.target,
           f.outbox.target,
           ROLLUP_VERSION,
@@ -327,7 +337,13 @@ describe('CRISPAztecProgram', function () {
       const commitment = BigInt(vectors.round.fields.nationalityCommitment)
       const { e3Id, inputWindow, tx, receipt } = await request(
         f,
-        customParams({ nationalityMode: 2, countries: ['PRK', 'IRN'], minAge: 21n, allowMockDocuments: false, nationalityCommitment: commitment }),
+        customParams({
+          nationalityMode: 2,
+          countries: ['PRK', 'IRN'],
+          minAge: 21n,
+          allowMockDocuments: false,
+          nationalityCommitment: commitment,
+        }),
       )
       await expect(tx).to.emit(f.program, 'RoundRules').withArgs(e3Id, 21, false, 2, ['PRK', 'IRN'], commitment)
 
@@ -652,8 +668,10 @@ describe('CRISPAztecProgram', function () {
       return { f, e3Id, tree, content, leaf }
     }
 
+    // A round without inputs needs no availability cover, so this is the compute proof alone; `availability-cover.test.ts`
+    // covers rounds with inputs.
     it('checks the OpenVM journal against the root the L2 delivered', async function () {
-      const { f, e3Id, tree } = await submitted()
+      const { f, e3Id, tree } = await submitted(0n)
       const paramsHash = ethers.keccak256(await f.interfold.e3ProgramParams())
       const ciphertextOutputHash = ethers.id('output')
       const ciphertextCommitment = ethers.id('commitment')
@@ -680,7 +698,7 @@ describe('CRISPAztecProgram', function () {
         'InputRootNotSubmitted',
       )
 
-      await (await f.program.submitInputRoot(e3Id, INPUT_ROOT, 5, 1, 4, 0, tree.path(0))).wait()
+      await (await f.program.submitInputRoot(e3Id, INPUT_ROOT, 0, 1, 4, 0, tree.path(0))).wait()
       expect(await f.program.verify.staticCall(e3Id, ciphertextOutputHash, ciphertextCommitment, proof)).to.equal(true)
 
       // A proof over another root or params, or another output, is refused.

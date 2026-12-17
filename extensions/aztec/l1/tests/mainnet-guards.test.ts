@@ -8,7 +8,7 @@
 
 import { expect } from 'chai'
 import { network } from 'hardhat'
-import { deployAztec, MOCK_PARAMS_HASH, ROLLUP_VERSION } from './utils'
+import { deployAvailMocks, deployAztec, MOCK_PARAMS_HASH, ROLLUP_VERSION } from './utils'
 
 const { ethers } = await network.connect('mainnetSim')
 
@@ -34,6 +34,7 @@ async function deploy(contract: 'CRISPAztecProgram' | 'CRISPAztecVotesProgram', 
   const outbox = await deployAztec('Outbox', [rollup.address, ROLLUP_VERSION], ethers)
   const receiptVerifier = await ethers.deployContract('MockOpenVmReceiptVerifier')
   const dataAvailability = await ethers.deployContract('MockDataAvailabilityVerifier')
+  const { availVerifier, vectorx, availBridge } = await deployAvailMocks(ethers)
   return ethers.deployContract(contract, [
     owner.address,
     receiptVerifier.target,
@@ -42,6 +43,10 @@ async function deploy(contract: 'CRISPAztecProgram' | 'CRISPAztecVotesProgram', 
     minVotingDuration,
     remoteFinalityWindow,
     outputPipelineBudget,
+    availVerifier.target,
+    await availVerifier.imageId(),
+    availBridge.target,
+    vectorx.target,
     inbox.target,
     outbox.target,
     ROLLUP_VERSION,

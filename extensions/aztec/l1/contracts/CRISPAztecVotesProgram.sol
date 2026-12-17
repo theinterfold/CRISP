@@ -12,6 +12,7 @@ import { IOpenVmReceiptVerifier } from "@interfold/contracts/contracts/interface
 import { IDataAvailabilityVerifier } from "@interfold/contracts/contracts/interfaces/IDataAvailabilityVerifier.sol";
 import { E3 } from "@interfold/contracts/contracts/interfaces/IE3.sol";
 import { CRISPRemoteMessages } from "@crisp-e3/extension-core/contracts/CRISPRemoteMessages.sol";
+import { IAvailBridgeVectorx, IVectorxCommitments } from "@crisp-e3/extension-core/contracts/CRISPRemoteProgram.sol";
 import { CRISPAztecTransport } from "./CRISPAztecTransport.sol";
 import { IAztecInbox, IAztecOutbox } from "./interfaces/IAztecMessageBridge.sol";
 
@@ -62,6 +63,10 @@ contract CRISPAztecVotesProgram is CRISPAztecTransport {
     uint256 _minVotingDuration,
     uint256 _remoteFinalityWindow,
     uint256 _outputPipelineBudget,
+    IOpenVmReceiptVerifier _availReceiptVerifier,
+    bytes32 _availImageId,
+    IAvailBridgeVectorx _availBridge,
+    IVectorxCommitments _vectorx,
     IAztecInbox _inbox,
     IAztecOutbox _outbox,
     uint256 _rollupVersion
@@ -74,6 +79,10 @@ contract CRISPAztecVotesProgram is CRISPAztecTransport {
       _minVotingDuration,
       _remoteFinalityWindow,
       _outputPipelineBudget,
+      _availReceiptVerifier,
+      _availImageId,
+      _availBridge,
+      _vectorx,
       _inbox,
       _outbox,
       _rollupVersion

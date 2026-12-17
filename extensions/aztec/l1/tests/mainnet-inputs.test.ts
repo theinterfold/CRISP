@@ -25,6 +25,8 @@ describe('Reviewed mainnet inputs', function () {
     'MIN_VOTING_DURATION',
     'CRISP_REMOTE_FINALITY_WINDOW',
     'DATA_AVAILABILITY_VERIFIER',
+    'AVAIL_BRIDGE',
+    'AVAIL_VECTORX',
   ]) {
     it(`refuses a changed ${name} on mainnet`, function () {
       expect(() => assertReviewedInputs('mainnet', { ...reviewed, [name]: '1' })).to.throw(`${name}=1 (reviewed: ${reviewed[name]})`)
@@ -48,6 +50,8 @@ describe('Reviewed mainnet inputs', function () {
       openVmVerifier: reviewed.OPENVM_RECEIPT_VERIFIER,
       imageId: reviewed.OPENVM_IMAGE_ID,
       dataAvailabilityVerifier: reviewed.DATA_AVAILABILITY_VERIFIER,
+      availBridge: reviewed.AVAIL_BRIDGE,
+      vectorx: reviewed.AVAIL_VECTORX,
       minVotingDuration: 3600n,
       remoteFinalityWindow: 10800n,
       outputPipelineBudget: 3600n,
