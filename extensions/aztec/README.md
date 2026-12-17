@@ -75,9 +75,9 @@ compute guest (a GPU box behind an ssh tunnel, or a Mac Studio) runs one script 
    output is staged. A seal for another input, round or guest, or for a root that changed, is refused (422, 409).
 
 `scripts/prove-cover.sh <server-url> <e3>` does all three, after checking that the executable in the worker configuration is the
-pinned one and that the input and journal match the digests the server announced. It also checks the VM commitment and does nothing if the cover is already ready. It keeps the seal it proved and sends it again
-when the server is busy (429), the node is unavailable (503) or the connection fails, and a later run for the same journal
-submits the kept seal without proving again. Exit codes: 0 done, 2 setup, 3 round not ready, 4 cannot be covered, 5 unexpected
+pinned one and that the input and journal match the digests the server announced. It also checks the VM commitment and does nothing if the cover is already ready. It works in `${XDG_CACHE_HOME:-~/.cache}/crisp-cover/<server>/<round>` (or `WORK_DIR`), removed after a success, and keeps the seal it proved and sends it again
+when the server is busy (429), the node is unavailable (503) or the connection fails, and a plain re-run for the same journal
+submits the kept seal without proving again. Exit codes: 0 done, 2 setup, 3 round not ready (cover still tracking), 4 cannot be covered, 5 unexpected
 answer, 6 a pin does not match, 7 input/journal digest mismatch, 8 server unreachable, 9 seal refused or not submitted.
 
 **What the operator installs**

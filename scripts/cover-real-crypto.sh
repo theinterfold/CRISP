@@ -16,6 +16,9 @@
 #   SETUP_DIR           what `cargo openvm setup --evm` wrote (default ~/.openvm)
 #   WORK_DIR            scratch space (default: a temporary directory); needs ~1 GB
 #   INTERFOLD           an Interfold checkout with packages/interfold-contracts (the receipt verifier)
+#   PINNED_IMAGE=1      the released guest: the Halo2 verifier's runtime code is placed at the address
+#                       openvm-images.json names, and the receipt verifier built from the pinned
+#                       commitments must have the pinned image id (the run fails otherwise)
 # Needs anvil, cast, forge, jq, curl and xxd. About 37 GB of RAM for the proof on a CPU.
 set -euo pipefail
 
@@ -38,6 +41,8 @@ key=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
 exe="$(jq -r .app_commit.app_exe_commit "$work/config.json")"
 vm="$(jq -r .app_commit.app_vm_commit "$work/config.json")"
 
+lower_hex() { tr 'A-F' 'a-f' <<<"${1#0x}"; }
+
 # The node, and the real contracts: the Halo2 verifier of the OpenVM setup, the receipt verifier of
 # Interfold over it, and fixtures for VectorX and the program's getters.
 anvil --chain-id 1 --port "$port" --silent &
@@ -47,6 +52,12 @@ for _ in $(seq 50); do cast chain-id --rpc-url "$rpc" >/dev/null 2>&1 && break; 
 
 deploy() { cast send --rpc-url "$rpc" --private-key "$key" --create "$1" --json | jq -r .contractAddress; }
 halo2="$(deploy "$(jq -r .bytecode "$setup/halo2/src/v2.0-base/verifier.bytecode.json")")"
+if [ "${PINNED_IMAGE:-}" = 1 ]; then
+  pinned_halo2="$(jq -r .halo2_verifier "$here/openvm-images.json")"
+  cast rpc --rpc-url "$rpc" anvil_setCode "$pinned_halo2" "$(cast code --rpc-url "$rpc" "$halo2")" >/dev/null
+  echo "Halo2 verifier runtime code keccak $(cast keccak "$(cast code --rpc-url "$rpc" "$pinned_halo2")") placed at $pinned_halo2"
+  halo2="$pinned_halo2"
+fi
 
 sol="$work/sol"
 mkdir -p "$sol/src/verifiers" "$sol/src/interfaces"
@@ -64,11 +75,16 @@ vectorx="$(deploy "$(artifact MockVectorx MockVectorx)")"
 program="$(deploy "$(artifact CoverFixtureProgram CoverFixtureProgram)$(cast abi-encode 'c(address,bytes32,address)' "$verifier" "$image_id" "$vectorx" | cut -c3-)")"
 echo "halo2 $halo2, receipt verifier $verifier (image $image_id), vectorx $vectorx, program $program"
 
+if [ "${PINNED_IMAGE:-}" = 1 ]; then
+  [ "$(lower_hex "$image_id")" = "$(lower_hex "$(jq -r '.guests["guest-avail"].image_id' "$here/openvm-images.json")")" ] || { echo "image id $image_id is not the pinned one" >&2; exit 1; }
+  cp "$here/openvm-images.json" "$work/openvm-images.json"
+else
 # The pin this build of the guest has: not the released one, which needs the pinned container.
 vmexe_sha="$(shasum -a 256 "$vmexe" | cut -d' ' -f1)"
 jq --arg exe "$exe" --arg vm "$vm" --arg sha "$vmexe_sha" --arg id "$image_id" \
   '.guests["guest-avail"] = {exe_commit: $exe, vm_commit: $vm, vmexe_sha256: $sha, image_id: $id}' \
   "$here/openvm-images.json" >"$work/openvm-images.json"
+fi
 
 export REAL_RPC_URL="$rpc" REAL_SENDER_KEY="$key" REAL_PROGRAM="$program" REAL_VECTORX="$vectorx"
 export REAL_VERIFIER="$verifier" REAL_IMAGE_ID="$image_id" REAL_EXE_COMMIT="$exe" REAL_ANVIL_PID="$anvil_pid"
