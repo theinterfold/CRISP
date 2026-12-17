@@ -213,7 +213,7 @@ key) and against the node, the vendored verifier and the derived hashes. `l1Prog
 from `--l1-program` and prints the address to pin, and a send refuses until all three are pinned in a reviewed commit. A new class or a moved fee cap is the same kind of change.
 
 1. `init` makes the deployer account (a state file under `e2e/.work/`; back it up) and prints its address. There is no SponsoredFPC on the mainnet.
-2. Fund it with Fee Juice: `bridge <amount>` (an L1 key holding the fee asset: `L1_PRIVATE_KEY`, `L1_RPC_URL`; an L1 transaction, so also dry run by default) or a
+2. Fund it with Fee Juice: `bridge <amount>` (an L1 key holding the fee asset: `L1_PRIVATE_KEY`, `L1_RPC_URL`; an L1 transaction, so also dry run by default; on a test network `L1_GAS_PRICE` (wei) pins its fee, 50000000 on Sepolia) or a
    bridge made elsewhere to that address, whose claim goes in `--claim-file`. `bridge` saves the claim secret in the state file before it sends the deposit and keeps
    every unspent claim (`status` lists them; `--claim <message hash>` picks one when several are eligible); after a crash the next command finds the deposit on L1 again, and
    no new bridge starts while one is unresolved (`forget <secret hash> --l1-rpc …` drops one only after it read L1 to the end and found no deposit, or a reverted one; a recorded transaction with no receipt needs `--force`). A command that sends holds a lock file next to the state file, so two cannot run at once. The first transaction pays with `FeeJuicePaymentMethodWithClaim`; the dry run

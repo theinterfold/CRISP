@@ -1034,7 +1034,7 @@ const publicKeyOf = async (
 }
 
 const normalizePublicKey = (value: Hex): Hex => {
-  if (!isHex(value)) throw new Error('A public key is hex')
+  if (!isHex(value, { strict: true })) throw new Error('A public key is 0x-prefixed hex (x || y)')
   const bytes = hexToBytes(value)
   const key = bytes.length === 65 && bytes[0] === 4 ? bytes.slice(1) : bytes
   if (key.length !== 64) throw new Error('A public key is an uncompressed secp256k1 key: 64 bytes (x || y), or 65 with the 04 prefix')
@@ -1507,14 +1507,25 @@ const commands: Record<string, () => Promise<void>> = {
     const keyHex = key ? ((key.startsWith('0x') ? key : `0x${key}`) as Hex) : undefined
     if (!keyHex) throw new Error(`--l1-private-key (${OPTIONS['l1-private-key'].env}) is required: ${OPTIONS['l1-private-key'].help}`)
     const account = privateKeyToAccount(keyHex)
+    // Test networks only: `L1_GAS_PRICE` (wei) pins the fee of every L1 transaction of this command, for a testnet whose gas rules ask for it
+    // (Sepolia's is 50000000). The Aztec mainnet's bridge always takes the node's estimate.
+    const pinnedGasPrice = !network.mainnet && process.env.L1_GAS_PRICE ? BigInt(process.env.L1_GAS_PRICE) : undefined
     const chain =
-      [mainnet, sepolia, foundry].find((c) => c.id === l1ChainId) ??
-      defineChain({
-        id: l1ChainId,
-        name: `l1-${l1ChainId}`,
-        nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
-        rpcUrls: { default: { http: [required('l1-rpc')] } },
-      })
+      pinnedGasPrice !== undefined
+        ? defineChain({
+            id: l1ChainId,
+            name: `l1-${l1ChainId}`,
+            nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+            rpcUrls: { default: { http: [required('l1-rpc')] } },
+            fees: { estimateFeesPerGas: async () => ({ maxFeePerGas: pinnedGasPrice, maxPriorityFeePerGas: 1_000_000n }) },
+          })
+        : ([mainnet, sepolia, foundry].find((c) => c.id === l1ChainId) ??
+          defineChain({
+            id: l1ChainId,
+            name: `l1-${l1ChainId}`,
+            nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+            rpcUrls: { default: { http: [required('l1-rpc')] } },
+          }))
     const l1 = createWalletClient({ account, chain, transport: http(required('l1-rpc')) }).extend(publicActions)
     const session = await connect(network, state, false)
     try {
