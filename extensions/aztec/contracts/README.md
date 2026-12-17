@@ -220,10 +220,15 @@ from `--l1-program` and prints the address to pin, and a send refuses until all 
    derived address is the FPC admin of `mainnet-inputs.json`, that the signer is the reviewed one and that the class is the reviewed class, publishes the class and the instance, and the **deployer**
    sends and pays (its first transaction can spend a claim): the account's own entrypoint is not used, so nothing is signed with the admin's signing key (the dry run's simulation never asks for it).
 
-   Calling the admin (`set_policy`, `propose_admin`) needs a signature from that outside key: the account checks a secp256k1 ECDSA signature `r ‖ s` (64 bytes, low-s) over `sha256(outer hash)`, a raw
-   digest with no Ethereum message prefix (checked with bb.js's verifier, the primitive the account uses), and the transaction is paid by the admin's own Fee Juice (`bridge --to <admin address>`, then `claim`).
-   **The driver does not build or send such transactions yet** (`pnpm fpc set-policy` refuses the mainnet): until a session that prints the hash and reads the signature exists, a policy change on mainnet is
-   not possible with this repo's tools.
+   Calling the admin: `admin-call set-policy --ticket-signer-public-key <x‖y> --max-fee-per-l2-gas <n> --max-fee-per-da-gas <n>`, `admin-call propose-admin <address>` and `admin-call accept-admin`
+   (all with `--admin-account-file`, dry run by default). The driver builds the transaction from the admin account, prints the outer hash and the digest `sha256(outer hash)`, and waits for the
+   signer's signature at the prompt (or in the file `--signature-file` names, for a signer on another machine; it writes `<file>.request` and polls the file). On the machine that holds the
+   key of `0x3465…`: `ADMIN_SIGNER_KEY=… pnpm -C extensions/aztec/e2e sign-admin-hash <outer hash> --expect <signer address>` prints a raw secp256k1 ECDSA signature `r ‖ s` (64 bytes, low-s) of the digest,
+   never the key. The account contract verifies exactly that (a raw signature over `sha256(hash)`, no Ethereum message prefix; checked with bb.js's verifier, the primitive the account uses), and the
+   driver verifies the signature against the pinned public key before the transaction is sent, so a wrong or high-s signature stops it. The admin pays with its **own** Fee Juice: an Aztec
+   transaction has one entrypoint, so the deployer's account cannot pay for another account's; fund it with `bridge --to <admin address>` and `claim` (a claim to the admin is spent by its first call).
+   The call needs the FPC and the admin account on the node (the dry run simulates, which asks for no signature); `set-policy` takes effect one hour after its block, and its fee caps and signer
+   are checked like the deployment's. The confirmation phrase names the FPC and the call (a hash of the new policy, the proposed admin).
 
 ### Order and recomputing the address
 

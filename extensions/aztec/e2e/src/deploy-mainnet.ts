@@ -14,12 +14,18 @@
 //   pnpm deploy:aztec-mainnet claim             claim a bridge made to another address (e.g. the FPC), paid by the deployer's Fee Juice
 //   pnpm deploy:aztec-mainnet crisp             deploy CrispAztec
 //   pnpm deploy:aztec-mainnet fpc               deploy CrispFpc
+//   pnpm deploy:aztec-mainnet admin-call <set-policy|propose-admin <address>|accept-admin>   a call of the FPC admin account, signed OUTSIDE (see below); the admin pays
 //   pnpm deploy:aztec-mainnet deploy-admin      deploy the FPC admin's ECDSA-K account (class and instance published; the deployer pays; only the signer's PUBLIC key is needed)
 //
 // Every command that sends (`bridge`, `crisp`, `fpc`) is a dry run unless `--send` is given: it checks, computes the class id and the
 // address, simulates, and prints what a send would cost. On an Aztec mainnet node (L1 chain 1) `--send` also needs a typed confirmation of the network:
 // the phrase the command prints (it names what is sent: the address a deployment will have, the recipient and amount of a bridge), typed at the prompt
 // or given as `--confirm <phrase>`. Nothing here sends to the Ethereum or Aztec mainnet without both.
+//
+// `admin-call` builds the transaction from the admin account (the account contract of `deploy-admin`), prints the outer hash and the digest sha256(outer hash) the
+// account verifies, and waits for the signer's `r ‖ s` (typed at the prompt, or in the file `--signature-file` names; `pnpm sign-admin-hash <outer hash>` makes it on the
+// machine that holds the key). The signature is checked against the signer's public key before anything is sent. The admin pays with its own Fee Juice
+// (a claim to its address, `bridge --to`, or a balance): an Aztec transaction has one entrypoint and the deployer's account cannot pay for another account's.
 //
 // On the Aztec mainnet `crisp` asserts, before anything is sent: mock documents off, ZKPassport's mainnet registry, circuits 0.23.0, the secure-8192
 // verification-key hashes (derived by `pnpm base-vk-hashes secure-8192` and compared with the documented ones), the poll.theinterfold.com domain hash, EIP-712
@@ -77,6 +83,7 @@ import {
   hexToBytes,
   http,
   isHex,
+  keccak256,
   parseAbi,
   parseEventLogs,
   type PublicClient,
@@ -96,7 +103,7 @@ import { sharedDeployArguments } from '../../sdk/src/roundClient'
 import { getRemoteInputConfig } from '../../sdk/src/server'
 import { type AztecSession, accountKeysFromHex, connectAztec } from '../../sdk/src/session'
 import { packCircuitVersion } from '../../sdk/src/zkpassport'
-import { ExternalEcdsaKAccountContract, readAdminAccountFile, signingKeyXY } from './fpc-admin-account'
+import { AdminWallet, type ExternalSign, ExternalEcdsaKAccountContract, readAdminAccountFile, signingKeyXY } from './fpc-admin-account'
 import { E2E_DIR, REPO, ZKPASSPORT_DOMAIN, ZKPASSPORT_VALIDITY_SECONDS, paths } from './config'
 import { LOCAL_NETWORK_REGISTRY_ADDRESS, domainHash } from '../zkpassport/src/index'
 
@@ -206,6 +213,11 @@ const OPTIONS = {
   'expect-class-id': {
     env: 'EXPECT_CLASS_ID',
     help: 'refuse unless the artifact has this class id (crisp: default the vendored class 0x167b5397…, the override for a deliberate new class; fpc: no default)',
+  },
+  fpc: { env: 'FPC_ADDRESS', help: 'admin-call: the CrispFpc to call (default: the one this state deployed; mainnet: the reviewed one)' },
+  'signature-file': {
+    env: undefined,
+    help: 'admin-call: instead of the prompt, write the request to <file>.request and wait for the signature (r ‖ s hex) in <file>',
   },
   'admin-account-file': {
     env: 'FPC_ADMIN_ACCOUNT_FILE',
@@ -659,7 +671,7 @@ const spendClaim = (network: Network, state: DeployState, claim: Claim) => {
   })
 }
 
-const claimPayment = (session: AztecSession, claim: DepositedClaim) =>
+const claimPayment = (session: Pick<AztecSession, 'address'>, claim: DepositedClaim) =>
   new FeeJuicePaymentMethodWithClaim(session.address, {
     claimAmount: BigInt(claim.claimAmount),
     claimSecret: Fr.fromHexString(claim.claimSecret),
@@ -732,16 +744,23 @@ const simulate = async (
  * Prints what the deployment costs and what the deployer holds, and decides how it pays: the pending claim (its first transaction
  * claims it) or the balance. Returns the fee options of the first transaction.
  */
-const planFee = async (network: Network, session: AztecSession, state: DeployState, simulated: Simulated) => {
+const planFee = async (
+  network: Network,
+  session: Pick<AztecSession, 'address'>,
+  state: DeployState,
+  simulated: Simulated,
+  payer = 'deployer',
+) => {
   await settleClaims(network, state)
   const balance = await getFeeJuiceBalance(session.address, network.node)
   const claims = claimsOf(state, session.address)
   for (const other of claims.filter((c) => c.to !== session.address.toString() && !c.fromFile))
     note('a claim is for another address', `${other.to}: \`claim\` sends it`)
   const claim = selectClaim(claims, (c) => c.to === session.address.toString(), 'to the deployer')
-  note('deployer', session.address.toString())
-  note('Fee Juice balance of the deployer', fj(balance))
-  if (claim) note('claim to spend in the first transaction', `${fj(BigInt(claim.claimAmount))} (message ${claim.messageHash})`)
+  note(payer, session.address.toString())
+  note(`Fee Juice balance of the ${payer}`, fj(balance))
+  if (claim)
+    note(`claim to spend in the first transaction of the ${payer}`, `${fj(BigInt(claim.claimAmount))} (message ${claim.messageHash})`)
   const payment = claim ? { paymentMethod: claimPayment(session, claim) } : {}
   if ('error' in simulated) {
     note('Fee Juice needed', 'unknown: the simulation did not run')
@@ -1195,6 +1214,39 @@ const crispMainnetChecks = async (network: Network, params: DeployParams, l1Prog
   )
 }
 
+/**
+ * The admin's signature, from outside: shows the outer hash and the digest to sign, then reads `r ‖ s` at the prompt, or from `--signature-file` (the request goes to
+ * `<file>.request`, and the file is polled: for a signer on another machine). The account's provider verifies what comes back before the transaction goes on.
+ */
+const signatureFromTheSigner =
+  (what: string, signer: Address): ExternalSign =>
+  async ({ outerHash, digest }) => {
+    const file = option('signature-file')
+    console.log(
+      `\nSIGN ${what}\n  outer hash  ${outerHash}\n  digest      ${digest}   (sha256 of the outer hash: what the signer signs, raw, no message prefix)`,
+    )
+    console.log(
+      `  on the machine that holds the key of ${signer}:\n    ADMIN_SIGNER_KEY=… pnpm -C extensions/aztec/e2e sign-admin-hash ${outerHash} --expect ${signer}\n`,
+    )
+    if (file) {
+      rmSync(file, { force: true })
+      writeFileSync(`${file}.request`, `${json({ outerHash, digest, signer, what })}\n`)
+      console.log(`waiting for the signature (r ‖ s hex) in ${file} (up to 30 minutes)`)
+      for (const deadline = Date.now() + 30 * 60_000; Date.now() < deadline; ) {
+        if (existsSync(file)) return readFileSync(file, 'utf8')
+        await new Promise((resolve) => setTimeout(resolve, 2_000))
+      }
+      throw new Error('No signature arrived in time: nothing was sent')
+    }
+    if (!process.stdin.isTTY) throw new Error('No terminal to read the signature from: use --signature-file')
+    const rl = createInterface({ input: process.stdin, output: process.stdout })
+    try {
+      return await rl.question('Signature (r ‖ s, 64 bytes hex): ')
+    } finally {
+      rl.close()
+    }
+  }
+
 const commands: Record<string, () => Promise<void>> = {
   async init() {
     const network = await connectNetwork()
@@ -1532,6 +1584,177 @@ const commands: Record<string, () => Promise<void>> = {
       )
     } finally {
       await session.stop()
+    }
+  },
+
+  async 'admin-call'() {
+    const sub = positionals[1]
+    if (sub !== 'set-policy' && sub !== 'propose-admin' && sub !== 'accept-admin')
+      throw new Error(
+        'usage: pnpm deploy:aztec-mainnet admin-call <set-policy | propose-admin <address> | accept-admin> --admin-account-file <env file> [--send]',
+      )
+    const network = await connectNetwork()
+    if (send) lockState(network)
+    const state = loadState(network)
+    const fp = INPUTS.crispFpc
+    if (network.mainnet) checkInputsFile()
+    note(
+      'network',
+      `L1 chain ${network.l1ChainId}, rollup version ${network.rollupVersion}, node ${network.nodeVersion}${network.mainnet ? ' (Aztec mainnet)' : ''}`,
+    )
+    const file = readAdminAccountFile(required('admin-account-file'))
+    const signerAddress = publicKeyToAddress(`0x04${file.signingPublicKey.slice(2)}`)
+    check(file.type === 'ecdsasecp256k1', 'the account is an ECDSA secp256k1 (EcdsaK) account', file.type)
+    if (network.mainnet) {
+      check(
+        getAddress(signerAddress) === getAddress(fp.adminSignerAddress),
+        'the signer is the reviewed one (mainnet-inputs.json)',
+        signerAddress,
+      )
+      check(
+        file.signingPublicKey.toLowerCase() === bytesToHex(signingKeyXY(fp.adminSigningPublicKey)).toLowerCase(),
+        'the signer public key is the reviewed one',
+      )
+    }
+
+    // The FPC to call: the reviewed one on the mainnet, else --fpc or the one this state deployed.
+    const fpcGiven = option('fpc') ?? state.fpc?.address
+    const fpcText = network.mainnet ? fp.expectedAddress : fpcGiven
+    if (!fpcText) throw new Error('No CrispFpc to call: --fpc <address> (this state has not deployed one)')
+    if (network.mainnet && fpcGiven && fpcGiven.toLowerCase() !== fpcText.toLowerCase())
+      throw new Error(`--fpc / the state's FPC (${fpcGiven}) is not the reviewed one in mainnet-inputs.json (${fpcText})`)
+    const fpcAddress = parseAztecAddress(fpcText, 'the CrispFpc address')
+
+    const wallet = await AdminWallet.create(network.url, { ephemeral: true, pxe: { proverEnabled: send } })
+    try {
+      const manager = await wallet.createECDSAKAccount(file.secret, file.salt, Buffer.from(signingKeyXY(file.signingPublicKey)))
+      const admin = manager.address
+      note('the admin account', `${admin.toString()} (signer ${signerAddress}, key held outside)`)
+      if (network.mainnet)
+        check(
+          admin.toString().toLowerCase() === fp.admin.toLowerCase(),
+          'the derived address is the FPC admin of mainnet-inputs.json',
+          fp.admin,
+        )
+
+      const fpcInstance = await network.node.getContract(fpcAddress)
+      const adminInstance = await network.node.getContract(admin)
+      note('the CrispFpc', `${fpcAddress.toString()} (${fpcInstance ? 'deployed' : 'NOT deployed on this node'})`)
+      note('the admin account on the node', adminInstance ? 'deployed' : 'NOT deployed (`deploy-admin` first)')
+      if (fpcInstance) await wallet.registerContract(fpcInstance, CrispFpcContractArtifact)
+      const fpc = CrispFpcContract.at(fpcAddress, wallet)
+
+      // What the FPC says today.
+      const read = async (name: 'get_admin' | 'get_pending_admin' | 'get_policy') =>
+        (await fpc.methods[name]().simulate({ from: admin })).result as unknown
+      let currentAdmin: string | undefined
+      let pendingAdmin: string | undefined
+      if (fpcInstance && adminInstance) {
+        currentAdmin = String(await read('get_admin'))
+        pendingAdmin = String(await read('get_pending_admin'))
+        note('the FPC admin / pending admin', `${currentAdmin} / ${pendingAdmin}`)
+      }
+      const isAccount = (value: string | undefined) => value !== undefined && value.toLowerCase() === admin.toString().toLowerCase()
+
+      // The call and what makes it safe.
+      const min = await network.node.getCurrentMinFees()
+      let build: () => ReturnType<typeof fpc.methods.accept_admin>
+      let what: string
+      let target: string
+      if (sub === 'set-policy') {
+        const signerKey = normalizePublicKey(required('ticket-signer-public-key') as Hex)
+        const l2 = BigInt(required('max-fee-per-l2-gas'))
+        const da = BigInt(required('max-fee-per-da-gas'))
+        const policy = {
+          ...policySignerHalves(signerKey),
+          max_l2_gas: network.mainnet ? Number(fp.maxL2Gas) : FPC_GAS_CAPS.l2Gas,
+          max_da_gas: network.mainnet ? Number(fp.maxDaGas) : FPC_GAS_CAPS.daGas,
+          max_fee_per_l2_gas: l2,
+          max_fee_per_da_gas: da,
+          max_priority_fee_per_l2_gas: 0n,
+          max_priority_fee_per_da_gas: 0n,
+        }
+        console.log('new policy', json(policy))
+        if (fpcInstance && adminInstance) console.log('current policy', json(await read('get_policy')))
+        check(
+          l2 * 2n > BigInt(min.feePerL2Gas) * 3n,
+          'the L2 fee cap exceeds the wallet bid (price + 50%)',
+          `${l2} vs price ${min.feePerL2Gas}`,
+        )
+        check(l2 <= BigInt(min.feePerL2Gas) * 10n, 'the L2 fee cap is at most 10x the current price', `${l2}`)
+        check(
+          da > 0n && da <= (BigInt(min.feePerDaGas) + 1_000_000_000n) * 10n,
+          'the DA fee cap is positive and at most 10x the price + 1e9',
+          `${da} vs price ${min.feePerDaGas}`,
+        )
+        const newSigner = publicKeyToAddress(`0x04${signerKey.slice(2)}`)
+        note('the new ticket signer', `${newSigner} (its private key must exist only on the CRISP server)`)
+        if (network.mainnet) {
+          check(!isDevKeyAddress(newSigner), 'the ticket signer is not a well-known development key')
+          check(
+            signerKey !== normalizePublicKey(INPUTS.crispAztec.availabilitySignerPublicKey as Hex),
+            'the ticket signer is not the availability signer',
+          )
+          check(getAddress(newSigner) !== getAddress(signerAddress), 'the ticket signer is not the admin signer')
+        }
+        build = () => fpc.methods.set_policy(policy as never) as never
+        what = 'set_policy (takes effect one hour after the block it lands in; nothing can undo it sooner)'
+        target = `${keccak256(toHex(json(policy))).slice(0, 12)}`
+      } else if (sub === 'propose-admin') {
+        const proposed = parseAztecAddress(positionals[2] ?? '', 'the proposed admin')
+        check(!proposed.isZero(), 'the proposed admin is set')
+        check(!proposed.equals(admin), 'the proposed admin is not this account')
+        build = () => fpc.methods.propose_admin(proposed) as never
+        what = `propose_admin(${proposed.toString()}) (it becomes admin when it runs accept-admin)`
+        target = proposed.toString()
+      } else {
+        build = () => fpc.methods.accept_admin() as never
+        what = 'accept_admin (this account becomes the FPC admin)'
+        target = 'accept'
+        if (fpcInstance && adminInstance) check(isAccount(pendingAdmin), 'this account is the pending admin of the FPC', pendingAdmin ?? '')
+      }
+      if (sub !== 'accept-admin' && fpcInstance && adminInstance)
+        check(isAccount(currentAdmin), 'this account is the admin of the FPC', currentAdmin ?? '')
+      note('call', what)
+
+      // Simulation needs the FPC and the admin account on the node; it asks for no signature (the wallet simulates with a stand-in account).
+      let simulated: Simulated
+      if (!fpcInstance || !adminInstance) simulated = { error: 'the FPC or the admin account is not deployed on this node' }
+      else {
+        try {
+          const r = await build().simulate({
+            from: admin,
+            fee: {},
+            skipFeeEnforcement: true,
+            skipTxValidation: true,
+            includeMetadata: true,
+          } as never)
+          const used = (r as { gasUsed?: { totalGas: { daGas: number; l2Gas: number } } }).gasUsed
+          simulated = used
+            ? { gas: { daGas: Number(used.totalGas.daGas), l2Gas: Number(used.totalGas.l2Gas) } }
+            : { error: 'the simulation returned no gas figure' }
+        } catch (error) {
+          simulated = { error: reason(error) }
+        }
+      }
+      if ('error' in simulated) note('simulation', `did not run: ${simulated.error}`)
+      else note('simulation', 'ok (no signature was asked for)')
+      const { fee, claim } = await planFee(network, { address: admin }, state, simulated, 'FPC admin account')
+      requireChecks()
+      if (!send) return dryRunNote()
+      if ('error' in simulated) throw new Error(`The simulation did not run (${simulated.error}): not sending unsimulated`)
+
+      await confirmSend(confirmation(`admin-call ${sub}`, network, `${fpcAddress.toString()} ${target}`), network)
+      if (claim) await waitForClaimMessage(network, claim)
+      wallet.external.sign = signatureFromTheSigner(`${what} on ${fpcAddress.toString()}`, signerAddress)
+      await retryUntilMessageSeen(() => build().send({ from: admin, fee } as never))
+      if (claim) spendClaim(network, state, claim)
+      console.log(
+        `${sub} sent from ${admin.toString()}${sub === 'set-policy' ? '; the new policy takes effect one hour after its block: `pnpm fpc policy ' + fpcAddress.toString() + '`' : ''}`,
+      )
+    } finally {
+      // A stop that never returns (proving workers) must not hold the command after its error or its result.
+      await Promise.race([wallet.stop(), new Promise((resolve) => setTimeout(resolve, 15_000))])
     }
   },
 
