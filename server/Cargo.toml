@@ -58,6 +58,7 @@ e3-bfv-client = { workspace = true }
 e3-data-availability = { workspace = true, features = ["avail-submit"] }
 e3-evm-client.workspace = true
 evm-helpers = { path = "../crates/evm_helpers" }
+libc = "=0.2.186"
 # The availability cover: the leaf, tree and journal logic that guest B runs, so the host predicts its journal.
 avail-cover = { path = "../crates/avail-cover" }
 e3-openvm-types.workspace = true

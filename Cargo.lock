@@ -2473,6 +2473,7 @@ dependencies = [
  "fhe-traits",
  "hex",
  "lean-imt",
+ "libc",
  "light-poseidon 0.1.0",
  "log",
  "num-bigint 0.5.1",
