@@ -57,6 +57,53 @@ See `contracts/README.md` for the entry points and the nationality commitment.
   until it has one, after its round ended too, and is given up after 14 days without one (also across restarts). Posting is idempotent across restarts; see the risks below.
 - **Finality.** The ROOT message is consumable on L1 only after the Aztec epoch proof; deployments set `remoteFinalityWindow`.
 
+## Availability cover prover
+
+A round of a program that enforces Avail availability on L1 (`availImageId() != 0`) is published only with the proof of a second
+OpenVM guest, "guest B" (`guest-avail/`), appended to the compute guest's. Proving it needs about 37 GB, more than the host that
+serves CRISP has, so it runs on the **prover machine that proves the compute guest**, as the `cover-prover` service
+(`crates/cover-prover`) beside `program-runner openvm`. It drives the same `interfold-openvm-prover` worker, configured like the
+compute guest's, and the CRISP server reaches it as it reaches the program server, with its own URL and a bearer token.
+
+How a proof goes: the server builds guest B's input from the posts and bridge proofs it holds and checks it natively (the
+`avail-cover` crate predicts the journal), then `PUT`s the journal and input to `{COVER_PROVER_URL}/cover/jobs/{sha256(journal)}`
+and polls `GET` on that URL. The service keeps each job on disk, proves one at a time, and serves the seal with the execution
+commitment it was made for; the server refuses a seal for any other than `COVER_EXE_COMMIT`, deletes the job and keeps the
+seal. The job's name is the digest of the journal (chain, program, round, input root, count, ranges), so a restart of either
+side finds the job instead of proving again, a stale root is never proved (the server drops a seal whose root changed), and the
+compute guest's output is held on the server until the seal arrives.
+
+**What the operator installs on the prover machine**
+
+1. The availability guest's executable from the release: `guest-avail.vmexe`, whose SHA-256, execution commitment and VM
+   commitment are the `guest-avail` entry of [`openvm-images.json`](../../openvm-images.json) (a local rebuild has another
+   commitment: use the released file, or `scripts/repro-build.sh guest-avail` in the pinned container).
+2. The keys of the **same OpenVM setup** as the compute guest's: the application key and aggregation key that
+   `cargo openvm keygen` writes, the Halo2 proving key, KZG parameters and EVM verifier from `cargo openvm setup --evm`
+   (`~/.openvm`). Both guests share `openvm.toml`, so the VM commitment is identical and the compute guest's Halo2 setup is
+   reused; only the application key and executable are guest B's.
+3. A worker configuration for guest B: `interfold-openvm-prover prepare` and `write-config` with guest B's application key and
+   `.vmexe` (as `openvm-compile.sh` does for the compute guest). Its `app_commit.app_exe_commit` must equal the
+   `guest-avail` `exe_commit` of `openvm-images.json`.
+4. The service: `cargo build --release --bin cover-prover` (the runner image `runner/Dockerfile` contains it:
+   `--entrypoint ./target/release/cover-prover`). The worker binaries are the ones of the compute guest.
+
+| `cover-prover` variable | |
+|---|---|
+| `COVER_PROVER_TOKEN` | Required, at least 32 characters; the same value as the server's `COVER_PROVER_TOKEN`. |
+| `OPENVM_PROVER_CONFIG` | Required: guest B's worker configuration (3 above). |
+| `OPENVM_PROVER_BIN`, `OPENVM_PROVER_BIN_CUDA` | The CPU and CUDA workers, as for the compute guest (at least one). The CUDA one is used when `probe` finds a GPU. |
+| `COVER_EXE_COMMIT` | Optional: the service refuses to start when the configuration is for another guest. |
+| `COVER_PROVER_BIND_ADDR` | Default `127.0.0.1:13152`. Put TLS in front of any other address: the server accepts only `https` URLs (or loopback), because they carry the token. |
+| `COVER_JOBS_DIR` | Default `./cover-jobs`: the durable jobs and the worker's scratch files. Keep it across restarts. |
+| `COVER_PROVE_TIMEOUT_SECS`, `COVER_MAX_REQUEST_BYTES` | 21600; 536870912 (a round of 65,536 leaves is tens of megabytes). |
+
+Both guests are proved on one machine by separate processes, which nothing here serializes: give the machine memory for the
+compute guest's proof and guest B's together, or keep their rounds apart. A restart of the service stops a worker that the
+previous process left running (a pid file per job) and proves interrupted jobs again. On the CRISP server set
+`COVER_PROVER_URL`, `COVER_PROVER_TOKEN` and `COVER_EXE_COMMIT`; the start is refused unless the service's worker and the
+program's receipt verifier (`availReceiptVerifier().appExeCommit()`) carry that commitment.
+
 ## Server
 
 The CRISP server runs Aztec rounds with `PROGRAM_KIND=aztec`. One instance serves one program: `E3_PROGRAM_ADDRESS` is the

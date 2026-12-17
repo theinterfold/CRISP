@@ -1,0 +1,25 @@
+[package]
+name = "crisp-cover-prover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Proves the availability cover (guest B) on a prover machine: the OpenVM worker, the HTTP service in front of it and the client the CRISP server uses"
+repository.workspace = true
+
+[[bin]]
+name = "cover-prover"
+path = "src/main.rs"
+
+[dependencies]
+actix-web.workspace = true
+anyhow.workspace = true
+async-trait = "=0.1.88"
+hex.workspace = true
+libc = "=0.2.186"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

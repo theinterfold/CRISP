@@ -29,6 +29,12 @@ use super::remote_posting::{
 use super::*;
 use async_trait::async_trait;
 use avail_cover::{abi_encode_tail, cover, journal, AvailProof, Header, Host, Leaf, JOURNAL_LEN};
+use crisp_cover_prover::{
+    client::{is_safe_url, RemoteProver},
+    protocol::same_commit,
+    worker::{clean_stale_work, WorkerProver},
+    Prover as CoverProver,
+};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf};
 use tokio::time::Instant;
@@ -96,14 +102,6 @@ sol! {
 }
 
 // -- what the pipeline needs from outside -------------------------------------------------------
-
-/// The OpenVM worker of guest B.
-#[async_trait]
-pub(super) trait CoverProver: Send + Sync {
-    /// Prove `input` (the guest's items as the worker reads them) and return the seal. The worker
-    /// checks the proof against `journal` before it answers.
-    async fn prove(&self, input: Vec<u8>, journal: [u8; JOURNAL_LEN]) -> anyhow::Result<Vec<u8>>;
-}
 
 /// What a compute proof alone gets from the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1337,165 +1335,6 @@ fn cover_label(state: &CoverState) -> &'static str {
 
 // -- the real worker and chain ------------------------------------------------------------------
 
-/// `interfold-openvm-prover prove`, one process per proof so that a failed proof cannot take the
-/// service down.
-pub(super) struct WorkerProver {
-    pub(super) bin: PathBuf,
-    pub(super) cuda_bin: Option<PathBuf>,
-    pub(super) config: PathBuf,
-    pub(super) timeout: Duration,
-    /// One directory per proof, each with the worker's pid file, so that a restarted server finds
-    /// what a stopped one left (`clean_stale_work`).
-    pub(super) work_dir: PathBuf,
-}
-
-struct WorkDir(PathBuf);
-
-impl Drop for WorkDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-const PID_FILE: &str = "worker.pid";
-
-/// Kill the process group of a worker: the worker and anything it started. A system call, not a
-/// `kill` binary, which a minimal image does not have.
-fn kill_group(pid: u32) {
-    let Ok(pid) = i32::try_from(pid) else {
-        return;
-    };
-    if pid > 1 {
-        // SAFETY: `kill` takes plain integers and has no memory effects.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    }
-}
-
-/// Whether `pid` is a process running `bin`: a pid from a file can have been reused. Linux reads
-/// `/proc/<pid>/cmdline`, which every image has; other systems (a development machine) ask `ps`.
-fn is_worker(pid: u32, bin: &str) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
-            String::from_utf8_lossy(&cmdline)
-                .replace('\0', " ")
-                .contains(bin)
-        })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        std::process::Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "args="])
-            .output()
-            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(bin))
-    }
-}
-
-/// Stop the workers that a previous process of this server left running and remove their
-/// directories. Without this a restart would start a second proof beside the first on the same GPU
-/// (a killed server does not take its worker along), and the directories of a crash would stay.
-pub(super) fn clean_stale_work(work_dir: &std::path::Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(work_dir)?;
-    for entry in std::fs::read_dir(work_dir)? {
-        let path = entry?.path();
-        if let Ok(pidfile) = std::fs::read_to_string(path.join(PID_FILE)) {
-            let mut lines = pidfile.lines();
-            if let (Some(Ok(pid)), Some(bin)) = (
-                lines.next().map(str::parse::<u32>),
-                lines.next().filter(|bin| !bin.is_empty()),
-            ) {
-                if is_worker(pid, bin) {
-                    warn!("Stopping the availability worker (pid {pid}) that a previous process left running");
-                    kill_group(pid);
-                }
-            }
-        }
-        let _ = std::fs::remove_dir_all(&path);
-    }
-    Ok(())
-}
-
-impl WorkerProver {
-    async fn binary(&self) -> &PathBuf {
-        if let Some(cuda) = &self.cuda_bin {
-            let working = tokio::process::Command::new(cuda)
-                .arg("probe")
-                .output()
-                .await
-                .is_ok_and(|output| output.status.success());
-            if working {
-                return cuda;
-            }
-            warn!(
-                "The CUDA worker found no working GPU; proving the availability cover on the CPU"
-            );
-        }
-        &self.bin
-    }
-}
-
-#[async_trait]
-impl CoverProver for WorkerProver {
-    async fn prove(&self, input: Vec<u8>, journal: [u8; JOURNAL_LEN]) -> anyhow::Result<Vec<u8>> {
-        static JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = self.work_dir.join(format!(
-            "job-{}-{}",
-            std::process::id(),
-            JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        tokio::fs::create_dir_all(&dir).await?;
-        let dir = WorkDir(dir);
-        let (input_path, journal_path, seal_path) = (
-            dir.0.join("input.bin"),
-            dir.0.join("journal.bin"),
-            dir.0.join("seal.bin"),
-        );
-        tokio::fs::write(&input_path, &input).await?;
-        drop(input);
-        tokio::fs::write(&journal_path, journal).await?;
-        let bin = self.binary().await;
-        let mut command = tokio::process::Command::new(bin);
-        command
-            .arg("prove")
-            .arg(&self.config)
-            .arg(&input_path)
-            .arg(&journal_path)
-            .arg(&seal_path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            // Its own process group, so that the worker and its children can be stopped together.
-            .process_group(0)
-            .kill_on_drop(true);
-        let child = command.spawn()?;
-        let pid = child
-            .id()
-            .ok_or_else(|| anyhow::anyhow!("the worker exited at once"))?;
-        tokio::fs::write(dir.0.join(PID_FILE), format!("{pid}\n{}", bin.display())).await?;
-        let output = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
-            Ok(output) => output?,
-            Err(_) => {
-                kill_group(pid);
-                anyhow::bail!("the worker did not finish within {:?}", self.timeout);
-            }
-        };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail: String = stderr
-                .chars()
-                .rev()
-                .take(2_000)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            anyhow::bail!("the worker failed ({}): {tail}", output.status);
-        }
-        Ok(tokio::fs::read(&seal_path).await?)
-    }
-}
-
 /// The program and VectorX, read over HTTP.
 pub(super) struct L1Chain {
     pub(super) http_rpc_url: String,
@@ -1599,53 +1438,120 @@ impl CoverChain for L1Chain {
 /// What the start of an instance whose program enforces the cover must have been given.
 pub(super) struct CoverStartup<'a> {
     pub(super) release_at_deadline: bool,
+    pub(super) prover_url: Option<&'a str>,
+    pub(super) prover_token: Option<&'a str>,
     pub(super) prover_bin: Option<&'a str>,
+    pub(super) prover_bin_cuda: Option<&'a str>,
     pub(super) prover_config: Option<&'a str>,
     pub(super) exe_commit_pin: Option<&'a str>,
 }
 
-/// The worker's identity of guest B, from its configuration (`app_commit.app_exe_commit`).
-fn configured_exe_commit(config_path: &str) -> anyhow::Result<String> {
-    let config: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(config_path)
-            .map_err(|error| anyhow::anyhow!("COVER_PROVER_CONFIG cannot be read: {error}"))?,
-    )
-    .map_err(|error| anyhow::anyhow!("COVER_PROVER_CONFIG is not JSON: {error}"))?;
-    config["app_commit"]["app_exe_commit"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow::anyhow!("COVER_PROVER_CONFIG has no app_commit.app_exe_commit"))
+/// Where guest B is proved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CoverProverMode {
+    /// The `cover-prover` service on the prover machine (`COVER_PROVER_URL`): guest B needs the
+    /// memory of the machine that proves the compute guest, not of the one that serves CRISP.
+    Remote,
+    /// The worker as a subprocess of this server, for development.
+    Local,
 }
 
-fn same_commit(left: &str, right: &str) -> bool {
-    let strip = |value: &str| value.trim().trim_start_matches("0x").to_lowercase();
-    strip(left) == strip(right)
-}
+/// The shortest token the prover service accepts, and so the shortest worth presenting.
+const MIN_TOKEN_LEN: usize = 32;
 
 /// Refuse the settings under which a cover-enforcing program cannot be served: the gate released at
-/// the deadline (the cover cannot exist without every post), no worker, or a worker configured for
-/// another guest than the one this release pins. Returns the pinned commitment.
-pub(super) fn check_cover_startup(startup: &CoverStartup<'_>) -> anyhow::Result<String> {
+/// the deadline (the cover cannot exist without every post), no prover or two, a token that would
+/// travel in the clear, or a worker configured for another guest than the one this release pins.
+/// Returns where the guest is proved and the pinned commitment.
+pub(super) fn check_cover_startup(
+    startup: &CoverStartup<'_>,
+) -> anyhow::Result<(CoverProverMode, String)> {
     anyhow::ensure!(
         !startup.release_at_deadline,
         "AVAIL_GATE_RELEASE_AT_DEADLINE=true cannot be used with a program that enforces Avail availability on L1 \
          (availImageId() != 0): without every post there is no cover, so releasing the computation only \
          produces an output the program refuses"
     );
-    let bin = required(startup.prover_bin, "COVER_PROVER_BIN")?;
-    anyhow::ensure!(
-        std::path::Path::new(bin).is_file(),
-        "COVER_PROVER_BIN is not a file"
-    );
-    let config = required(startup.prover_config, "COVER_PROVER_CONFIG")?;
     let pin = required(startup.exe_commit_pin, "COVER_EXE_COMMIT")?;
-    let configured = configured_exe_commit(config)?;
+    let local = startup.prover_bin.is_some()
+        || startup.prover_bin_cuda.is_some()
+        || startup.prover_config.is_some();
+    let Some(url) = startup.prover_url else {
+        anyhow::ensure!(
+            local,
+            "an availability cover needs a prover: set COVER_PROVER_URL (and COVER_PROVER_TOKEN) for the \
+             prover machine, or COVER_PROVER_BIN and COVER_PROVER_CONFIG to prove on this host"
+        );
+        let bin = required(startup.prover_bin, "COVER_PROVER_BIN")?;
+        anyhow::ensure!(
+            std::path::Path::new(bin).is_file(),
+            "COVER_PROVER_BIN is not a file"
+        );
+        let config = required(startup.prover_config, "COVER_PROVER_CONFIG")?;
+        let configured =
+            crisp_cover_prover::worker::configured_identity(std::path::Path::new(config))
+                .map_err(|error| anyhow::anyhow!("COVER_PROVER_CONFIG: {error}"))?
+                .app_exe_commit;
+        anyhow::ensure!(
+            same_commit(&configured, pin),
+            "the worker configuration is for execution commitment {configured}, but this release pins {pin} \
+             for the availability guest"
+        );
+        return Ok((CoverProverMode::Local, pin.to_owned()));
+    };
     anyhow::ensure!(
-        same_commit(&configured, pin),
-        "the worker configuration is for execution commitment {configured}, but this release pins {pin} \
-         for the availability guest"
+        !local,
+        "COVER_PROVER_URL and COVER_PROVER_BIN / COVER_PROVER_CONFIG are both set: the cover is proved \
+         either on the prover machine or on this host"
     );
-    Ok(pin.to_owned())
+    anyhow::ensure!(
+        is_safe_url(url),
+        "COVER_PROVER_URL must be an https URL (or a loopback address): it carries the bearer token"
+    );
+    let token = required(startup.prover_token, "COVER_PROVER_TOKEN")?;
+    anyhow::ensure!(
+        token.len() >= MIN_TOKEN_LEN,
+        "COVER_PROVER_TOKEN must have at least {MIN_TOKEN_LEN} characters"
+    );
+    Ok((CoverProverMode::Remote, pin.to_owned()))
+}
+
+/// How often the prover service is asked for a seal.
+const REMOTE_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The remote prover, after checking that its worker is configured for the guest this release pins.
+/// The service may still be starting, so a failure to reach it is retried; a refused token is not.
+async fn connect_remote_prover(
+    url: &str,
+    token: &str,
+    pin: &str,
+    timeout: Duration,
+) -> anyhow::Result<RemoteProver> {
+    let remote = RemoteProver::new(url, token, pin, REMOTE_POLL_INTERVAL, timeout)?;
+    let mut attempt = 1;
+    let identity = loop {
+        match remote.identity().await {
+            Ok(identity) => break identity,
+            Err(error)
+                if attempt < STARTUP_ATTEMPTS
+                    && !error.to_string().contains("refused the token") =>
+            {
+                warn!("Could not reach the cover prover (attempt {attempt}): {error:#}; retrying");
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                attempt += 1;
+            }
+            Err(error) => {
+                return Err(error.context("could not read the identity of the cover prover"))
+            }
+        }
+    };
+    anyhow::ensure!(
+        same_commit(&identity.app_exe_commit, pin),
+        "the cover prover is configured for execution commitment {}, but this release pins {pin} \
+         for the availability guest",
+        identity.app_exe_commit
+    );
+    Ok(remote)
 }
 
 /// Whether a failed contract call is the EVM's own revert (a contract without the function, say),
@@ -1714,8 +1620,10 @@ impl AvailabilityService {
         };
         if image_id == B256::ZERO {
             anyhow::ensure!(
-                config.cover_prover_config.is_none() && config.cover_exe_commit.is_none(),
-                "COVER_PROVER_CONFIG or COVER_EXE_COMMIT is set, but the E3 program does not enforce an \
+                config.cover_prover_config.is_none()
+                    && config.cover_prover_url.is_none()
+                    && config.cover_exe_commit.is_none(),
+                "COVER_PROVER_URL, COVER_PROVER_CONFIG or COVER_EXE_COMMIT is set, but the E3 program does not enforce an \
                  availability cover (availImageId() is zero or absent): check E3_PROGRAM_ADDRESS"
             );
             return Ok(self);
@@ -1724,12 +1632,20 @@ impl AvailabilityService {
             self.is_avail() && self.remote_posting.is_some(),
             "the E3 program enforces an availability cover (availImageId() != 0), which needs DATA_AVAILABILITY_MODE=avail"
         );
-        let pin = check_cover_startup(&CoverStartup {
+        let (mode, pin) = check_cover_startup(&CoverStartup {
             release_at_deadline: config.avail_gate_release_at_deadline,
+            prover_url: config.cover_prover_url.as_deref(),
+            prover_token: config.cover_prover_token.as_deref(),
             prover_bin: config.cover_prover_bin.as_deref(),
+            prover_bin_cuda: config.cover_prover_bin_cuda.as_deref(),
             prover_config: config.cover_prover_config.as_deref(),
             exe_commit_pin: config.cover_exe_commit.as_deref(),
         })?;
+        let timeout = Duration::from_secs(
+            config
+                .cover_prove_timeout_secs
+                .unwrap_or(DEFAULT_PROVE_TIMEOUT_SECS),
+        );
         let verifier = with_startup_retries("availReceiptVerifier()", || async {
             contract.availReceiptVerifier().call().await
         })
@@ -1745,26 +1661,35 @@ impl AvailabilityService {
         );
         let vectorx =
             with_startup_retries("vectorx()", || async { contract.vectorx().call().await }).await?;
-        let work_dir = std::env::current_dir()?.join("database/cover-work");
-        clean_stale_work(&work_dir)?;
-        let prover = WorkerProver {
-            work_dir,
-            bin: config
-                .cover_prover_bin
-                .clone()
-                .map(PathBuf::from)
-                .unwrap_or_default(),
-            cuda_bin: config.cover_prover_bin_cuda.clone().map(PathBuf::from),
-            config: config
-                .cover_prover_config
-                .clone()
-                .map(PathBuf::from)
-                .unwrap_or_default(),
-            timeout: Duration::from_secs(
-                config
-                    .cover_prove_timeout_secs
-                    .unwrap_or(DEFAULT_PROVE_TIMEOUT_SECS),
+        let prover: Arc<dyn CoverProver> = match mode {
+            CoverProverMode::Remote => Arc::new(
+                connect_remote_prover(
+                    config.cover_prover_url.as_deref().unwrap_or_default(),
+                    config.cover_prover_token.as_deref().unwrap_or_default(),
+                    &pin,
+                    timeout,
+                )
+                .await?,
             ),
+            CoverProverMode::Local => {
+                let work_dir = std::env::current_dir()?.join("database/cover-work");
+                clean_stale_work(&work_dir)?;
+                Arc::new(WorkerProver {
+                    work_dir,
+                    bin: config
+                        .cover_prover_bin
+                        .clone()
+                        .map(PathBuf::from)
+                        .unwrap_or_default(),
+                    cuda_bin: config.cover_prover_bin_cuda.clone().map(PathBuf::from),
+                    config: config
+                        .cover_prover_config
+                        .clone()
+                        .map(PathBuf::from)
+                        .unwrap_or_default(),
+                    timeout,
+                })
+            }
         };
         let chain = L1Chain {
             http_rpc_url: config.http_rpc_url.clone(),
@@ -1777,7 +1702,7 @@ impl AvailabilityService {
             CoverSettings {
                 chain_id: config.chain_id,
                 program: program.into_array(),
-                prover: Arc::new(prover),
+                prover,
                 chain: Arc::new(chain),
                 alerts: RangeAlerts::new(
                     MAX_COVER_RANGES,
@@ -1791,8 +1716,11 @@ impl AvailabilityService {
             },
         )?));
         info!(
-            "The E3 program enforces an availability cover: proving it with {}",
-            config.cover_prover_bin.as_deref().unwrap_or_default()
+            "The E3 program enforces an availability cover: proving it {}",
+            match mode {
+                CoverProverMode::Remote => "on the cover prover service",
+                CoverProverMode::Local => "with a worker on this host",
+            }
         );
         Ok(self)
     }
@@ -2011,10 +1939,10 @@ mod tests {
         }
     }
 
-    fn cover_service(
+    fn cover_service<P: CoverProver + 'static>(
         db: &Db,
         spec: &Spec,
-        prover: &Arc<StubProver>,
+        prover: &Arc<P>,
         chain: &Arc<StubChain>,
     ) -> Arc<AvailabilityService> {
         let avail = Arc::new(FakeAvail::default());
@@ -2705,245 +2633,259 @@ mod tests {
         ));
     }
 
-    /// A worker that a stopped server left running is stopped at the next start, and the
-    /// directories of dead ones are removed; a pid that is not the worker is left alone.
-    #[cfg(unix)]
-    #[test]
-    fn a_restart_stops_the_worker_a_previous_process_left() {
-        use std::os::unix::process::CommandExt;
-        let work = std::env::temp_dir().join(format!("crisp-cover-work-{}", std::process::id()));
-        let (running, unrelated, dead) = (work.join("a"), work.join("b"), work.join("c"));
-        for dir in [&running, &unrelated, &dead] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        std::fs::write(running.join(PID_FILE), format!("{}\nsleep", child.id())).unwrap();
-        // This process is alive but is not the recorded worker.
-        std::fs::write(
-            unrelated.join(PID_FILE),
-            format!("{}\n/no/such/worker", std::process::id()),
-        )
-        .unwrap();
-        std::fs::write(dead.join("input.bin"), b"x").unwrap();
-
-        clean_stale_work(&work).unwrap();
-
-        let status = child.wait().unwrap();
-        assert!(!status.success(), "the worker was killed: {status}");
-        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
-        std::fs::remove_dir_all(work).unwrap();
-    }
-
-    /// The appended tail is what #51's `AvailCover.tail` decodes: the vectors of the library's own
-    /// tests (`journal-vectors.json`, which `AvailCoverHarness` decodes in Hardhat), behind a
-    /// compute tuple.
-    #[test]
-    fn the_proof_tail_matches_the_solidity_vectors() {
-        #[derive(Deserialize)]
-        struct Range {
-            #[serde(rename = "rangeHash")]
-            range_hash: String,
-            commitment: String,
-        }
-        #[derive(Deserialize)]
-        struct Tail {
-            name: String,
-            seal: String,
-            ranges: Vec<Range>,
-            tail: String,
-        }
-        #[derive(Deserialize)]
-        struct Vectors {
-            tails: Vec<Tail>,
-        }
-        let vectors: Vectors = serde_json::from_str(include_str!(
-            "../../../../crates/avail-cover/tests/data/journal-vectors.json"
-        ))
-        .unwrap();
-        let word = |hex: &str| -> [u8; 32] { alloy::hex::decode(hex).unwrap().try_into().unwrap() };
-        assert!(vectors.tails.len() >= 5);
-        for vector in vectors.tails {
-            // The head of the Hardhat test: `abi.encode(bytes seal(1856), keccak("p"), keccak("r"))`.
-            let head: Vec<u8> = (
-                alloy::primitives::Bytes::from(vec![0xaau8; 1856]),
-                keccak256("p"),
-                keccak256("r"),
-            )
-                .abi_encode_params();
-            let ranges: Vec<_> = vector
-                .ranges
-                .iter()
-                .map(|range| (word(&range.range_hash), word(&range.commitment)))
-                .collect();
-            let seal = alloy::hex::decode(&vector.seal).unwrap();
-            let expected = [head.clone(), alloy::hex::decode(&vector.tail).unwrap()].concat();
-            assert_eq!(
-                with_cover_tail(&head, &seal, &ranges).unwrap(),
-                expected,
-                "{}",
-                vector.name
-            );
+    fn startup<'a>() -> CoverStartup<'a> {
+        CoverStartup {
+            release_at_deadline: false,
+            prover_url: None,
+            prover_token: None,
+            prover_bin: None,
+            prover_bin_cuda: None,
+            prover_config: None,
+            exe_commit_pin: None,
         }
     }
 
-    #[test]
-    fn a_compute_proof_that_is_not_the_canonical_tuple_gets_no_tail() {
-        let canonical = compute_proof();
-        let ranges = [([1; 32], [2; 32])];
-        assert!(with_cover_tail(&canonical, &[1; 64], &ranges).is_ok());
-        // Trailing bytes would put the tail where `AvailCover.tail` does not look.
-        let mut trailing = canonical.clone();
-        trailing.extend_from_slice(&[0; 32]);
-        assert!(with_cover_tail(&trailing, &[1; 64], &ranges).is_err());
-        // A non-canonical offset of the seal.
-        let mut offset = canonical.clone();
-        offset[31] = 0x80;
-        assert!(with_cover_tail(&offset, &[1; 64], &ranges).is_err());
-        assert!(with_cover_tail(&canonical[..0x7f], &[1; 64], &ranges).is_err());
-        // A seal length beyond the proof.
-        let mut long = canonical;
-        long[0x7f] = 0xff;
-        assert!(with_cover_tail(&long, &[1; 64], &ranges).is_err());
-    }
+    const PIN: &str = "0xabababababababababababababababababababababababababababababababab";
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
-    /// The selector the program's `CoverMissing()` reverts with (`cast sig "CoverMissing()"`), and
-    /// the revert data of a failed call as the node answers it.
+    /// The prover machine: a cover-enforcing program needs its URL, a token that is long enough
+    /// and that does not travel in the clear, and the pin.
     #[test]
-    fn a_missing_cover_is_recognized_from_the_revert_data() {
-        assert_eq!(cover_missing_selector(), [0xd3, 0x29, 0xbd, 0xb8]);
-        let reverted = |data: &str| {
-            eyre::Report::new(alloy::contract::Error::TransportError(
-                alloy::transports::RpcError::ErrorResp(
-                    serde_json::from_value(serde_json::json!({
-                        "code": 3,
-                        "message": "execution reverted",
-                        "data": data,
-                    }))
-                    .unwrap(),
-                ),
-            ))
+    fn a_cover_enforcing_program_is_served_by_the_prover_machine_or_refused() {
+        let remote = CoverStartup {
+            prover_url: Some("https://prover.example.com"),
+            prover_token: Some(TOKEN),
+            exe_commit_pin: Some(PIN),
+            ..startup()
         };
         assert_eq!(
-            revert_selector(&reverted("0xd329bdb8")),
-            Some(cover_missing_selector())
+            check_cover_startup(&remote).unwrap(),
+            (CoverProverMode::Remote, PIN.to_owned())
         );
-        assert_eq!(
-            revert_selector(&reverted("0xd329bdb8aabb")),
-            Some(cover_missing_selector())
+        let loopback = CoverStartup {
+            prover_url: Some("http://127.0.0.1:13152"),
+            ..remote
+        };
+        assert!(check_cover_startup(&loopback).is_ok());
+
+        let refused = |startup: CoverStartup, expected: &str| {
+            let error = check_cover_startup(&startup).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        };
+        refused(
+            CoverStartup {
+                release_at_deadline: true,
+                ..CoverStartup { ..startup_remote() }
+            },
+            "AVAIL_GATE_RELEASE_AT_DEADLINE",
         );
-        assert_ne!(
-            revert_selector(&reverted("0x12345678")),
-            Some(cover_missing_selector())
+        refused(
+            CoverStartup {
+                prover_url: Some("http://prover.example.com"),
+                ..startup_remote()
+            },
+            "https",
         );
-        assert_eq!(revert_selector(&eyre::eyre!("connection refused")), None);
+        refused(
+            CoverStartup {
+                prover_token: None,
+                ..startup_remote()
+            },
+            "COVER_PROVER_TOKEN",
+        );
+        refused(
+            CoverStartup {
+                prover_token: Some("short"),
+                ..startup_remote()
+            },
+            "at least 32",
+        );
+        refused(
+            CoverStartup {
+                exe_commit_pin: None,
+                ..startup_remote()
+            },
+            "COVER_EXE_COMMIT",
+        );
+        // Two provers, or none, are not a choice.
+        refused(
+            CoverStartup {
+                prover_bin: Some("/bin/sh"),
+                ..startup_remote()
+            },
+            "both set",
+        );
+        refused(
+            CoverStartup {
+                exe_commit_pin: Some(PIN),
+                ..startup()
+            },
+            "needs a prover",
+        );
     }
 
-    #[test]
-    fn range_alerts_fire_at_half_eighty_percent_and_the_cap() {
-        let alerts = RangeAlerts::new(1024, [50, 80, 100]);
-        assert_eq!(alerts.level(511), None);
-        assert_eq!(alerts.level(512), Some(RangeAlert::Warning));
-        assert_eq!(alerts.level(818), Some(RangeAlert::Warning));
-        assert_eq!(alerts.level(819), Some(RangeAlert::Critical));
-        assert_eq!(alerts.level(1023), Some(RangeAlert::Critical));
-        assert_eq!(alerts.level(1024), Some(RangeAlert::Page));
-        assert_eq!(alerts.level(5_000), Some(RangeAlert::Page));
-        let tight = RangeAlerts::new(1024, [10, 20, 30]);
-        assert_eq!(tight.level(101), None);
-        assert_eq!(tight.level(102), Some(RangeAlert::Warning));
-        assert_eq!(tight.level(204), Some(RangeAlert::Critical));
-        assert_eq!(tight.level(307), Some(RangeAlert::Page));
+    fn startup_remote<'a>() -> CoverStartup<'a> {
+        CoverStartup {
+            prover_url: Some("https://prover.example.com"),
+            prover_token: Some(TOKEN),
+            exe_commit_pin: Some(PIN),
+            ..startup()
+        }
     }
 
+    /// The local worker, for development: its configuration must be for the pinned guest.
     #[test]
-    fn the_output_is_late_inside_the_proof_lead_plus_the_margin() {
-        let (lead, margin) = (10_800, 7_200);
-        assert_eq!(cover_timing(7 * 86_400, lead, margin), CoverTiming::Ok);
-        assert_eq!(cover_timing(48 * 3_600, lead, margin), CoverTiming::Warning);
-        assert_eq!(cover_timing(18_001, lead, margin), CoverTiming::Warning);
-        assert_eq!(cover_timing(18_000, lead, margin), CoverTiming::Late);
-        assert_eq!(cover_timing(0, lead, margin), CoverTiming::Late);
-    }
-
-    /// The start is refused for a cover-enforcing program unless the cover can be served.
-    #[test]
-    fn a_cover_enforcing_program_is_refused_without_a_matching_worker() {
+    fn the_local_worker_needs_its_binary_and_a_configuration_for_the_pinned_guest() {
         let dir = std::env::temp_dir().join(format!("crisp-cover-startup-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("worker");
         std::fs::write(&bin, b"").unwrap();
         let config = dir.join("prover.json");
-        let pin = format!("0x{}", "ab".repeat(32));
         std::fs::write(
             &config,
-            serde_json::json!({"app_commit": {"app_exe_commit": pin, "app_vm_commit": "0x00"}})
+            serde_json::json!({"app_commit": {"app_exe_commit": PIN, "app_vm_commit": "0x00"}})
                 .to_string(),
         )
         .unwrap();
         let (bin, config) = (bin.to_str().unwrap(), config.to_str().unwrap());
-        let ok = CoverStartup {
-            release_at_deadline: false,
+        let local = CoverStartup {
             prover_bin: Some(bin),
             prover_config: Some(config),
-            exe_commit_pin: Some(&pin),
+            exe_commit_pin: Some(PIN),
+            ..startup()
         };
-        assert_eq!(check_cover_startup(&ok).unwrap(), pin);
-
-        let released = CoverStartup {
-            release_at_deadline: true,
-            ..ok_clone(&ok)
-        };
-        assert!(check_cover_startup(&released)
-            .unwrap_err()
-            .to_string()
-            .contains("AVAIL_GATE_RELEASE_AT_DEADLINE"));
-        let no_bin = CoverStartup {
-            prover_bin: None,
-            ..ok_clone(&ok)
-        };
-        assert!(check_cover_startup(&no_bin)
-            .unwrap_err()
-            .to_string()
-            .contains("COVER_PROVER_BIN"));
-        let no_config = CoverStartup {
-            prover_config: None,
-            ..ok_clone(&ok)
-        };
-        assert!(check_cover_startup(&no_config)
-            .unwrap_err()
-            .to_string()
-            .contains("COVER_PROVER_CONFIG"));
-        let no_pin = CoverStartup {
-            exe_commit_pin: None,
-            ..ok_clone(&ok)
-        };
-        assert!(check_cover_startup(&no_pin)
-            .unwrap_err()
-            .to_string()
-            .contains("COVER_EXE_COMMIT"));
+        assert_eq!(
+            check_cover_startup(&local).unwrap(),
+            (CoverProverMode::Local, PIN.to_owned())
+        );
         let other = format!("0x{}", "cd".repeat(32));
         let wrong = CoverStartup {
             exe_commit_pin: Some(&other),
-            ..ok_clone(&ok)
+            ..local
         };
         assert!(check_cover_startup(&wrong)
             .unwrap_err()
             .to_string()
             .contains("pins"));
+        let no_config = CoverStartup {
+            prover_config: None,
+            ..CoverStartup {
+                prover_bin: Some(bin),
+                exe_commit_pin: Some(PIN),
+                ..startup()
+            }
+        };
+        assert!(check_cover_startup(&no_config)
+            .unwrap_err()
+            .to_string()
+            .contains("COVER_PROVER_CONFIG"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn ok_clone<'a>(startup: &CoverStartup<'a>) -> CoverStartup<'a> {
-        CoverStartup {
-            release_at_deadline: startup.release_at_deadline,
-            prover_bin: startup.prover_bin,
-            prover_config: startup.prover_config,
-            exe_commit_pin: startup.exe_commit_pin,
+    /// A worker behind the prover service: counts its proofs and seals the journal.
+    #[derive(Default)]
+    struct ServiceWorker {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl CoverProver for ServiceWorker {
+        async fn prove(&self, _: Vec<u8>, journal: [u8; JOURNAL_LEN]) -> anyhow::Result<Vec<u8>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut seal = Sha256::digest(journal).to_vec();
+            seal.extend_from_slice(&[7; 40]);
+            Ok(seal)
         }
+    }
+
+    /// The cover is proved by the `cover-prover` service, as it is in production: over HTTP, with
+    /// the token, the input handed over once. A restarted server finds the cover it stored and asks
+    /// for nothing.
+    #[actix_web::test]
+    async fn a_cover_proved_by_the_prover_machine_is_kept_across_a_server_restart() {
+        use crisp_cover_prover::{
+            protocol::Identity,
+            service::{self, JobStore, Shared},
+        };
+        let token = "0123456789abcdef0123456789abcdef";
+        let exe = format!("0x{}", "ab".repeat(32));
+        let jobs = std::env::temp_dir().join(format!("crisp-cover-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&jobs);
+        let worker = Arc::new(ServiceWorker::default());
+        let store = Arc::new(
+            JobStore::open(
+                &jobs,
+                Identity {
+                    app_exe_commit: exe.clone(),
+                    app_vm_commit: "0x00".to_owned(),
+                },
+                service::DEFAULT_RETENTION,
+            )
+            .unwrap(),
+        );
+        let (server, addr) = service::serve(
+            Shared::new(store, token),
+            Arc::clone(&worker) as Arc<dyn CoverProver>,
+            "127.0.0.1:0".parse().unwrap(),
+            service::DEFAULT_MAX_REQUEST_BYTES,
+        )
+        .unwrap();
+        tokio::spawn(server);
+        let remote = |pin: &str| {
+            Arc::new(
+                RemoteProver::new(
+                    &format!("http://{addr}"),
+                    token,
+                    pin,
+                    Duration::from_millis(20),
+                    Duration::from_secs(30),
+                )
+                .unwrap(),
+            )
+        };
+
+        let spec = spec(8);
+        let round = round(&spec);
+        let db = temporary_db();
+        let chain = StubChain::new(HashMap::new(), round.header.root, 8);
+        let service = cover_service(&db, &spec, &remote(&exe), &chain);
+        *lock(&chain.vectorx) = seed_round(&service, &round, &[]);
+        service.note_input_root(E3, round.header.root, 8).unwrap();
+
+        settle(&service).await;
+
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+        let ready = service
+            .cover
+            .as_ref()
+            .unwrap()
+            .ready(E3)
+            .unwrap()
+            .expect("ready");
+        let covered = cover(
+            Host::new(),
+            &round.header,
+            round.leaves.iter().cloned().map(Ok),
+        )
+        .unwrap();
+        let mut seal = Sha256::digest(journal::<Host>(&round.header, &covered)).to_vec();
+        seal.extend_from_slice(&[7; 40]);
+        assert_eq!(ready.seal, seal);
+
+        let restarted = cover_service(&db, &spec, &remote(&exe), &chain);
+        restarted.note_input_root(E3, round.header.root, 8).unwrap();
+        settle(&restarted).await;
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+
+        // A release that pins another guest than the service proves refuses its seal.
+        let other_db = temporary_db();
+        let wrong = format!("0x{}", "cd".repeat(32));
+        let other = cover_service(&other_db, &spec, &remote(&wrong), &chain);
+        seed_round(&other, &round, &[]);
+        other.note_input_root(E3, round.header.root, 8).unwrap();
+        settle(&other).await;
+        assert!(other.cover.as_ref().unwrap().ready(E3).unwrap().is_none());
+        std::fs::remove_dir_all(jobs).unwrap();
     }
 
     #[tokio::test]

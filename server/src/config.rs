@@ -97,9 +97,18 @@ pub struct Config {
     /// Each re-post pays an Avail fee again, so it is off by default.
     #[serde(default)]
     pub avail_consolidate_ranges: bool,
-    /// The OpenVM worker that proves the availability guest ("guest B") of a program that enforces
-    /// Avail availability on L1 (`availImageId() != 0`); the same binary and interface as the
-    /// compute guest's (`interfold-openvm-prover prove`). Required for such a program.
+    /// The `cover-prover` service on the prover machine that proves the availability guest ("guest
+    /// B") of a program that enforces Avail availability on L1 (`availImageId() != 0`). Guest B
+    /// needs the memory of the machine that proves the compute guest, so production proves it
+    /// there; `https`, or a loopback address (the URL carries the token).
+    #[serde(default)]
+    pub cover_prover_url: Option<String>,
+    /// The bearer token the service expects (`COVER_PROVER_TOKEN` there too), at least 32 characters.
+    #[serde(default)]
+    pub cover_prover_token: Option<String>,
+    /// For development: the OpenVM worker of guest B as a subprocess of this server, the binary and
+    /// interface of the compute guest's worker (`interfold-openvm-prover prove`). Used instead of
+    /// `COVER_PROVER_URL`, never with it.
     #[serde(default)]
     pub cover_prover_bin: Option<String>,
     /// A CUDA build of the worker, used when `probe` finds a working GPU. Optional.

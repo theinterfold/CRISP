@@ -16,7 +16,9 @@ COPY crates ./crates
 # Workspace members: Cargo loads every manifest even though the runner links neither.
 COPY extensions/core/remote-input ./extensions/core/remote-input
 COPY extensions/aztec/ingest ./extensions/aztec/ingest
-RUN cargo build --locked --release --bin program-runner
+# `cover-prover` proves the availability cover beside it (extensions/aztec/README.md): start it with
+# `--entrypoint ./target/release/cover-prover`.
+RUN cargo build --locked --release --bin program-runner --bin cover-prover
 # Mount the separately built OpenVM workers, their configuration, and the proving artifacts, and
 # set OPENVM_PROVER_BIN, OPENVM_PROVER_BIN_CUDA, OPENVM_PROVER_CONFIG and OPENVM_BACKEND.
 ENV OPENVM_BIND_ADDR=0.0.0.0:13151

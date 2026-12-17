@@ -352,9 +352,13 @@ with the same crate, proves it with the OpenVM worker, and publishes `A || B`:
   (`/state/add-result`) is checked by the program and kept durably (`avail-cover-pending-output`, answer 202) until the cover is
   **Ready** (`avail-cover`), then staged. A leaf that was never posted or proven keeps the round from publishing; there is no
   fallback, and `AVAIL_GATE_RELEASE_AT_DEADLINE=true` is refused at startup for such a program.
-- The start also needs `COVER_PROVER_BIN`, `COVER_PROVER_CONFIG` and `COVER_EXE_COMMIT` (see `.env.example`): the worker
-  configuration and the program's receipt verifier must both carry the commitment this release pins. The worker is a separate
-  process, one proof at a time; a failed proof is retried with a backoff and alerts from the third failure.
+- The proof needs about 37 GB, so it runs on the prover machine that proves the compute guest: the server hands the guest's
+  input to the `cover-prover` service there (`COVER_PROVER_URL`, `COVER_PROVER_TOKEN`; installation in
+  `../extensions/aztec/README.md`) and polls for the seal. The job is named by the journal's digest, so a restart of the
+  server or of the service never proves a statement twice. The start also needs `COVER_EXE_COMMIT` (see `.env.example`): the
+  service's worker (asked at start, and on every seal) and the program's receipt verifier must both carry the commitment this
+  release pins. `COVER_PROVER_BIN` and `COVER_PROVER_CONFIG` run the worker as a subprocess instead, for development. One proof
+  at a time; a failed proof is retried with a backoff and alerts from the third failure.
 - A cover is refused (state **Halted**, a `FATAL` log, retried every ten minutes) when the inputs are not a tree of the L1 root,
   VectorX does not hold a proof's commitment, or the round names more than 1,024 VectorX ranges, which L1 does not accept. The
   range count warns at 50%, turns critical at 80% and pages at 100% of that cap (`AVAIL_RANGE_ALERT_PERCENT`). With

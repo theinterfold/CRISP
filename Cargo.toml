@@ -4,6 +4,7 @@ members = [
   "runner",
   "program",
   "crates/avail-cover",
+  "crates/cover-prover",
   "crates/zk-inputs",
   "crates/zk-inputs-wasm",
   "crates/evm_helpers",
