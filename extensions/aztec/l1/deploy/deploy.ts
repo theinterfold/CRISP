@@ -4,8 +4,10 @@
 // without even the implied warranty of MERCHANTABILITY
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
-import hre from 'hardhat'
+import { connect } from './context'
+import { crossCheckMainnet } from './mainnet'
 import { type AztecBridge, localAztecBridge, readCrispDeployment, readDeployment, SEPOLIA_AZTEC, storeDeployment } from './networks'
+import { DRY_RUN_HINT, isMainnetRules, sendEnabled } from './safety'
 
 /** Same minimum as `CRISPProgram`: voting must last an hour, and start after the worst-case committee setup. */
 const MIN_VOTING_DURATION = 3600n
@@ -73,39 +75,31 @@ function required(name: string): string {
  * - `CRISP_AZTEC_L2_ADDRESS`: Aztec address of the deployed `crisp_aztec` (or `crisp_aztec_votes`) contract; set once on the program.
  * - `CRISP_INITIAL_OWNER`: owner of the program (default: deployer). Required on Sepolia when governance owns Interfold.
  * - `CRISP_RENOUNCE_OWNERSHIP`: `true` renounces ownership once Interfold is bound and the L2 program is set, after which
- *   nobody can change either (default: true on mainnet, false elsewhere).
+ *   nobody can change either (default: false; on mainnet use `pnpm wire:renounce`).
  * - `REDEPLOY=true`: deploy a new program even if one is recorded for this network.
  *
  * `--network mainnet` never selects an address from the CRISP deploy record (it only uses it to refuse a recorded mock) and never falls back to a mock: every address below is required, so
  * a mock verifier cannot be picked by name. It needs `INTERFOLD_ADDRESS`, `OPENVM_RECEIPT_VERIFIER`, `OPENVM_IMAGE_ID` (must
  * equal `imageId()` of that verifier, which pins the compute guest), `DATA_AVAILABILITY_VERIFIER`, `AZTEC_INBOX`, `AZTEC_OUTBOX`,
  * `AZTEC_ROLLUP_VERSION`, `CRISP_E3_PARAM_SET`, `MIN_VOTING_DURATION`, `CRISP_REMOTE_FINALITY_WINDOW`,
- * `CRISP_OUTPUT_PIPELINE_BUDGET` (all three non-zero) and `CRISP_INITIAL_OWNER`. Mock documents are always off.
+ * `CRISP_OUTPUT_PIPELINE_BUDGET` (all three non-zero) and `CRISP_INITIAL_OWNER`. Mock documents are always off. It refuses
+ * `CRISP_AZTEC_KIND=votes` (the token-weighted program is not deployed on mainnet) and checks the inputs against live state before
+ * sending anything (`crossCheckMainnet`): the Interfold and its owner, the Inbox, Outbox and rollup version against the Aztec registry's
+ * canonical rollup, and the OpenVM verifier, image id and data-availability verifier against the live `CRISPProgram`.
+ *
+ * On mainnet the script is a dry run (every check, plus a gas estimate of the deployment) unless `CRISP_SEND=true` and
+ * `CRISP_CONFIRM_CHAIN_ID=1` are set, and it only deploys: it never registers, binds, sets the L2 address or renounces, whoever
+ * the deployer is. It prints the remaining steps (`pnpm wire:set-l2`, `pnpm governance:register-calldata`, `pnpm wire:bind`,
+ * `pnpm wire:renounce`). `--network mainnetFork` runs the same code against an anvil fork (`tests/mainnet-fork.test.ts`) and
+ * records nothing.
  *
  * The L2 contract takes this program's address as an immutable and this program takes the L2 address afterwards, so
  * the intended order is: run this script, deploy `crisp_aztec` with the printed L1 address, run this script again with
- * `CRISP_AZTEC_L2_ADDRESS`. A rerun reuses the recorded program.
+ * `CRISP_AZTEC_L2_ADDRESS` (not on mainnet: `pnpm wire:set-l2`). A rerun reuses the recorded program.
  */
 export async function deploy(): Promise<void> {
-  const { ethers } = await hre.network.connect()
-  const [deployer] = await ethers.getSigners()
-  const deployerAddress = await deployer.getAddress()
-  const chain = hre.globalOptions.network ?? 'localhost'
-  const chainId = (await ethers.provider.getNetwork()).chainId
-  if (chain !== 'localhost' && chain !== 'sepolia' && chain !== 'mainnet') {
-    throw new Error(`Unsupported network ${chain}; use localhost, sepolia or mainnet`)
-  }
-  if (chain === 'sepolia' && chainId !== 11155111n) throw new Error(`Network sepolia is chain ${chainId}, expected 11155111`)
-  if (chain === 'mainnet' && chainId !== 1n) throw new Error(`Network mainnet is chain ${chainId}, expected 1`)
-  // Without these the config falls back to the public test mnemonic, whose address anyone can spend from.
-  if (chain === 'mainnet' && !process.env.PRIVATE_KEY?.trim() && !process.env.MNEMONIC?.trim()) {
-    throw new Error('PRIVATE_KEY or MNEMONIC is required on mainnet')
-  }
-  // The first account of the public Hardhat test mnemonic: anyone can sign as it.
-  if (chain === 'mainnet' && deployerAddress.toLowerCase() === '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266') {
-    throw new Error('The public Hardhat test account cannot deploy on mainnet; set PRIVATE_KEY or MNEMONIC to your own signer')
-  }
-  const mainnet = chain === 'mainnet'
+  const { ethers, chain, chainId, signer: deployer, signerAddress: deployerAddress } = await connect()
+  const mainnet = isMainnetRules(chain)
 
   const bridge: AztecBridge = mainnet
     ? {
@@ -177,6 +171,17 @@ export async function deploy(): Promise<void> {
 
   const kind = process.env.CRISP_AZTEC_KIND ?? 'zkpassport'
   if (kind !== 'zkpassport' && kind !== 'votes') throw new Error(`CRISP_AZTEC_KIND must be zkpassport or votes, got ${kind}`)
+  if (mainnet && kind === 'votes') throw new Error('CRISPAztecVotesProgram is not deployed on mainnet (CRISP_AZTEC_KIND=votes)')
+  if (mainnet) {
+    const passed = await crossCheckMainnet(ethers.provider, (address, abi) => new ethers.Contract(address, abi, ethers.provider), {
+      interfold: interfoldAddress,
+      verifier,
+      imageId,
+      dataAvailability,
+      bridge,
+    })
+    console.log(`Mainnet cross-checks passed:\n  ${passed.join('\n  ')}`)
+  }
   const contractName = kind === 'votes' ? 'CRISPAztecVotesProgram' : 'CRISPAztecProgram'
 
   const interfold = new ethers.Contract(interfoldAddress, interfoldAbi, deployer)
@@ -280,36 +285,64 @@ export async function deploy(): Promise<void> {
       bridge.outbox,
       bridge.rollupVersion,
     ]
-    const program = await ethers.deployContract(
-      contractName,
-      kind === 'zkpassport' ? [...common, allowMockDocuments, expectedParamsHash] : common,
-      deployer,
-    )
+    const args = kind === 'zkpassport' ? [...common, allowMockDocuments, expectedParamsHash] : common
+    if (mainnet && !sendEnabled(chainId)) {
+      const factory = await ethers.getContractFactory(contractName, deployer)
+      const gas = await deployer.estimateGas(await factory.getDeployTransaction(...args))
+      console.log(`Deploying ${contractName} from ${deployerAddress} simulates fine (${gas} gas).\n${DRY_RUN_HINT}`)
+      return
+    }
+    const program = await ethers.deployContract(contractName, args, deployer)
     await program.waitForDeployment()
     programAddress = await program.getAddress()
     const receipt = await program.deploymentTransaction()!.wait()
-    storeDeployment(chain, contractName, {
-      address: programAddress,
-      blockNumber: receipt!.blockNumber,
-      constructorArgs: {
-        initialOwner,
-        openVmVerifier: verifier,
-        imageId,
-        dataAvailabilityVerifier: dataAvailability,
-        minVotingDuration: minVotingDuration.toString(),
-        remoteFinalityWindow: remoteFinalityWindow.toString(),
-        outputPipelineBudget: outputPipelineBudget.toString(),
-        inbox: bridge.inbox,
-        outbox: bridge.outbox,
-        rollupVersion: bridge.rollupVersion.toString(),
-        ...(kind === 'zkpassport' ? { allowMockDocuments, expectedParamsHash } : {}),
-      },
-    })
+    if (chain !== 'mainnetFork') {
+      storeDeployment(chain, contractName, {
+        address: programAddress,
+        blockNumber: receipt!.blockNumber,
+        constructorArgs: {
+          initialOwner,
+          openVmVerifier: verifier,
+          imageId,
+          dataAvailabilityVerifier: dataAvailability,
+          minVotingDuration: minVotingDuration.toString(),
+          remoteFinalityWindow: remoteFinalityWindow.toString(),
+          outputPipelineBudget: outputPipelineBudget.toString(),
+          inbox: bridge.inbox,
+          outbox: bridge.outbox,
+          rollupVersion: bridge.rollupVersion.toString(),
+          ...(kind === 'zkpassport' ? { allowMockDocuments, expectedParamsHash } : {}),
+        },
+      })
+    }
   }
   const program = await ethers.getContractAt(contractName, programAddress, deployer)
 
+  if (mainnet) {
+    // The program is deployed and nothing else is attempted: the DAO registers it, so the wiring is its own commands, in order.
+    console.log(`
+      ${contractName} deployed (${chain}): ${programAddress}
+      Owner: ${await program.owner()}; Interfold: ${interfoldAddress}; OpenVM verifier ${verifier} (image id ${imageId})
+      Data availability verifier: ${dataAvailability}
+      Aztec Inbox ${bridge.inbox}, Outbox ${bridge.outbox}, rollup version ${bridge.rollupVersion}
+      Timing: min voting ${minVotingDuration}s, finality ${remoteFinalityWindow}s, output budget ${outputPipelineBudget}s
+      Pinned params hash: ${expectedParamsHash}; mock documents: ${allowMockDocuments}
+      L2 program: ${await program.l2Program()}
+      CRISP_AZTEC_L1_PROGRAM=${programAddress}
+
+      Next, in order (CRISP_AZTEC_L1_PROGRAM set, as the owner's key):
+        1. Deploy crisp_aztec on Aztec mainnet with this L1 address (pnpm deploy:aztec-mainnet in extensions/aztec/e2e).
+        2. CRISP_AZTEC_L2_ADDRESS=<Aztec deploy output> pnpm wire:set-l2
+        3. pnpm governance:register-calldata, and give the Safe file to the Interfold foundation for the DAO to execute.
+        4. pnpm wire:bind, once the DAO has executed it.
+        5. pnpm wire:renounce.
+      Each command is a dry run until CRISP_SEND=true and CRISP_CONFIRM_CHAIN_ID=1 are set.
+    `)
+    return
+  }
+
   // Register with Interfold and bind, as the CRISP deploy does for CRISPProgram. Governance-owned Interfolds
-  // (Sepolia, mainnet) need the same two calls from their owner.
+  // (Sepolia) need the same two calls from their owner.
   const owner = await program.owner()
   let wired = (await interfold.e3Programs(programAddress)) && (await program.interfold()) !== ethers.ZeroAddress
   if (!wired) {
@@ -339,7 +372,7 @@ export async function deploy(): Promise<void> {
   }
 
   // The owner can do nothing once both one-time calls are made; leave no key that could.
-  const renounce = (process.env.CRISP_RENOUNCE_OWNERSHIP ?? String(mainnet)) === 'true'
+  const renounce = process.env.CRISP_RENOUNCE_OWNERSHIP === 'true'
   if (renounce && (await program.interfold()) !== ethers.ZeroAddress && (await program.l2Program()) !== ethers.ZeroHash) {
     if ((await program.owner()).toLowerCase() === deployerAddress.toLowerCase()) {
       await (await program.renounceOwnership()).wait()

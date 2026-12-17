@@ -58,6 +58,15 @@ const config: HardhatUserConfig = {
       url: process.env.MAINNET_RPC_URL ?? 'http://localhost:0',
       chainType: 'l1',
     },
+    // A local anvil fork of mainnet (`anvil --fork-url …`): the mainnet checks and rules, nothing recorded. See `tests/mainnet-fork.test.ts`.
+    mainnetFork: {
+      accounts,
+      chainId: 1,
+      type: 'http',
+      url: process.env.LOCAL_FORK_URL ?? 'http://127.0.0.1:8545',
+      chainType: 'l1',
+      timeout: 120000,
+    },
   },
   paths: {
     artifacts: './artifacts',

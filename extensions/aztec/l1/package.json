@@ -12,6 +12,12 @@
     "deploy:localhost": "hardhat run deploy/deploy.ts --network localhost",
     "deploy:sepolia": "hardhat run deploy/deploy.ts --network sepolia",
     "deploy:mainnet": "hardhat run deploy/deploy.ts --network mainnet",
+    "wire:set-l2": "hardhat run deploy/wire-set-l2.ts --network mainnet",
+    "wire:bind": "hardhat run deploy/wire-bind.ts --network mainnet",
+    "wire:renounce": "hardhat run deploy/wire-renounce.ts --network mainnet",
+    "governance:register-calldata": "hardhat run deploy/register-calldata.ts --network mainnet",
+    "test:fork": "hardhat test mocha tests/mainnet-fork.test.ts",
+    "typecheck": "tsc --noEmit",
     "check:network": "hardhat run scripts/check-local-network.ts --network localhost"
   },
   "dependencies": {

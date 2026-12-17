@@ -49,7 +49,7 @@ crisp_aztec.close_round ──ROOT──▶ Outbox ─ submitInputRoot ─▶ ve
   (`CRISP_REMOTE_FINALITY_WINDOW`, `CRISP_OUTPUT_PIPELINE_BUDGET`).
 - **On chain id 1** the constructor refuses a zero `minVotingDuration`, `remoteFinalityWindow` or `outputPipelineBudget`, and
   `allowMockDocuments`.
-- **Ownership** is `Ownable2Step`. The owner's only powers are `bindInterfold` and `setL2Program`, once each; the mainnet deploy
+- **Ownership** is `Ownable2Step`. The owner's only powers are `bindInterfold` and `setL2Program`, once each; the mainnet sequence
   renounces after both. `l2Program` cannot be verified on-chain: recompute the Aztec address as described in
   [`../contracts/README.md`](../contracts/README.md#order-and-recomputing-the-address) before calling `setL2Program`. Neither contract is
   upgradeable, and an upgrade of the Interfold proxy is outside CRISP's control.
@@ -81,7 +81,9 @@ pnpm test               # unit tests: real Aztec Inbox and Outbox bytecode (v6.0
 pnpm check:network      # needs `aztec start --local-network`: sends ROUND and KEY through the live Inbox
 pnpm deploy:localhost   # CRISPAztecProgram (CRISP_AZTEC_KIND=votes: CRISPAztecVotesProgram) next to the Interfold + CRISP stack already on the local anvil
 pnpm deploy:sepolia     # Aztec testnet bridge, Interfold + CRISP from packages/crisp-contracts/deployed_contracts.json
-pnpm deploy:mainnet     # needs explicit verifier addresses and pins; never selects addresses from the CRISP deploy record or falls back to a mock (see the header of deploy/deploy.ts)
+pnpm deploy:mainnet     # dry run unless CRISP_SEND=true; see "Mainnet deployment" below
+pnpm test:fork          # needs MAINNET_FORK_RPC_URL and anvil: rehearses the mainnet sequence on a fork
+pnpm typecheck
 ```
 
 ### Deploy
@@ -105,18 +107,8 @@ version.
 On Sepolia, `SEPOLIA_GAS_PRICE` (wei) sets a fixed gas price for every transaction of the deploy. Without it ethers adds a 1 gwei
 tip, which can cost far more than Sepolia's base fee justifies.
 
-Governance-owned Interfold deployments need their owner to call `registerE3Program(program)` and then the program owner
+Governance-owned Interfold deployments (Sepolia) need their owner to call `registerE3Program(program)` and then the program owner
 `bindInterfold(interfold)`; the script prints that. Do not commit the `localhost` entry of `deployed_contracts.json`.
-
-`--network mainnet` (`MAINNET_RPC_URL`) needs `INTERFOLD_ADDRESS`, `OPENVM_RECEIPT_VERIFIER`, `OPENVM_IMAGE_ID`,
-`DATA_AVAILABILITY_VERIFIER`, `AZTEC_INBOX`, `AZTEC_OUTBOX`, `AZTEC_ROLLUP_VERSION`, `CRISP_E3_PARAM_SET`, `MIN_VOTING_DURATION`,
-`CRISP_REMOTE_FINALITY_WINDOW`, `CRISP_OUTPUT_PIPELINE_BUDGET` and `CRISP_INITIAL_OWNER`; it refuses a verifier that has no code,
-is a recorded mock, or whose `imageId()` is not `OPENVM_IMAGE_ID`, and always deploys with mock documents off. Run the checklist in
-[`../contracts/README.md`](../contracts/README.md#mainnet-checklist) first.
-
-After the L2 `CrispAztec` is deployed and bound, follow [After deploying](../contracts/README.md#after-deploying-testnet-and-mainnet):
-swap the artifact vendored by crisp-signal and crisp-mobile, check the SDK against the ABI, and smoke-test one registration and one
-vote through the website before announcing.
 
 A rerun reuses the program recorded in `deployed_contracts.json` only if its on-chain constructor immutables (verifiers, image id,
 timing, bridge, mock flag, parameter hash) and bound Interfold match what the run requests; otherwise it fails listing the
@@ -125,3 +117,30 @@ on, parameter set 4); `CRISPAztecVotesProgram` there still predates the audit fi
 `expectedParamsHash` getters). The testnet pair is `CRISPAztecProgram` `0x512499F3e42174771b3De2a0dE73549c854F1400` with `CrispAztec`
 `0x2ce63b8420957081819abd11084d3e6a7be6bed0990dd22e939e4b4f0fcba05b` (ZKPassport domain `poll-testnet.theinterfold.com`, insecure-64 keys,
 mock documents allowed); `poll.theinterfold.com` is reserved for mainnet. On mainnet the deployer must not be the public Hardhat test account.
+
+After the L2 `CrispAztec` is deployed and bound, follow [After deploying](../contracts/README.md#after-deploying-testnet-and-mainnet):
+swap the artifact vendored by crisp-signal and crisp-mobile, check the SDK against the ABI, and smoke-test one registration and one
+vote through the website before announcing.
+
+## Mainnet deployment
+
+Only `CRISPAztecProgram` goes to mainnet (`CRISP_AZTEC_KIND=votes` is refused). The CRISP team owns the program until it is wired;
+the DAO only executes `Interfold.registerE3Program`. Every command below is a dry run until `CRISP_SEND=true` **and**
+`CRISP_CONFIRM_CHAIN_ID=1` are set, and every sending command is signed by `PRIVATE_KEY` or `MNEMONIC` (never the public Hardhat
+account) of the program owner, `CRISP_INITIAL_OWNER`. Run the [mainnet checklist](../contracts/README.md#mainnet-checklist) first.
+
+| # | Step | Command |
+| --- | --- | --- |
+| 1 | Deploy the program. The inputs are required (see the header of `deploy/deploy.ts`; values: Interfold `0x28cF…c715`, OpenVM verifier `0xaf28…A330` with image id `0xf810…f06f`, DA verifier `0xa80A…BE7D`, Inbox `0x603B…B6aD`, Outbox `0xFD2a…c8D1`, rollup version `2070860440`, param set `3`). Before sending it cross-checks the Interfold and its owner, the Inbox, Outbox and version against the Aztec registry's canonical rollup, and the verifier, image id and DA verifier against the live `CRISPProgram`. It only deploys: it never registers, binds or renounces. | `pnpm deploy:mainnet`, review, then again with `CRISP_SEND=true CRISP_CONFIRM_CHAIN_ID=1`. Commit the `mainnet` entry of `deployed_contracts.json`. |
+| 2 | Deploy `crisp_aztec` on Aztec mainnet with the L1 address, then recompute its address from the class id and constructor arguments ([order and recomputing the address](../contracts/README.md#order-and-recomputing-the-address)). | `pnpm deploy:aztec-mainnet` in `extensions/aztec/e2e` (added separately) |
+| 3 | Set the L2 address, once and unchangeable. Compare the address the command prints with the Aztec deploy output. | `CRISP_AZTEC_L2_ADDRESS=0x… pnpm wire:set-l2` |
+| 4 | Write the DAO proposal: a Safe Transaction Builder file for the proposer Safe, which calls the Aragon Admin plugin to execute `Interfold.registerE3Program(program)`, plus a decoded summary with the raw `to`/`value`/`data`. Give both to the Interfold foundation. It refuses a program without an L2 address. | `pnpm governance:register-calldata` (files in `governance-out/`) |
+| 5 | Wait for the DAO to execute it, then bind. It requires `Interfold.e3Programs(program)`. | `pnpm wire:bind` |
+| 6 | Renounce ownership. It requires a bound Interfold and an L2 address; nothing can be changed afterwards. | `pnpm wire:renounce` |
+| 7 | Continue with `CrispFpc`, the board, server and keeper, then [After deploying](../contracts/README.md#after-deploying-testnet-and-mainnet). | |
+
+`pnpm test:fork` runs steps 1 and 3 to 6 on an anvil fork of mainnet (`MAINNET_FORK_RPC_URL=<public mainnet RPC>`; optional
+`MAINNET_FORK_BLOCK`): the scripts run as they would on mainnet (`--network mainnetFork`), the proposer Safe is impersonated and sends
+the emitted transaction exactly as written. Nothing reaches the real chain. Rehearse after any change to these scripts and before
+the real deploy.
+
