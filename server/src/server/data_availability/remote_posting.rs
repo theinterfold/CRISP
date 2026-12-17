@@ -21,12 +21,20 @@
 //! 4. **Read back** a posted input from Avail (`read_back_input`), which is how a replacement server
 //!    or an audit recovers the bytes from the recorded coordinates alone.
 
+mod cover_inputs;
+
 use super::*;
 use crate::server::repo::InputSnapshot;
 use crisp_remote_input::{RemoteInput, RemoteInputSource};
 use std::collections::BTreeMap;
 use tokio::time::Instant;
 use tracing::error;
+
+#[cfg(test)]
+pub(super) use cover_inputs::tests as cover_inputs_tests;
+pub(super) use cover_inputs::{
+    AvailabilityInputs, CoordinatesPage, CoverLeaf, RangeCounts, MAX_COVER_RANGES,
+};
 
 const LEAF_SCHEMA_VERSION: u32 = 1;
 const POST_SCHEMA_VERSION: u32 = 1;
@@ -124,6 +132,21 @@ struct PostRecord {
     /// after a restart.
     #[serde(default)]
     gave_up: bool,
+    /// Further inclusions of the same bytes in Avail, each with its bridge proof: any of them
+    /// proves the ciphertext available, so `availability_inputs` takes per leaf the one that keeps
+    /// the round's distinct VectorX ranges fewest.
+    #[serde(default)]
+    alternates: Vec<Alternate>,
+}
+
+/// A second inclusion of an object (`PostRecord::alternates`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Alternate {
+    publication: PendingPublication,
+    /// `None` while the bridge has no proof yet; the poll fills it in.
+    abi_proof: Option<Vec<u8>>,
+    /// Wall-clock seconds of the post, for the give-up of a proof that never comes.
+    posted_at: u64,
 }
 
 impl PostRecord {
@@ -131,6 +154,15 @@ impl PostRecord {
         decode_versioned(bytes, "Avail post", POST_SCHEMA_VERSION, |post: &Self| {
             post.schema_version
         })
+    }
+
+    /// Whether the bridge still owes a proof for this record: of its first inclusion, or of a re-post.
+    fn awaits_proof(&self) -> bool {
+        (matches!(self.state, PostState::Posted { .. }) && !self.gave_up)
+            || self
+                .alternates
+                .iter()
+                .any(|alternate| alternate.abi_proof.is_none())
     }
 
     fn is_posted(&self) -> bool {
@@ -278,15 +310,12 @@ impl RemotePosting {
     fn save_post(&self, record: &PostRecord) -> anyhow::Result<()> {
         self.posts
             .insert(record.content_hash, serde_json::to_vec(record)?)?;
-        match record.state {
-            PostState::Posted { .. } if !record.gave_up => {
-                self.awaiting_proof
-                    .insert(record.content_hash, record.e3_id.as_bytes())?;
-            }
-            _ => {
-                self.awaiting_proof.remove(record.content_hash)?;
-                lock(&self.polled).remove(&record.content_hash);
-            }
+        if record.awaits_proof() {
+            self.awaiting_proof
+                .insert(record.content_hash, record.e3_id.as_bytes())?;
+        } else {
+            self.awaiting_proof.remove(record.content_hash)?;
+            lock(&self.polled).remove(&record.content_hash);
         }
         self.posts.flush()?;
         self.awaiting_proof.flush()?;
@@ -325,7 +354,7 @@ impl RemotePosting {
     fn rebuild_awaiting_proof(&self) -> anyhow::Result<()> {
         for entry in self.posts.iter() {
             let record = PostRecord::decode(&entry?.1)?;
-            if matches!(record.state, PostState::Posted { .. }) && !record.gave_up {
+            if record.awaits_proof() {
                 self.awaiting_proof
                     .insert(record.content_hash, record.e3_id.as_bytes())?;
             }
@@ -581,6 +610,7 @@ impl AvailabilityService {
                         },
                         updated_at: now,
                         gave_up: false,
+                        alternates: Vec::new(),
                     })?;
                     if *paid_attempts >= POST_ATTEMPT_CAP {
                         lock(&remote.capped_tried).insert(hash.0);
@@ -677,11 +707,15 @@ impl AvailabilityService {
                 remote.awaiting_proof.remove(hash)?;
                 continue;
             };
-            let PostState::Posted { publication } = record.state.clone() else {
+            if !record.awaits_proof() {
                 remote.awaiting_proof.remove(hash)?;
                 continue;
-            };
-            if record.updated_at != 0
+            }
+            let mut record = record;
+            // The first inclusion is not asked again after the give-up; a re-post has its own.
+            if matches!(record.state, PostState::Posted { .. })
+                && !record.gave_up
+                && record.updated_at != 0
                 && now > record.updated_at.saturating_add(PROOF_GIVE_UP_SECONDS)
             {
                 warn!(
@@ -690,8 +724,13 @@ impl AvailabilityService {
                     hex::encode(hash),
                     PROOF_GIVE_UP_SECONDS / 86_400
                 );
-                let mut record = record;
                 record.gave_up = true;
+            }
+            record.alternates.retain(|alternate| {
+                alternate.abi_proof.is_some()
+                    || now <= alternate.posted_at.saturating_add(PROOF_GIVE_UP_SECONDS)
+            });
+            if !record.awaits_proof() {
                 remote.save_post(&record)?;
                 continue;
             }
@@ -707,24 +746,45 @@ impl AvailabilityService {
             }
             polls += 1;
             lock(&remote.polled).insert(hash, Instant::now());
-            match bridge.proof(&publication).await {
-                Ok(ProofStatus::Ready { abi_proof, .. }) => {
-                    let mut record = record;
-                    record.state = PostState::Proven {
-                        publication,
-                        abi_proof,
-                    };
-                    record.updated_at = now;
-                    remote.save_post(&record)?;
-                    ready += 1;
+            if let PostState::Posted { publication } = record.state.clone() {
+                if !record.gave_up {
+                    match bridge.proof(&publication).await {
+                        Ok(ProofStatus::Ready { abi_proof, .. }) => {
+                            record.state = PostState::Proven {
+                                publication,
+                                abi_proof,
+                            };
+                            record.updated_at = now;
+                            ready += 1;
+                        }
+                        Ok(ProofStatus::Pending) => {}
+                        Err(error) => warn!(
+                            "[e3_id={}] The bridge gave no proof for 0x{}: {error:#}",
+                            record.e3_id,
+                            hex::encode(record.content_hash)
+                        ),
+                    }
                 }
-                Ok(ProofStatus::Pending) => {}
-                Err(error) => warn!(
-                    "[e3_id={}] The bridge gave no proof for 0x{}: {error:#}",
-                    record.e3_id,
-                    hex::encode(record.content_hash)
-                ),
             }
+            for alternate in record
+                .alternates
+                .iter_mut()
+                .filter(|alternate| alternate.abi_proof.is_none())
+            {
+                match bridge.proof(&alternate.publication).await {
+                    Ok(ProofStatus::Ready { abi_proof, .. }) => {
+                        alternate.abi_proof = Some(abi_proof);
+                        ready += 1;
+                    }
+                    Ok(ProofStatus::Pending) => {}
+                    Err(error) => warn!(
+                        "[e3_id={}] The bridge gave no proof for a re-post of 0x{}: {error:#}",
+                        record.e3_id,
+                        hex::encode(record.content_hash)
+                    ),
+                }
+            }
+            remote.save_post(&record)?;
         }
         Ok(ready)
     }
@@ -754,6 +814,18 @@ impl AvailabilityService {
             }
         }
         Ok(num_inputs.saturating_sub(covered))
+    }
+
+    /// Where the inputs of a round sit on Avail (`GET /availability/coordinates/{e3}`).
+    pub fn leaf_coordinates(
+        &self,
+        e3_id: U256,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Option<CoordinatesPage>> {
+        self.remote_posting()
+            .map(|posting| posting.coordinates(e3_id, from, limit))
+            .transpose()
     }
 
     /// Whether the gate let a round compute without every post (`AVAIL_GATE_RELEASE_AT_DEADLINE`).

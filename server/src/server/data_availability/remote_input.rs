@@ -643,7 +643,7 @@ impl AvailabilityService {
         let mut released = 0;
         for entry in self.staging_expiry.scan_prefix(e3_id.to_be_bytes::<32>()) {
             let (key, held) = entry?;
-            if !expiry_of(&held).is_some_and(|expires_at| expires_at < released_before) {
+            if expiry_of(&held).is_none_or(|expires_at| expires_at >= released_before) {
                 continue;
             }
             // The counter follows each removal, so a failure later in the loop leaves it exact.

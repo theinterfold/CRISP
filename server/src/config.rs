@@ -92,6 +92,33 @@ pub struct Config {
     /// sum and the proof. Default 7200.
     #[serde(default)]
     pub avail_gate_compute_margin_seconds: Option<u64>,
+    /// Re-post the leaves that sit in the sparsest VectorX ranges of a round once its range count
+    /// reaches the critical alert level, so that fewer ranges remain (at most 1,024 are accepted).
+    /// Each re-post pays an Avail fee again, so it is off by default.
+    #[serde(default)]
+    pub avail_consolidate_ranges: bool,
+    /// The OpenVM worker that proves the availability guest ("guest B") of a program that enforces
+    /// Avail availability on L1 (`availImageId() != 0`); the same binary and interface as the
+    /// compute guest's (`interfold-openvm-prover prove`). Required for such a program.
+    #[serde(default)]
+    pub cover_prover_bin: Option<String>,
+    /// A CUDA build of the worker, used when `probe` finds a working GPU. Optional.
+    #[serde(default)]
+    pub cover_prover_bin_cuda: Option<String>,
+    /// The worker configuration of guest B (`write-config` output, absolute paths).
+    #[serde(default)]
+    pub cover_prover_config: Option<String>,
+    /// The execution commitment of guest B that this release pins (`0x` and 64 hex digits). The
+    /// worker configuration and the program's receipt verifier must both carry it.
+    #[serde(default)]
+    pub cover_exe_commit: Option<String>,
+    /// How long one proof of guest B may take. Six hours when unset.
+    #[serde(default)]
+    pub cover_prove_timeout_secs: Option<u64>,
+    /// Alert thresholds for the ranges a round's availability cover names, as percentages of the
+    /// 1,024 L1 allows: `warning,critical,page`. `50,80,100` when unset.
+    #[serde(default)]
+    pub avail_range_alert_percent: Option<String>,
     /// Maximum bytes the service accepts for unfinished availability jobs.
     #[serde(default = "default_da_pending_bytes")]
     pub data_availability_max_pending_bytes: u64,
@@ -451,6 +478,16 @@ impl Config {
         self.avail_gate_compute_margin_seconds.unwrap_or(7_200)
     }
 
+    /// `AVAIL_RANGE_ALERT_PERCENT`: the percentages of the range cap at which the cover's range
+    /// count warns, turns critical and pages.
+    pub fn avail_range_alert_percents(&self) -> Result<[u64; 3], ConfigError> {
+        parse_range_alert_percents(
+            self.avail_range_alert_percent
+                .as_deref()
+                .unwrap_or("50,80,100"),
+        )
+    }
+
     /// `AVAIL_PROOF_LEAD_SECONDS`, or the Avail finalization window when it is unset.
     pub fn avail_proof_lead(&self) -> u64 {
         self.avail_proof_lead_seconds
@@ -506,6 +543,7 @@ impl Config {
         parse_addresses("INDEX_CONTRACTS", config.index_contracts.as_deref())?;
         parse_addresses("INDEX_LOG_CONTRACTS", config.index_log_contracts.as_deref())?;
         config.validate_program()?;
+        config.avail_range_alert_percents()?;
         crate::server::fee_ticket::FeeSettings::from_config(&config)
             .map_err(|error| invalid(format!("{error:#}")))?;
         Self::validate_data_availability(
@@ -727,6 +765,27 @@ const fn is_local_chain_id(chain_id: u64) -> bool {
     matches!(chain_id, 1_337 | 31_337)
 }
 
+/// `warning,critical,page`: three ascending percentages between 1 and 100.
+fn parse_range_alert_percents(text: &str) -> Result<[u64; 3], ConfigError> {
+    let percents: Vec<u64> = text
+        .split(',')
+        .map(|part| part.trim().parse())
+        .collect::<Result<_, _>>()
+        .map_err(|_| {
+            invalid("AVAIL_RANGE_ALERT_PERCENT must be three percentages, like 50,80,100")
+        })?;
+    match percents[..] {
+        [warning, critical, page]
+            if 0 < warning && warning < critical && critical < page && page <= 100 =>
+        {
+            Ok([warning, critical, page])
+        }
+        _ => Err(invalid(
+            "AVAIL_RANGE_ALERT_PERCENT must be three ascending percentages between 1 and 100",
+        )),
+    }
+}
+
 fn invalid(message: impl Into<String>) -> ConfigError {
     ConfigError::Message(message.into())
 }
@@ -836,13 +895,38 @@ pub static CONFIG: LazyLock<Config> =
 
 #[cfg(test)]
 mod tests {
-    use super::{profile_for_param_set, BfvPreset, BfvProfile, Config};
+    use super::{parse_range_alert_percents, profile_for_param_set, BfvPreset, BfvProfile, Config};
     use config::{Config as ConfigManager, Environment};
     use std::collections::HashMap;
 
     #[derive(serde::Deserialize)]
     struct OptionalAvailConfig {
         avail_app_id: Option<u32>,
+    }
+
+    #[test]
+    fn the_range_alert_percentages_are_three_ascending_values() {
+        assert_eq!(
+            parse_range_alert_percents("50,80,100").unwrap(),
+            [50, 80, 100]
+        );
+        assert_eq!(
+            parse_range_alert_percents(" 10 , 20,30").unwrap(),
+            [10, 20, 30]
+        );
+        for bad in [
+            "",
+            "50",
+            "50,80",
+            "80,50,100",
+            "50,80,101",
+            "0,80,100",
+            "50,50,100",
+            "a,b,c",
+            "50,80,100,100",
+        ] {
+            assert!(parse_range_alert_percents(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

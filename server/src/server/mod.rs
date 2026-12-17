@@ -86,7 +86,11 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let round_ids = sled_db.round_ids()?;
     let fee_round_ids = round_ids.clone();
     let disk = sled_db.clone();
-    let availability = Arc::new(AvailabilityService::new(&sled_db.db, &CONFIG)?);
+    let availability = Arc::new(
+        AvailabilityService::new(&sled_db.db, &CONFIG)?
+            .with_cover(&sled_db.db, &CONFIG)
+            .await?,
+    );
     availability.validate_onchain_configuration().await?;
     tokio::spawn(supervise("data-availability worker", {
         let availability = Arc::clone(&availability);
