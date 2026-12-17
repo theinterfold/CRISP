@@ -722,7 +722,7 @@ enum Backend {
 /// `publishInput` needs this service's signature, so a refusal would let any account stop a slot
 /// owner from voting.
 #[derive(Clone, Copy)]
-struct RelayPolicy {
+pub(in crate::server) struct RelayPolicy {
     /// False when nothing may be relayed: on Ethereum mainnet without `MAINNET_RELAY`, or with a
     /// limit of zero. This also stops jobs that were chosen for the relay earlier.
     enabled: bool,
@@ -793,6 +793,10 @@ pub struct AvailabilityService {
     /// The bytes held in `remote_objects`, in total and by round, so admitting an object reads two
     /// numbers instead of every stored object (`remote_input`). Changed only under `storage`.
     staged_bytes: Arc<Mutex<remote_input::StagedBytes>>,
+    /// Puts the files of large values on the disk, when the database's directory is known: a staged
+    /// ciphertext is a file there, which `Tree::flush` does not sync, and it must be on the disk
+    /// before its attestation is signed (the same goes for a held output).
+    blob_sync: Option<Arc<crate::server::database::BlobSync>>,
     /// The tags of the staging passes used, keyed by round and tag (`staging_pass`).
     staging_tags: Tree,
     /// The fee tickets handed out, per credential, round and day (`fee_ticket`). Kept here so that
@@ -927,6 +931,7 @@ impl AvailabilityService {
                 fee_ledger: FeeLedger::open(db)?,
                 remote: RemoteInputs::from_config(config)?,
                 remote_posting,
+                blob_sync: None,
                 cover: None,
                 input_duration_seconds: config.e3_duration,
                 proof_lead_seconds: config.avail_proof_lead(),
@@ -1400,6 +1405,13 @@ impl AvailabilityService {
         }
 
         Ok(Some((&job).into()))
+    }
+
+    /// Tell the service where the database lives, so a staged ciphertext is on the disk before its
+    /// attestation is signed (`make_staged_durable`), and a held output before it is acknowledged.
+    pub fn with_database_dir(mut self, database: &std::path::Path) -> Self {
+        self.blob_sync = Some(Arc::new(crate::server::database::BlobSync::new(database)));
+        self
     }
 
     pub fn object(&self, hash: &str) -> anyhow::Result<Option<Vec<u8>>> {
@@ -2814,7 +2826,7 @@ impl AvailabilityService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::server) mod tests {
     use super::*;
     use crate::server::rate_limit::RateLimiter;
     use alloy::providers::ProviderBuilder;
@@ -2825,7 +2837,7 @@ mod tests {
         sled::Config::new().temporary(true).open().unwrap()
     }
 
-    pub(super) fn default_relay() -> RelayPolicy {
+    pub(in crate::server) fn default_relay() -> RelayPolicy {
         RelayPolicy::new(31_337, false, 3, None, None)
     }
 
@@ -2835,7 +2847,7 @@ mod tests {
 
     /// A service over `db`. A second service over the same `db` shares only the durable state of
     /// the first, as after a restart.
-    pub(super) fn test_service_on(
+    pub(in crate::server) fn test_service_on(
         db: &Db,
         max_pending_bytes: u64,
         relay: RelayPolicy,
@@ -2879,6 +2891,7 @@ mod tests {
             fee_ledger: FeeLedger::open(db).unwrap(),
             remote: None,
             remote_posting: None,
+            blob_sync: None,
             cover: None,
             input_duration_seconds: 0,
             proof_lead_seconds: 0,

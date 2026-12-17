@@ -102,8 +102,23 @@ The server exposes several RESTful API endpoints:
   from their wallet).
 - `GET /availability/coordinates/{e3_id}?from=&limit=`: only with a remote program. Where each input of a round sits on Avail
   (`index`, `ct_hash`, Avail block hash and number, extrinsic index) and, once the post is proven, its ABI-encoded bridge proof; a
-  page of 1,000 (at most 5,000) from input `from`, `next` when there is more. Public data only: a voter or a replacement operator
+  page of 200 (at most 500) from input `from`, `next` when there is more. A page costs 1 unit of the caller's read window plus 1
+  for each 10 records asked for. Public data only: a voter or a replacement operator
   can post a missing ciphertext, or rebuild the availability cover, without this database.
+- `GET /availability/objects/{content_hash}?e3_id=`: the bytes behind a hash: an output this server holds, and with `e3_id` the
+  ciphertext staged for that round, served as soon as the server attested it, not only after the Aztec epoch that holds its input is
+  proven. A client uses it to read a slot's head (for a parent) that it did not stage itself. It costs 2 units of the read window.
+- `GET /voting/remote-input/config` names a node only if `AZTEC_PUBLIC_NODE_URL` is set; `AZTEC_NODE_URL`, which can carry a paid
+  plan's key, is never served.
+- `POST /state/add-result` is the program server's callback and is for the tunnel: through the reverse proxy (any request with
+  `X-Forwarded-For` or `Forwarded`) it answers 404 unless `CALLBACK_LOOPBACK_ONLY=false`, which a program server that calls back
+  through the public URL needs; from the tunnel it is charged to its caller before its body is read. Its failure text is logged as a bounded, escaped excerpt.
+- Every route that reads a request body of megabytes charges the caller's window first (`/voting/remote-input`,
+  `/voting/broadcast`, `/state/add-result`); bodies are capped at what the route needs (2 MiB plus a pass for the staging routes,
+  16 KiB for the read routes). `/chain/read` and `/chain/rpc` give a node error as a fixed message (a revert's reason is kept), and
+  `/chain/read` holds a Multicall3 call to the same allowlist as a direct call; an `eth_getLogs` over `/chain/rpc` is charged for
+  the upstream windows it opens (as `/chain/logs` is; one unit when the index answers or the range is one window), at most 4 go in a
+  batch, and an answer holds at most 20,000 logs.
 - `GET /availability/cover/{e3_id}`: only when the program enforces an availability cover (see below; 404 otherwise). The state of
   the round's cover (`tracking`, `awaiting_seal`, `proving`, `ready`, `halted`, `not_required`) and, once the cover and the compute guest's output
   both exist, `output.proof` (the compute proof with the cover appended), `ciphertext_hash` and `ciphertext_commitment`: what
@@ -158,8 +173,8 @@ which the server reads from the Aztec node (`CrispAztec`'s `census_count` and `i
 fee payer's policy (`CrispFpc`'s `policy`, read through the node and kept for five minutes). The model is
 measured on the live testnet (`../extensions/aztec/contracts/crisp_fpc/README.md`, "Sizing"): a registration
 costs `787 793 + 271 251·h` L2 gas with `h` the one bits of the census index, a cast `794 684 + 275 580 +
-270 834·(h − 1)` with `h` the trailing ones of the input index. The server signs `(800 000 + 276 000·h) × 1.2`,
-which bounds both, and a registration adds `33 140` L2 gas for each zero bit of its census index below the
+270 834·(h − 1)` with `h` the trailing ones of the input index. The server signs `(850 000 + 276 000·h) × 1.2`
+(the fixed part carries 50 000 for the replay set of #68, whose cost is not measured yet), which bounds both, and a registration adds `33 140` L2 gas for each zero bit of its census index below the
 tree's depth (the `lean_insert` stores of new nodes). The limit covers the dearest *total* among the next
 `FEE_INDEX_SLACK` leaves (default 32, at least 8: the server refuses to start with less), because others add
 leaves between the issue and the inclusion and a transaction that finds more than the limit covers runs out of gas
@@ -351,6 +366,57 @@ bodies that fit it.
 Tests: `cargo test -p crisp fee_ticket`; the checks that need `bb` 6.0.0 or the Aztec testnet are `#[ignore]`d
 (`cargo test -p crisp -- --ignored bb_verifies_the_fixture`, and `AZTEC_NODE_URL=… FEE_FPC_ADDRESS=…
 AZTEC_CONTRACT_ADDRESS=… cargo test -p crisp -- --ignored registry_reads_the_testnet chain_reads_the_testnet`).
+
+## Handing a round to the program server
+
+When a remote round's root has arrived and every input is posted, the server sends the program server (`program-runner openvm`) the
+whole round in one `POST /run_compute`. The body is written an input at a time (the server holds the inputs, not a second copy as
+JSON) with its `Content-Length` known, but the prover reads all of it, and refuses a body over `OPENVM_MAX_REQUEST_BYTES`
+(128 MiB when unset: 182 secure-8192 inputs, found by an audit, nothing in this repository set it before).
+
+| | per input | 1,000 inputs | 3,000 inputs | 4,000 inputs |
+| --- | --- | --- | --- | --- |
+| JSON body (secure-8192, ciphertext 368,666 B) | 737,457 B | 0.69 GiB | 2.06 GiB | 2.75 GiB |
+
+For rounds of up to 4,000 inputs set, **on the prover (the program-runner's environment)**:
+
+```
+OPENVM_MAX_REQUEST_BYTES=3221225472     # 3 GiB; the body of 4,000 inputs is 2.75 GiB
+OPENVM_BODY_TIMEOUT_SECS=1800           # the default is 120 s, which 3,000 inputs need 147 Mbit/s to meet through the tunnel
+```
+
+and **on this server**, the same two numbers, so a round that does not fit is refused here, with an alert, and not after the vote:
+
+```
+PROGRAM_SERVER_MAX_REQUEST_BYTES=3221225472
+PROGRAM_SERVER_TIMEOUT_SECONDS=1800
+```
+
+The prover host needs memory for the body and its parse (about twice the body). A request over `PROGRAM_SERVER_MAX_REQUEST_BYTES`
+raises `compute_request_too_large` (page) every 15 minutes and is retried every minute until the limits are raised. A computation
+that has been submitted for `COMPUTE_RETRY_SECONDS` (30 h, above the prover's `OPENVM_PROVE_TIMEOUT_SECS` of 24 h, so a
+proof within its budget is never proved twice) with no output from the program server is submitted again (`compute_retried`); a
+program server that answers 429 to that (its one proof slot is taken) is taken to be still computing: the round keeps its
+status and is asked about again in 30 minutes, not after the whole interval. An output already held, or a round found too large a moment ago, is not read and built again. Not done: a cap on the number of leaves a round takes (it needs the size a rehearsal has actually computed),
+and the prover fetching inputs by hash instead of one body.
+
+## Alerts
+
+Alerts a monitor can act on are written to the journal as one line, `CRISP_ALERT ` and a JSON object
+`{"severity":"warning|critical|page","code":...,"e3_id":...,"message":...}` (the message is JSON-escaped, so what it quotes cannot
+start a line of its own). Codes: `cover_waits_for_seal` and `cover_output_not_staged` (the output is not staged and the compute
+deadline is near; `page` when late), `cover_halted` (the cover cannot be built now), `cover_prove_failed`, `cover_ranges` (the
+VectorX range count of a round; severity by level), `compute_retried`, `compute_request_too_large`, `compute_failed_callback`
+(the unauthenticated callback says the proof failed), `posting_gate_late` (inputs not on Avail and the deadline near),
+`input_accepted_without_bytes`, `avail_post_capped`, `fee_budget_spent`, `fee_count_slots_disagree`, `fee_tickets_suspended`.
+The line is `[timestamp] [file:line] - CRISP_ALERT {...}`: search for the marker, and read `code`, `severity` and `e3_id` only
+(`message` can quote text of a worker or a caller; keys may be added). The lines written before stay.
+
+Large values (a staged ciphertext, the ingest's copy of an input, a held output) are files that sled does not sync. The server syncs
+the files written since its last sync after each of those writes, one scan at a time. A staged ciphertext and a held output sync
+outside the storage locks (a staged one is checked to be still there before it is attested); the ingest's copy syncs under the
+store's write lock, once for each input the ingest stores. sled does not say which file it wrote, so a scan costs the size of
+`blobs/`.
 
 ## Availability cover (programs that enforce Avail availability on L1)
 

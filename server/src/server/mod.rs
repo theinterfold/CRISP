@@ -5,6 +5,7 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
 mod access_log;
+mod alerts;
 mod app_data;
 mod data_availability;
 mod database;
@@ -88,6 +89,7 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let disk = sled_db.clone();
     let availability = Arc::new(
         AvailabilityService::new(&sled_db.db, &CONFIG)?
+            .with_database_dir(std::path::Path::new(pathdb))
             .with_cover(&sled_db.db, &CONFIG)
             .await?,
     );
@@ -166,6 +168,9 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .app_data(web::Data::from(availability.clone()))
             .app_data(rate_limiter.clone())
             .app_data(chain_rate_limiter.clone())
+            .app_data(web::Data::new(routes::CallbackPolicy {
+                loopback_only: CONFIG.callback_loopback_only,
+            }))
             .configure(|config| {
                 if let Some(service) = &enroll_service {
                     config.app_data(service.clone());

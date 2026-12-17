@@ -150,9 +150,9 @@ census index is the all-ones one (65,535), where there are no zero bits: 5,127,8
 zero bits) costs 787,793 + 271,251 + 15 × 33,140 = 1,556,144, which a model counting hashes alone would put at 1.06M. (The fee-per-hash points above were all measured
 at indices whose lower bits are all ones, so they carry no zero-bit term.)
 
-`max_l2_gas(register, index) = 800,000 + 276,000 × set bits + 33,140 × zero bits` with the depth fixed at 16 (zero bits = 16 − set bits, an upper bound for a smaller tree), `max_l2_gas(cast, index) = 800,000 + 276,000 × trailing ones`, then +20% margin
+`max_l2_gas(register, index) = 850,000 + 276,000 × set bits + 33,140 × zero bits` with the depth fixed at 16 (zero bits = 16 − set bits, an upper bound for a smaller tree), `max_l2_gas(cast, index) = 850,000 + 276,000 × trailing ones`, then +20% margin
 (round up), capped at the policy's 6.5M: ~1.0M for a ballot or a registration at an index with no hashes, up to ~6.3M at 16 hashes (the policy ceiling cuts it only above that). `max_da_gas` = 1,200 + 64 × (zero bits of the
-index below the tree depth) for a registration, 1,200 for a ballot, capped at 2,560. A ticket sized to its action costs the FPC nothing extra when the transaction
+index below the tree depth) for a registration, 1,264 for a ballot (the replay set adds 64), capped at 2,560. A ticket sized to its action costs the FPC nothing extra when the transaction
 is cheap (gas is charged as used) but bounds a stolen or leaked ticket to that action's price instead of the ceiling. The issuer needs the index, which it
 has: the census / input count of the round.
 

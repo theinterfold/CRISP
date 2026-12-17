@@ -164,8 +164,8 @@ mod tests {
         let signature = ticket["signature"].as_str().unwrap();
         assert!(signature.starts_with("0x") && signature.len() == 2 + 128);
         // The limits the transaction must declare, as decimal strings.
-        assert_eq!(ticket["maxL2Gas"], "960000");
-        assert_eq!(ticket["maxDaGas"], "1200");
+        assert_eq!(ticket["maxL2Gas"], "1020000");
+        assert_eq!(ticket["maxDaGas"], "1264");
 
         let refused = |status: StatusCode, request: Value| {
             let app = &app;

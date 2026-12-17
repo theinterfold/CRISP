@@ -1088,6 +1088,14 @@ impl FeeTicketService {
                 log::error!(
                     "ALERT fee tickets: round {round_id}, {tree:?}: {message}; check FEE_CENSUS_COUNT_SLOT and FEE_INPUT_COUNT_SLOT"
                 );
+                crate::server::alerts::raise(
+                    crate::server::alerts::Severity::Critical,
+                    "fee_count_slots_disagree",
+                    Some(&round_id.to_string()),
+                    &format!(
+                        "{tree:?}: {message}; check FEE_CENSUS_COUNT_SLOT and FEE_INPUT_COUNT_SLOT"
+                    ),
+                );
                 Err(FeeError::Unavailable(
                     "The tree of this round cannot be sized right now".to_owned(),
                 ))
@@ -1299,6 +1307,12 @@ impl FeeTicketService {
                          tickets are suspended, check FEE_CENSUS_COUNT_SLOT and FEE_INPUT_COUNT_SLOT",
                         round(&e3_id)
                     );
+                    crate::server::alerts::raise(
+                        crate::server::alerts::Severity::Page,
+                        "fee_tickets_suspended",
+                        Some(&e3_id.to_string()),
+                        &format!("the count slots do not match the server's index: {message}; tickets are suspended"),
+                    );
                     self.degraded.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -1420,6 +1434,12 @@ impl FeeTicketService {
             {
                 log::warn!(
                     "[e3_id={e3_id}] Fee ticket budget spent ({refusal:?}): tickets are refused until it renews or is raised"
+                );
+                crate::server::alerts::raise(
+                    crate::server::alerts::Severity::Critical,
+                    "fee_budget_spent",
+                    Some(&e3_id.to_string()),
+                    &format!("the fee ticket budget is spent ({refusal:?}): voters are refused tickets until it renews or is raised"),
                 );
             }
         }

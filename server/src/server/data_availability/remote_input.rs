@@ -170,6 +170,8 @@ pub struct RemoteInputRequest {
     pub commitment: B256,
     pub parent_index_plus_one: u64,
     pub staging_pass: StagingPassSubmission,
+    /// Who sent it, as the rate limiter knows them: junk proofs are held against the sender.
+    pub caller: String,
 }
 
 /// Why a round does not accept a staged input, judged from the chain facts of its L1 request.
@@ -487,17 +489,31 @@ impl AvailabilityService {
     /// The staged bytes are bounded like the pending objects of the L1 path. Unlike that path they
     /// are not backed by a verified proof, so the bound, the round's share of it and the caller
     /// limits of the route are all that stop unproved bytes from filling the allowance.
-    pub(super) fn admit_remote_object(
+    pub(in crate::server) fn admit_remote_object(
         &self,
         e3_id: U256,
         content_hash: B256,
         ciphertext: &[u8],
         expires_at: u64,
     ) -> anyhow::Result<()> {
+        let key = staging_key(e3_id, content_hash);
+        self.store_remote_object(e3_id, content_hash, ciphertext, expires_at)?;
+        self.confirm_staged(key)
+    }
+
+    /// The bytes and their expiry, stored and counted under the storage lock, together: a release
+    /// takes the same lock, so it sees both or neither.
+    fn store_remote_object(
+        &self,
+        e3_id: U256,
+        content_hash: B256,
+        ciphertext: &[u8],
+        expires_at: u64,
+    ) -> anyhow::Result<()> {
+        let key = staging_key(e3_id, content_hash);
         let _storage = lock(&self.storage);
         self.ensure_remote_capacity(e3_id, content_hash, ciphertext.len())?;
         self.ensure_census_capacity(e3_id, content_hash, ciphertext.len())?;
-        let key = staging_key(e3_id, content_hash);
         if !self.remote_objects.contains_key(key)? {
             self.remote_objects.insert(key, ciphertext)?;
             lock(&self.staged_bytes).add(e3_id, ciphertext.len() as u64);
@@ -510,6 +526,34 @@ impl AvailabilityService {
         })?;
         self.staging_expiry.flush()?;
         Ok(())
+    }
+
+    /// Put the stored bytes on the disk, outside the storage lock (the scan of the blob directory
+    /// must not hold up every other staging), and check that they are still there before the
+    /// caller signs: a release that landed during the scan removed them and their expiry, and an
+    /// attestation for deleted bytes is the loss this exists to prevent.
+    fn confirm_staged(&self, key: [u8; 64]) -> anyhow::Result<()> {
+        self.make_staged_durable()?;
+        let _storage = lock(&self.storage);
+        anyhow::ensure!(
+            self.remote_objects.contains_key(key)?,
+            "the staged bytes were released while they were put on the disk; stage them again"
+        );
+        Ok(())
+    }
+
+    /// Put the file sled wrote for a staged ciphertext on the disk. A secure-size ciphertext is past
+    /// sled's inline threshold, so it is a file under `blobs/`, which `Tree::flush` does not sync
+    /// (recovery skips a log entry whose file is missing). The attestation outlives a crash or a
+    /// power loss, so the bytes must too, or an input the chain accepted has no bytes anywhere.
+    /// Files already synced are not synced again.
+    fn make_staged_durable(&self) -> anyhow::Result<usize> {
+        let Some(blobs) = &self.blob_sync else {
+            return Ok(0);
+        };
+        blobs
+            .sync_new()
+            .map_err(|error| anyhow::anyhow!("could not sync the staged ciphertext: {error}"))
     }
 
     /// Whether `len` more bytes fit the staging allowance, and the share of it that the round may
@@ -1151,5 +1195,71 @@ mod tests {
             .remote_object(round, keccak256(b"legacy"))
             .unwrap()
             .is_some());
+    }
+
+    /// A staged secure-size ciphertext is a file of its own under `blobs/` (past sled's inline
+    /// threshold), which `Tree::flush` does not sync; the file is synced before the attestation is
+    /// signed, and files already synced are not synced again.
+    #[test]
+    fn a_staged_ciphertext_file_is_synced_before_the_attestation_is_signed() {
+        use crate::server::data_availability::tests::{default_relay, test_service_on};
+        let dir =
+            std::env::temp_dir().join(format!("crisp-staged-blob-{:016x}", rand::random::<u64>()));
+        let db = sled::Config::new().path(&dir).open().unwrap();
+        let service = test_service_on(&db, 1 << 30, default_relay()).with_database_dir(&dir);
+        let blobs = || {
+            std::fs::read_dir(dir.join("blobs"))
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        };
+        let before = blobs();
+        let bytes = vec![0x5a; 368_666];
+        service
+            .admit_remote_object(U256::from(1), keccak256(&bytes), &bytes, 100)
+            .unwrap();
+        assert!(blobs() > before, "the ciphertext is a file of its own");
+        // The file is there to be synced (a margin of a couple of seconds is looked at again).
+        assert!(service.make_staged_durable().unwrap() >= 1);
+        // The same bytes again need no new file and no sync error.
+        service
+            .admit_remote_object(U256::from(1), keccak256(&bytes), &bytes, 200)
+            .unwrap();
+        drop(service);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A release that lands while the bytes are being put on the disk removes them and their
+    /// expiry: the admission then refuses to go on, so no attestation is signed for bytes that are
+    /// gone.
+    #[test]
+    fn a_release_during_the_sync_stops_the_attestation_for_deleted_bytes() {
+        use crate::server::data_availability::tests::{default_relay, test_service_on};
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let service = test_service_on(&db, 1 << 30, default_relay());
+        let round = U256::from(3);
+        let bytes = vec![0x42; 5_000];
+        let hash = keccak256(&bytes);
+        let key = staging_key(round, hash);
+
+        // The first part of the admission is done; the sync is about to start.
+        service
+            .store_remote_object(round, hash, &bytes, 100)
+            .unwrap();
+        assert!(service.remote_object(round, hash).unwrap().is_some());
+        // The round's cleanup lands in the window.
+        assert_eq!(service.release_remote_objects(round).unwrap(), 1);
+        let refused = service.confirm_staged(key).unwrap_err();
+        assert!(refused.to_string().contains("released"), "{refused}");
+        // Nothing of the staged bytes or their expiry is left behind.
+        assert!(service.remote_object(round, hash).unwrap().is_none());
+        assert!(service.staging_expiry.get(key).unwrap().is_none());
+
+        // Without a release the same two steps admit the object, and its expiry is kept.
+        service
+            .store_remote_object(round, hash, &bytes, 100)
+            .unwrap();
+        service.confirm_staged(key).unwrap();
+        assert!(service.staging_expiry.get(key).unwrap().is_some());
     }
 }

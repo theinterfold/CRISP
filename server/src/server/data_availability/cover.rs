@@ -35,6 +35,7 @@ use super::remote_posting::{
     avail_proof_of, AvailabilityInputs, CoverLeaf, RangeCounts, MAX_COVER_RANGES,
 };
 use super::*;
+use crate::server::alerts;
 use async_trait::async_trait;
 use avail_cover::{abi_encode_tail, cover, journal, AvailProof, Header, Host, Leaf, JOURNAL_LEN};
 use sha2::{Digest, Sha256};
@@ -337,6 +338,8 @@ pub(super) fn cover_timing(seconds_left: u64, proof_lead: u64, margin: u64) -> C
 pub(super) struct CoverPipeline {
     records: Tree,
     pending: Tree,
+    /// Puts the file of a held output (a large value) on the disk: set by `with_cover`.
+    blob_sync: Option<Arc<crate::server::database::BlobSync>>,
     chain_id: u64,
     program: [u8; 20],
     /// The worker of this host, for development. Without one the cover is proved elsewhere and its
@@ -432,6 +435,7 @@ impl CoverPipeline {
             prover: settings.prover,
             chain: settings.chain,
             exe_commit: settings.exe_commit,
+            blob_sync: None,
             prepared: Mutex::default(),
             build_slot: Semaphore::new(1),
             seal_slots: Semaphore::new(MAX_CONCURRENT_SEALS),
@@ -492,6 +496,18 @@ impl CoverPipeline {
             Some(serde_json::to_vec(output)?),
         )?;
         self.pending.flush()?;
+        self.sync_blobs()?;
+        Ok(())
+    }
+
+    /// A held output is a large value: its file is on the disk before the callback is answered, or
+    /// a crash would lose the compute guest's output and cost a second proof.
+    fn sync_blobs(&self) -> anyhow::Result<()> {
+        if let Some(blobs) = &self.blob_sync {
+            blobs.sync_new().map_err(|error| {
+                anyhow::anyhow!("could not sync the held output to the disk: {error}")
+            })?;
+        }
         Ok(())
     }
 
@@ -501,6 +517,7 @@ impl CoverPipeline {
             self.pending
                 .insert(round_key(e3_id), serde_json::to_vec(&output)?)?;
             self.pending.flush()?;
+            self.sync_blobs()?;
         }
         Ok(())
     }
@@ -550,6 +567,11 @@ impl CoverPipeline {
                 true
             }
         }
+    }
+
+    /// `vectorx.dataRootCommitments(rangeHash)`.
+    pub(super) async fn chain_commitment(&self, range_hash: [u8; 32]) -> anyhow::Result<[u8; 32]> {
+        self.chain.range_commitment(range_hash).await
     }
 
     fn cached_prepared(&self, e3_id: U256, root: [u8; 32], n: u64) -> Option<Arc<Prepared>> {
@@ -716,26 +738,43 @@ fn build_cover(
     })
 }
 
+/// Why the ranges of a cover could not be resolved against VectorX, and which range hashes are to
+/// blame.
+struct RangeFailure {
+    reason: String,
+    offending: Vec<[u8; 32]>,
+}
+
 /// Pair each range hash with its VectorX commitment, ascending by commitment, and require that they
 /// are exactly the commitments the cover used, one range hash for each.
 async fn resolve_ranges(
     chain: &dyn CoverChain,
     built: &Built,
-) -> anyhow::Result<Result<Vec<([u8; 32], [u8; 32])>, String>> {
+) -> anyhow::Result<Result<Vec<([u8; 32], [u8; 32])>, RangeFailure>> {
     let mut ranges = Vec::with_capacity(built.range_hashes.len());
     for range_hash in &built.range_hashes {
         ranges.push((*range_hash, chain.range_commitment(*range_hash).await?));
     }
     ranges.sort_by_key(|(_, commitment)| *commitment);
     let commitments: Vec<[u8; 32]> = ranges.iter().map(|(_, commitment)| *commitment).collect();
-    if commitments.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Ok(Err("two range hashes have the same commitment".to_owned()));
+    if let Some(pair) = ranges.windows(2).find(|pair| pair[0].1 == pair[1].1) {
+        return Ok(Err(RangeFailure {
+            reason: "two range hashes have the same commitment".to_owned(),
+            offending: vec![pair[0].0, pair[1].0],
+        }));
     }
     if commitments != built.commitments {
-        return Ok(Err(
-            "the commitments VectorX holds for the proofs' ranges are not the ones the cover used"
+        // The ranges whose commitment is not one the cover used: their proofs are the suspect.
+        let offending = ranges
+            .iter()
+            .filter(|(_, commitment)| !built.commitments.contains(commitment))
+            .map(|(range_hash, _)| *range_hash)
+            .collect();
+        return Ok(Err(RangeFailure {
+            reason: "the commitments VectorX holds for the proofs' ranges are not the ones the cover used"
                 .to_owned(),
-        ));
+            offending,
+        }));
     }
     Ok(Ok(ranges))
 }
@@ -852,6 +891,14 @@ impl AvailabilityService {
             .is_some_and(|output| output.staged)
     }
 
+    /// Whether the compute guest's output for the round reached this server: held for its cover, or
+    /// staged. A round that has not got it back may have lost the proof.
+    pub fn compute_output_received(&self, e3_id: U256) -> bool {
+        self.cover
+            .as_ref()
+            .is_some_and(|cover| cover.pending_output(e3_id).ok().flatten().is_some())
+    }
+
     /// Judge the time left to the compute deadline against the output that is not staged yet,
     /// raising an alert on every call from the point the round is at risk.
     pub fn assess_cover_timing(&self, e3_id: U256, seconds_left: u64) -> CoverTiming {
@@ -870,6 +917,29 @@ impl AvailabilityService {
         };
         if !cover.should_log(e3_id, kind, 0, every) {
             return timing;
+        }
+        let code = if state == "awaiting_seal" {
+            "cover_waits_for_seal"
+        } else {
+            "cover_output_not_staged"
+        };
+        let text = format!(
+            "{seconds_left} s remain to the compute deadline and the output is not staged (cover {state})"
+        );
+        match timing {
+            CoverTiming::Late => alerts::raise(
+                alerts::Severity::Page,
+                code,
+                Some(&e3_id.to_string()),
+                &text,
+            ),
+            CoverTiming::Warning => alerts::raise(
+                alerts::Severity::Warning,
+                code,
+                Some(&e3_id.to_string()),
+                &text,
+            ),
+            CoverTiming::Ok => {}
         }
         match timing {
             CoverTiming::Late => error!(
@@ -1304,6 +1374,19 @@ impl AvailabilityService {
             RangeAlert::Critical => error!("CRITICAL {message}"),
             RangeAlert::Page => error!("PAGE {message}"),
         }
+        alerts::raise(
+            match level {
+                RangeAlert::Warning => alerts::Severity::Warning,
+                RangeAlert::Critical => alerts::Severity::Critical,
+                RangeAlert::Page => alerts::Severity::Page,
+            },
+            "cover_ranges",
+            Some(&e3_id.to_string()),
+            &format!(
+                "{} VectorX range(s) now, projected {}; the program accepts at most {MAX_COVER_RANGES}",
+                counts.distinct, counts.projected
+            ),
+        );
     }
 
     /// Re-post the leaves of the sparsest ranges in the background, enough to bring the count back
@@ -1415,7 +1498,20 @@ impl AvailabilityService {
         };
         let ranges = match resolve_ranges(cover.chain.as_ref(), &built).await? {
             Ok(ranges) => ranges,
-            Err(reason) => return Err(PrepareError::Halt(reason)),
+            Err(failure) => {
+                // The posts of the offending ranges are asked of the bridge again: a proof VectorX
+                // does not back is not kept for good.
+                let offending: HashSet<[u8; 32]> = failure.offending.iter().copied().collect();
+                match posting.demote_ranges(e3_id, n, &offending) {
+                    Ok(0) => {}
+                    Ok(dropped) => warn!(
+                        "[e3_id={e3_id}] {dropped} bridge proof(s) under {} range(s) VectorX does not back are asked for again",
+                        offending.len()
+                    ),
+                    Err(error) => warn!("[e3_id={e3_id}] Could not demote the proofs of the offending ranges: {error:#}"),
+                }
+                return Err(PrepareError::Halt(failure.reason));
+            }
         };
         Ok(Prepared {
             journal_sha256: Sha256::digest(built.journal).into(),
@@ -1478,6 +1574,12 @@ impl AvailabilityService {
         reason: String,
     ) -> anyhow::Result<()> {
         error!("[e3_id={e3_id}] FATAL: no availability cover can be built now: {reason}");
+        alerts::raise(
+            alerts::Severity::Page,
+            "cover_halted",
+            Some(&e3_id.to_string()),
+            &format!("no availability cover can be built now: {reason}"),
+        );
         cover.update_if(
             e3_id,
             root,
@@ -1609,6 +1711,14 @@ impl AvailabilityService {
                 )?;
                 error!(
                     "[e3_id={e3_id}] ALERT: proving the availability cover failed (attempt {attempts}): {reason}"
+                );
+                alerts::raise(
+                    alerts::Severity::Critical,
+                    "cover_prove_failed",
+                    Some(&e3_id.to_string()),
+                    &format!(
+                        "proving the availability cover failed (attempt {attempts}): {reason}"
+                    ),
                 );
                 anyhow::bail!("the availability cover proof failed");
             }
@@ -2385,7 +2495,7 @@ impl AvailabilityService {
             program,
             vectorx,
         };
-        self.cover = Some(Arc::new(CoverPipeline::new(
+        let mut pipeline = CoverPipeline::new(
             db,
             CoverSettings {
                 chain_id: config.chain_id,
@@ -2403,7 +2513,9 @@ impl AvailabilityService {
                 proof_lead_seconds: config.avail_proof_lead(),
                 margin_seconds: config.avail_gate_compute_margin(),
             },
-        )?));
+        )?;
+        pipeline.blob_sync = self.blob_sync.clone();
+        self.cover = Some(Arc::new(pipeline));
         info!(
             "The E3 program enforces an availability cover: {}",
             match mode {
@@ -2448,7 +2560,9 @@ impl AvailabilityService {
 #[cfg(test)]
 mod tests {
     use super::super::remote_posting::cover_inputs_tests::seed_post;
-    use super::super::remote_posting::tests::{posting_service, FakeAvail, E3};
+    use super::super::remote_posting::tests::{
+        forget_polls, posting_service, standing, FakeAvail, Standing, E3,
+    };
     use super::super::tests::temporary_db;
     use super::*;
     use alloy::sol_types::SolValue;
@@ -2687,8 +2801,17 @@ mod tests {
         prover: Option<&Arc<StubProver>>,
         chain: &Arc<StubChain>,
     ) -> Arc<AvailabilityService> {
-        let avail = Arc::new(FakeAvail::default());
-        let mut service = posting_service(db, &[&avail]);
+        service_with_avail(db, spec, prover, chain, &Arc::new(FakeAvail::default()))
+    }
+
+    fn service_with_avail(
+        db: &Db,
+        spec: &Spec,
+        prover: Option<&Arc<StubProver>>,
+        chain: &Arc<StubChain>,
+        avail: &Arc<FakeAvail>,
+    ) -> Arc<AvailabilityService> {
+        let mut service = posting_service(db, &[avail]);
         service.cover = Some(Arc::new(
             CoverPipeline::new(
                 db,
@@ -3922,6 +4045,29 @@ mod tests {
         assert!(!service.cover_outstanding(E3));
     }
 
+    /// The ingest does not submit a round again while its output is held: the output is what the
+    /// computation was for, however long ago it was submitted and whatever the status says.
+    #[tokio::test]
+    async fn a_held_output_is_known_as_received_so_the_round_is_not_computed_again() {
+        let spec = spec(12);
+        let round = round(&spec);
+        let db = temporary_db();
+        let chain = StubChain::new(HashMap::new(), round.header.root, 12);
+        let service = submission_service(&db, &spec, &chain);
+        *lock(&chain.vectorx) = seed_round(&service, &round, &[]);
+        service.note_input_root(E3, round.header.root, 12).unwrap();
+        settle(&service).await;
+        assert!(!service.compute_output_received(E3));
+        let (proof_a, ciphertext) = proof_a_and_ciphertext();
+        let held = service
+            .accept_output(&E3.to_string(), ciphertext, COMMITMENT, proof_a)
+            .await
+            .unwrap();
+        assert!(matches!(held, OutputAcceptance::Held));
+        assert!(service.compute_output_received(E3));
+        assert!(!service.compute_output_received(U256::from(99)));
+    }
+
     /// A cover that was verified is final: the worker of this host failing later, or a stale pass,
     /// must not replace a seal that was accepted meanwhile.
     #[tokio::test]
@@ -3995,9 +4141,11 @@ mod tests {
         settle(&service).await;
 
         assert!(matches!(state(&service), CoverState::Halted { .. }));
+        // The posts of the offending range are asked of the bridge again, so what the input is
+        // missing now is their proofs.
         assert!(matches!(
             service.cover_input(E3).await,
-            Err(CoverAccessError::Blocked(_))
+            Err(CoverAccessError::NotReady { .. })
         ));
 
         // And a round that waits is looked at again: it halts when L1's root moved under it.
@@ -4057,6 +4205,76 @@ mod tests {
         assert_eq!(prover.calls(), 1, "the seal is not proved again");
         assert!(matches!(state(&service), CoverState::Ready(_)));
         assert_eq!(chain.seals_checked.load(Ordering::SeqCst), 1);
+    }
+
+    /// The bridge's answer is stored as the post's proof only if VectorX holds the commitment its
+    /// path leads to for the range it names; otherwise the post stays unproven and the bridge is
+    /// asked again, so one wrong answer cannot halt the round's cover for good.
+    #[tokio::test]
+    async fn a_bridge_proof_vectorx_does_not_back_is_not_stored_and_is_asked_again() {
+        use super::super::remote_posting::cover_inputs_tests::valid_abi_proof;
+        let spec = spec(2);
+        let db = temporary_db();
+        let chain = StubChain::new(HashMap::new(), [0; 32], 0);
+        let avail = Arc::new(FakeAvail::default());
+        let service = service_with_avail(&db, &spec, None, &chain, &avail);
+        let ct_hash = [0x11; 32];
+        seed_post(&service, ct_hash, 1, None);
+        *lock(&avail.proofs_ready) = true;
+        let proven = || matches!(standing(&service, ct_hash).0, Standing::Proven);
+        let proof = valid_abi_proof(ct_hash, keccak256(ct_hash).0);
+        let (range_hash, commitment) =
+            super::super::remote_posting::check_bridge_proof(&proof, &ct_hash).unwrap();
+
+        // VectorX holds nothing for the range yet, then another commitment: not stored.
+        for held in [None, Some([0x42; 32])] {
+            if let Some(held) = held {
+                lock(&chain.vectorx).insert(range_hash, held);
+            }
+            forget_polls(&service);
+            assert_eq!(service.poll_proofs().await.unwrap(), 0);
+            assert!(!proven());
+            assert!(standing(&service, ct_hash).1, "still awaiting a proof");
+        }
+        // The commitment it leads to: stored.
+        lock(&chain.vectorx).insert(range_hash, commitment);
+        forget_polls(&service);
+        assert_eq!(service.poll_proofs().await.unwrap(), 1);
+        assert!(proven());
+    }
+
+    /// When the ranges of a cover cannot be resolved against VectorX, the posts under the offending
+    /// range are taken back to awaiting a proof, so the bridge is asked again; the others stay.
+    #[tokio::test]
+    async fn the_posts_of_a_range_vectorx_does_not_back_are_asked_of_the_bridge_again() {
+        let spec = spec(20);
+        let round = round(&spec);
+        let db = temporary_db();
+        let (prover, chain) = (
+            Arc::new(StubProver::default()),
+            StubChain::new(HashMap::new(), round.header.root, 20),
+        );
+        let service = cover_service(&db, &spec, &prover, &chain);
+        let mut vectorx = seed_round(&service, &round, &[]);
+        let offending = *vectorx.keys().next().unwrap();
+        vectorx.insert(offending, [0x42; 32]);
+        *lock(&chain.vectorx) = vectorx;
+        service.note_input_root(E3, round.header.root, 20).unwrap();
+
+        settle(&service).await;
+
+        assert!(matches!(state(&service), CoverState::Halted { .. }));
+        let posting = service.remote_posting().unwrap();
+        let AvailabilityInputs::NotReady { missing } = posting.availability_inputs(E3, 20).unwrap()
+        else {
+            panic!("the proofs under the offending range are still stored");
+        };
+        assert!(!missing.is_empty() && missing.len() < 20, "{missing:?}");
+        for index in missing {
+            let hash = round.leaves[index as usize].ct_hash;
+            let (state, awaiting) = standing(&service, hash);
+            assert!(matches!(state, Standing::Posted) && awaiting);
+        }
     }
 
     // -- the real receipt verifier ---------------------------------------------------------------

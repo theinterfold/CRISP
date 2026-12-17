@@ -31,7 +31,9 @@ use super::chain::{Policy, Tree};
 
 /// Both trees have 16 levels.
 const DEPTH: u32 = 16;
-const FIXED_L2: u64 = 800_000;
+/// The fixed part of an action's L2 gas, with the 50,000 that the replay set (#68) adds (about +35,000 to +45,000
+/// measured on the first model, not yet measured on the final).
+const FIXED_L2: u64 = 850_000;
 const PER_HASH_L2: u64 = 276_000;
 /// L2 gas of a registration for each zero bit of the census index below the depth (an SSTORE of a new node).
 const PER_ZERO_BIT_L2: u64 = 33_140;
@@ -39,6 +41,8 @@ const PER_ZERO_BIT_L2: u64 = 33_140;
 const MARGIN_PERCENT: u64 = 20;
 const FIXED_DA: u64 = 1_200;
 const PER_ZERO_BIT_DA: u64 = 64;
+/// DA gas a cast adds for the replay set (#68): one more value written. Not yet measured.
+const CAST_REPLAY_DA: u64 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -83,7 +87,7 @@ pub fn limits(tree: Tree, index: u32, slack: u32, policy: &Policy) -> Limits {
     let zeros = window.map(zero_bits).max().unwrap_or(0);
     let da = match tree {
         Tree::Census => FIXED_DA + PER_ZERO_BIT_DA * u64::from(zeros),
-        Tree::Inputs => FIXED_DA,
+        Tree::Inputs => FIXED_DA + CAST_REPLAY_DA,
     };
     Limits {
         l2_gas: l2.min(policy.max_l2_gas),
@@ -113,9 +117,9 @@ mod tests {
             );
         }
         // A cheap action asks for little, the worst for the model's maximum under the policy.
-        assert_eq!(limits(Tree::Census, 0, 0, &policy).l2_gas, 1_596_288);
-        assert_eq!(limits(Tree::Census, 65_535, 0, &policy).l2_gas, 6_259_200);
-        assert_eq!(limits(Tree::Inputs, 0, 0, &policy).l2_gas, 960_000);
+        assert_eq!(limits(Tree::Census, 0, 0, &policy).l2_gas, 1_656_288);
+        assert_eq!(limits(Tree::Census, 65_535, 0, &policy).l2_gas, 6_319_200);
+        assert_eq!(limits(Tree::Inputs, 0, 0, &policy).l2_gas, 1_020_000);
     }
 
     #[test]
@@ -130,7 +134,7 @@ mod tests {
         let wide = policy();
         assert_eq!(limits(Tree::Census, 65_535, 0, &wide).da_gas, 1_200);
         assert_eq!(limits(Tree::Census, 0, 0, &wide).da_gas, 1_200 + 16 * 64);
-        assert_eq!(limits(Tree::Inputs, 7, 0, &wide).da_gas, 1_200);
+        assert_eq!(limits(Tree::Inputs, 7, 0, &wide).da_gas, 1_200 + 64);
     }
 
     /// A registration pays for its hashes and for the nodes it stores: the model at the indices around
@@ -147,12 +151,12 @@ mod tests {
             (32_771, 3, 13),
             (65_535, 16, 0),
         ] {
-            let model = 800_000 + 276_000 * set + 33_140 * clear;
+            let model = 850_000 + 276_000 * set + 33_140 * clear;
             assert_eq!(census(index), model * 12 / 10, "index {index}");
         }
         // 32 768 sets one bit and stores fifteen nodes: dearer than its hashes alone.
-        assert_eq!(census(32_768), (800_000 + 276_000 + 15 * 33_140) * 12 / 10);
-        assert!(census(32_768) > (800_000 + 276_000) * 12 / 10);
+        assert_eq!(census(32_768), (850_000 + 276_000 + 15 * 33_140) * 12 / 10);
+        assert!(census(32_768) > (850_000 + 276_000) * 12 / 10);
         // The neighbours below and above, and the full tree, in the order of what they cost.
         assert!(census(32_767) > census(32_771) && census(32_771) > census(32_769));
         assert!(census(65_535) > census(32_767));
@@ -184,11 +188,11 @@ mod tests {
         ] {
             assert_eq!(
                 cast(index),
-                (800_000 + 276_000 * ones) * 12 / 10,
+                (850_000 + 276_000 * ones) * 12 / 10,
                 "index {index}"
             );
         }
-        assert_eq!(limits(Tree::Inputs, 65_535, 0, &policy).da_gas, 1_200);
+        assert_eq!(limits(Tree::Inputs, 65_535, 0, &policy).da_gas, 1_200 + 64);
     }
 
     /// An index near a carry costs more a few leaves on: the limits cover the leaves added meanwhile.

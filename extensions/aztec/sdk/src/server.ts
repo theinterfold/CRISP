@@ -13,7 +13,8 @@ export type RemoteInputConfig = {
   kind: string
   chain_id: number
   program: Address
-  aztec_node_url: string
+  /** The node the operator lets clients use (`AZTEC_PUBLIC_NODE_URL`); absent when none is named: clients use their own. */
+  aztec_node_url?: string
   aztec_contract: Hex
   signer: Address
   /** The signer's secp256k1 public key, `0x` + 64 bytes (`x ‖ y`): what `deployCrispAztec` takes as `availabilitySignerPublicKey`. */

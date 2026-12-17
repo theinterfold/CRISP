@@ -10,6 +10,21 @@ pub fn encrypted_json() -> web::JsonConfig {
     web::JsonConfig::default().limit(ENCRYPTED_JSON_LIMIT)
 }
 
+// A staged ciphertext or a broadcast vote: one maximum-size object as hex, and the pass or proof
+// and the envelope around it. The route's caller window is checked before this much is read.
+const STAGING_JSON_LIMIT: usize = 2 * e3_data_availability::MAX_OBJECT_BYTES + 64 * 1024;
+
+pub fn staging_json() -> web::JsonConfig {
+    web::JsonConfig::default().limit(STAGING_JSON_LIMIT)
+}
+
+// The read routes take a round id or an address: nothing near actix's 2 MiB default.
+const READ_JSON_LIMIT: usize = 16 * 1024;
+
+pub fn read_json() -> web::JsonConfig {
+    web::JsonConfig::default().limit(READ_JSON_LIMIT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17,6 +32,46 @@ mod tests {
 
     async fn accept(_: web::Json<serde_json::Value>) -> HttpResponse {
         HttpResponse::Ok().finish()
+    }
+
+    #[actix_web::test]
+    async fn staging_and_read_limits_fit_their_payloads() {
+        let app = test::init_service(
+            App::new()
+                .service(
+                    web::resource("/staging")
+                        .app_data(staging_json())
+                        .route(web::post().to(accept)),
+                )
+                .service(
+                    web::resource("/read")
+                        .app_data(read_json())
+                        .route(web::post().to(accept)),
+                ),
+        )
+        .await;
+        let status = |uri: &str, size: usize| {
+            let request = test::TestRequest::post()
+                .uri(uri)
+                .set_json(serde_json::json!({ "ciphertext": "a".repeat(size) }))
+                .to_request();
+            async { test::call_service(&app, request).await.status() }
+        };
+        // A maximum-size object as hex, with a proof of 16 KiB as hex around it.
+        assert_eq!(
+            status(
+                "/staging",
+                2 * e3_data_availability::MAX_OBJECT_BYTES + 40_000
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status("/staging", 4 * e3_data_availability::MAX_OBJECT_BYTES).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(status("/read", 1_000).await, StatusCode::OK);
+        assert_eq!(status("/read", 20_000).await, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[actix_web::test]

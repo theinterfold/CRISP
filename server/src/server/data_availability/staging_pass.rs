@@ -64,6 +64,48 @@ const STALE_ROOT: &str =
     "The staging pass names a census root this round has superseded; prove against the newest census";
 const ROUND_BUSY: &str = "This round is receiving too many staging passes, try again shortly";
 const SERVER_BUSY: &str = "The server is checking too many staging passes, try again shortly";
+const TOO_MANY_BAD_PASSES: &str =
+    "Too many staging passes from this address were refused, try again later";
+
+/// Proofs from one address that fail verification, within `VERIFY_WINDOW`, before its passes are
+/// refused unchecked. An honest client fails with a bad proof about never; a flood of junk is what
+/// this bounds, per sender instead of per round, so junk from a few addresses cannot spend a round's
+/// verification budget and turn voters away.
+const BAD_PROOFS_PER_ADDRESS: usize = 3;
+/// Addresses whose failures are remembered before those that went quiet are dropped.
+const BAD_PROOF_ADDRESSES_BEFORE_SWEEP: usize = 4_096;
+
+/// The verifications that failed, by sender.
+#[derive(Default)]
+struct BadProofs {
+    by_caller: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl BadProofs {
+    /// Whether `caller` may have a pass verified now.
+    fn allows(&self, caller: &str, now: Instant) -> bool {
+        let mut by_caller = lock(&self.by_caller);
+        let Some(failures) = by_caller.get_mut(caller) else {
+            return true;
+        };
+        prune(failures, now);
+        failures.len() < BAD_PROOFS_PER_ADDRESS
+    }
+
+    fn record(&self, caller: &str, now: Instant) {
+        let mut by_caller = lock(&self.by_caller);
+        if by_caller.len() > BAD_PROOF_ADDRESSES_BEFORE_SWEEP {
+            by_caller.retain(|_, failures| {
+                prune(failures, now);
+                !failures.is_empty()
+            });
+        }
+        by_caller
+            .entry(caller.to_owned())
+            .or_default()
+            .push_back(now);
+    }
+}
 const TAG_USED: &str = "The staging pass was already used";
 const BAD_PROOF: &str = "The staging pass proof is invalid";
 
@@ -433,6 +475,20 @@ fn prune(taken: &mut VecDeque<Instant>, now: Instant) {
 }
 
 impl VerifyBudget {
+    /// Give back the unit `take` counted at `at`: a proof that verified was bounded by its tag, not
+    /// by this budget, which is there for the proofs that do not.
+    fn refund(&self, e3_id: U256, at: Instant) {
+        let mut taken = lock(&self.taken);
+        if let Some(position) = taken.global.iter().position(|held| *held == at) {
+            taken.global.remove(position);
+        }
+        if let Some(round) = taken.rounds.get_mut(&e3_id) {
+            if let Some(position) = round.iter().position(|held| *held == at) {
+                round.remove(position);
+            }
+        }
+    }
+
     /// Count one verification for `e3_id`, or say which budget is spent. A refusal counts nothing.
     fn take(&self, e3_id: U256, now: Instant, limits: &StagingLimits) -> Result<(), &'static str> {
         let mut taken = lock(&self.taken);
@@ -488,6 +544,7 @@ pub(super) struct StagingPasses {
     refresh_interval: Duration,
     limits: StagingLimits,
     budget: VerifyBudget,
+    bad_proofs: BadProofs,
     /// Roots by round, read from the remote chain on demand and kept until the round is released.
     roots: Mutex<HashMap<U256, Arc<RoundRoots>>>,
     windows: Mutex<HashMap<U256, RoundWindow>>,
@@ -510,6 +567,7 @@ impl StagingPasses {
             refresh_interval: ROOT_REFRESH_INTERVAL,
             limits: StagingLimits::default(),
             budget: VerifyBudget::default(),
+            bad_proofs: BadProofs::default(),
             roots: Mutex::default(),
             windows: Mutex::default(),
         }
@@ -699,10 +757,25 @@ impl StagingPasses {
     }
 
     /// Count a verification against the budgets, or refuse to start it.
-    fn reserve_verification(&self, e3_id: U256) -> anyhow::Result<()> {
+    fn reserve_verification(&self, e3_id: U256, caller: &str) -> anyhow::Result<Instant> {
+        let now = Instant::now();
+        if !self.bad_proofs.allows(caller, now) {
+            return Err(throttle(TOO_MANY_BAD_PASSES));
+        }
         self.budget
-            .take(e3_id, Instant::now(), &self.limits)
-            .map_err(throttle)
+            .take(e3_id, now, &self.limits)
+            .map_err(throttle)?;
+        Ok(now)
+    }
+
+    /// A verification came out: a proof that verified gives its unit back, one that did not is
+    /// held against its sender.
+    fn settle_verification(&self, e3_id: U256, caller: &str, at: Instant, verified: bool) {
+        if verified {
+            self.budget.refund(e3_id, at);
+        } else {
+            self.bad_proofs.record(caller, Instant::now());
+        }
     }
 
     /// Forget a finished round's roots.
@@ -773,8 +846,10 @@ impl AvailabilityService {
         if self.staging_tags.contains_key(key)? {
             return Err(reject_input(TAG_USED));
         }
-        passes.reserve_verification(e3_id)?;
-        if !passes.verifier.verify(&proof, &public_inputs).await? {
+        let reserved = passes.reserve_verification(e3_id, &request.caller)?;
+        let verified = passes.verifier.verify(&proof, &public_inputs).await?;
+        passes.settle_verification(e3_id, &request.caller, reserved, verified);
+        if !verified {
             return Err(reject_input(BAD_PROOF));
         }
         // The tag is the pass's identity; of two requests that both passed the check above, one wins.
@@ -897,6 +972,7 @@ mod tests {
     fn request() -> RemoteInputRequest {
         let fixture = fixture();
         RemoteInputRequest {
+            caller: "test".to_owned(),
             e3_id: fixture["e3_id"].as_str().unwrap().to_owned(),
             slot: fixture["slot"].as_str().unwrap().parse().unwrap(),
             ciphertext: b"ciphertext".to_vec(),
@@ -2213,5 +2289,60 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    /// Junk passes need only public data, so the verification budget cannot be what stops them: one
+    /// address that sends proofs that fail is refused unchecked after a few, and an honest voter's
+    /// pass is still verified. (Many addresses can still spend the round's budget, which is the size
+    /// of what the host can verify, not of an address's allowance.)
+    #[tokio::test]
+    async fn junk_passes_from_one_address_are_cut_off_before_they_spend_the_rounds_verifications() {
+        let verdict = Arc::new(Verdict(false, AtomicUsize::new(0)));
+        let service = service_with(Chain::with(vec![census_root()]), verdict.clone(), 16);
+        for junk_tag in 0..BAD_PROOFS_PER_ADDRESS + 40 {
+            let mut junk = request();
+            junk.caller = "junk".to_owned();
+            junk.staging_pass.public_inputs[5] = format!("0x{:064x}", 1_000 + junk_tag);
+            junk.staging_pass.proof = format!("0x{}", "00".repeat(PROOF_BYTES));
+            let refusal = service
+                .admit_staging_pass(e3_id(), &junk, keccak256(&junk.ciphertext))
+                .await
+                .err()
+                .expect("junk is not admitted");
+            if junk_tag < BAD_PROOFS_PER_ADDRESS {
+                assert_eq!(input_rejection_message(&refusal), Some(BAD_PROOF));
+            } else {
+                assert_eq!(throttled_message(&refusal), Some(TOO_MANY_BAD_PASSES));
+            }
+        }
+        assert_eq!(verdict.1.load(Ordering::SeqCst), BAD_PROOFS_PER_ADDRESS);
+        // The honest voter's pass is checked (and refused here only because this verdict says no).
+        let honest = service
+            .admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+            .await
+            .err()
+            .expect("the stub verifier refuses every proof");
+        assert_eq!(input_rejection_message(&honest), Some(BAD_PROOF));
+        assert_eq!(verdict.1.load(Ordering::SeqCst), BAD_PROOFS_PER_ADDRESS + 1);
+    }
+
+    /// A proof that verified gives its unit of the budget back: valid passes are bounded by their
+    /// tags, and must not use up what is there for the ones that fail.
+    #[tokio::test]
+    async fn a_verified_pass_does_not_spend_the_verification_budget() {
+        let budget = VerifyBudget::default();
+        let limits = StagingLimits {
+            verify_per_round_per_minute: 2,
+            verify_per_minute: 2,
+            ..StagingLimits::default()
+        };
+        let now = Instant::now();
+        for _ in 0..10 {
+            budget.take(e3_id(), now, &limits).unwrap();
+            budget.refund(e3_id(), now);
+        }
+        budget.take(e3_id(), now, &limits).unwrap();
+        budget.take(e3_id(), now, &limits).unwrap();
+        assert_eq!(budget.take(e3_id(), now, &limits), Err(ROUND_BUSY));
     }
 }

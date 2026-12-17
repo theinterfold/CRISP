@@ -400,6 +400,16 @@ async fn compute_if_ready<S: DataStore>(
     let Some(round) = repo.try_get_crisp().await? else {
         return Ok(());
     };
+    let e3_value = e3_id_to_u256(e3_id).map_err(report)?;
+    // The program server's output is held already (the round was submitted again, or a callback
+    // arrived while it waited): nothing to compute, whatever the status says.
+    if availability.compute_output_received(e3_value) {
+        return Ok(());
+    }
+    // This round was found too large for the hand-off a moment ago: reading it again finds the same.
+    if crate::server::program_server_request::too_large_recently(e3_id) {
+        return Ok(());
+    }
     // The record is a cheap count; the snapshot below reads every ciphertext.
     if compute_gate(root.as_ref(), &round.status, round.input_commitments.len())?
         == ComputeGate::NotYet
@@ -408,9 +418,8 @@ async fn compute_if_ready<S: DataStore>(
     }
     let root = root.expect("a gate that passes has a root");
     let unposted = availability
-        .unposted_inputs(e3_id_to_u256(e3_id).map_err(report)?, root.num_inputs)
+        .unposted_inputs(e3_value, root.num_inputs)
         .map_err(report)?;
-    let e3_value = e3_id_to_u256(e3_id).map_err(report)?;
     if unposted > 0 && !availability.gate_released(e3_value) {
         info!("[e3_id={e3_id}] Holding the computation: {unposted} accepted input(s) are not on Avail yet");
         return Ok(());
@@ -432,7 +441,53 @@ async fn compute_if_ready<S: DataStore>(
         return Ok(());
     }
     let voter_count = repo.get_vote_count().await?;
-    compute_snapshot(&mut repo, e3_id, e3, voter_count, snapshot).await
+    let resubmission = lock_resubmitting().contains(e3_id);
+    let outcome = compute_snapshot(&mut repo, e3_id, e3, voter_count, snapshot, resubmission).await;
+    if outcome.is_ok()
+        && matches!(
+            repo.get_status().await.as_deref(),
+            Ok(PUBLISHING_CIPHERTEXT)
+        )
+    {
+        lock_resubmitting().remove(e3_id);
+    }
+    outcome
+}
+
+/// How soon a resubmission that met a busy program server is tried again: the server is computing
+/// something (this round, or another), and asking again in half an hour costs nothing, where the
+/// full retry interval would leave a lost proof waiting for another day.
+const BUSY_BACKOFF: Duration = Duration::from_secs(30 * 60);
+
+fn busy_rounds() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static ROUNDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    ROUNDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Note that a resubmission of the round met a busy program server.
+pub(super) fn note_program_server_busy(e3_id: &str) {
+    busy_rounds().insert(e3_id.to_owned());
+}
+
+/// The instant to count a round's retry interval from, so that it is due in `BUSY_BACKOFF`.
+fn since_after_busy(now: Instant, retry: Duration) -> Instant {
+    now.checked_sub(retry.saturating_sub(BUSY_BACKOFF))
+        .unwrap_or(now)
+}
+
+/// Rounds whose stalled computation was reset for another submission: a program server that answers
+/// 429 to one of them is still computing it.
+fn lock_resubmitting() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static ROUNDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    ROUNDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What one ingest pass of a round did.
@@ -676,6 +731,8 @@ pub(super) async fn run_ingest<S: DataStore>(
     let mut reported_missing = HashMap::<String, (u64, B256)>::new();
     let mut last_liveness = HashMap::<String, Instant>::new();
     let mut recovery_tried = HashMap::<String, Instant>::new();
+    // When a round was first seen with its computation submitted and no output yet.
+    let mut submitted_since = HashMap::<String, Instant>::new();
     let mut release_clock = ReleaseClock::default();
     let interfold =
         InterfoldContractFactory::create_read(&CONFIG.http_rpc_url, &CONFIG.interfold_address)
@@ -732,6 +789,61 @@ pub(super) async fn run_ingest<S: DataStore>(
                     }
                 }
             }
+            if matches!(status.as_str(), COMPUTING | PUBLISHING_CIPHERTEXT) {
+                // The program server has the request. If it failed, or its callback was lost, nothing
+                // else asks again until a restart: after `COMPUTE_RETRY_SECONDS` without an output,
+                // the round is submitted again (a repeat can redo proof work, never publish twice).
+                // A resubmission that met a busy program server asks again soon, not after the
+                // whole retry interval.
+                if busy_rounds().remove(&e3_id) {
+                    submitted_since.insert(
+                        e3_id.clone(),
+                        since_after_busy(
+                            Instant::now(),
+                            Duration::from_secs(CONFIG.compute_retry_seconds),
+                        ),
+                    );
+                }
+                let since = *submitted_since
+                    .entry(e3_id.clone())
+                    .or_insert_with(Instant::now);
+                let held = e3_id_to_u256(&e3_id)
+                    .map(|round| availability.compute_output_received(round))
+                    .unwrap_or(true);
+                if CONFIG.compute_retry_seconds > 0
+                    && !held
+                    && since.elapsed() >= Duration::from_secs(CONFIG.compute_retry_seconds)
+                {
+                    let message = format!(
+                        "the computation was submitted more than {} s ago and no output arrived; submitting it again",
+                        CONFIG.compute_retry_seconds
+                    );
+                    error!("[e3_id={e3_id}] ALERT: {message}");
+                    crate::server::alerts::raise(
+                        crate::server::alerts::Severity::Critical,
+                        "compute_retried",
+                        Some(&e3_id),
+                        &message,
+                    );
+                    submitted_since.remove(&e3_id);
+                    // Only a round still waiting for its output moves: one that a callback or an
+                    // output event advanced meanwhile is left alone.
+                    match CrispE3Repository::new(store.clone(), &e3_id)
+                        .try_reset_stalled_computation()
+                        .await
+                    {
+                        Ok(true) => {
+                            lock_resubmitting().insert(e3_id.clone());
+                        }
+                        Ok(false) => {}
+                        Err(error) => warn!(
+                            "[e3_id={e3_id}] Could not reset the round for another computation: {error:#}"
+                        ),
+                    }
+                }
+                continue;
+            }
+            submitted_since.remove(&e3_id);
             if !matches!(status.as_str(), ACTIVE | EXPIRED) {
                 continue;
             }
@@ -802,6 +914,15 @@ pub(super) async fn run_ingest<S: DataStore>(
                                      without bytes staged on this server; the round cannot be \
                                      computed until they are staged",
                                     missing.0, missing.1
+                                );
+                                crate::server::alerts::raise(
+                                    crate::server::alerts::Severity::Critical,
+                                    "input_accepted_without_bytes",
+                                    Some(&e3_id),
+                                    &format!(
+                                        "remote input {} (ciphertext {}) was accepted without bytes staged on this server; the round cannot be computed until they are staged",
+                                        missing.0, missing.1
+                                    ),
                                 );
                                 reported_missing.insert(e3_id.clone(), missing);
                             }
@@ -1447,5 +1568,19 @@ mod tests {
         // Interfold sets the deadline at key publication: zero means not set yet, not passed.
         assert!(!is_over(&E3Stage::Requested, 0, 1_794_000_000));
         assert!(!is_over(&E3Stage::CommitteeFinalized, 0, 1_794_000_000));
+    }
+
+    /// After a 429 on a resubmission the round is asked about again in half an hour, not after the
+    /// whole retry interval; a short interval is not stretched.
+    #[test]
+    fn a_busy_resubmission_is_due_again_in_half_an_hour() {
+        let now = Instant::now();
+        let day = Duration::from_secs(30 * 3_600);
+        let since = since_after_busy(now, day);
+        let due_in = day.saturating_sub(since.elapsed());
+        assert!(due_in <= BUSY_BACKOFF && due_in + Duration::from_secs(5) >= BUSY_BACKOFF);
+        // A retry interval already shorter than the backoff is left as it is.
+        let short = Duration::from_secs(60);
+        assert!(since_after_busy(now, short).elapsed() < Duration::from_secs(5));
     }
 }

@@ -15,7 +15,13 @@ use crate::server::{
     },
     rate_limit::ChainRateLimiter,
 };
-use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, Responder};
+use actix_web::{
+    body::{EitherBody, MessageBody},
+    dev::{ServiceRequest, ServiceResponse},
+    http::StatusCode,
+    middleware::{from_fn, Next},
+    web, HttpResponse, Responder,
+};
 use alloy::primitives::Address;
 use log::{error, info};
 use serde::Serialize;
@@ -27,18 +33,89 @@ use super::{
 
 /// Upstream reads performed before a new aggregate-output job is admitted.
 const OUTPUT_CALLBACK_READ_COST: usize = 6;
+/// A slot's head, and a walk over every round of the index.
+const PREVIOUS_CIPHERTEXT_READ_COST: usize = 2;
+const ALL_ROUNDS_READ_COST: usize = 5;
+/// The longest part of the program server's failure text that is logged.
+const FAILURE_LOG_CHARS: usize = 200;
+
+/// Text from a caller, bounded and escaped, for a log line: control characters and quotes cannot
+/// start a line of their own or forge a journal entry.
+fn loggable(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .take(max_chars)
+        .flat_map(char::escape_debug)
+        .collect()
+}
+
+/// The program server's callback, before its body is read. It reaches the server through the
+/// tunnel on loopback: a request that came through the reverse proxy (which sets `X-Forwarded-For`
+/// on everything it forwards) is somebody else, and is told there is no such route. The rest is
+/// charged to its caller, so the body of an unauthenticated route is not read for free.
+async fn callback_guard<B: MessageBody + 'static>(
+    request: ServiceRequest,
+    next: Next<B>,
+) -> Result<ServiceResponse<EitherBody<B>>, actix_web::Error> {
+    let proxied = request.headers().contains_key("x-forwarded-for")
+        || request.headers().contains_key("forwarded");
+    if proxied
+        && request
+            .app_data::<web::Data<super::CallbackPolicy>>()
+            .is_some_and(|policy| policy.loopback_only)
+    {
+        return Ok(request
+            .into_response(HttpResponse::NotFound().finish())
+            .map_into_right_body());
+    }
+    if let Some(limiter) = request.app_data::<web::Data<ChainRateLimiter>>() {
+        if let Err((caller, cost)) = admit(request.request(), limiter, OUTPUT_CALLBACK_READ_COST) {
+            let response = too_many_requests(&caller, cost, "/state/add-result");
+            return Ok(request.into_response(response).map_into_right_body());
+        }
+    }
+    next.call(request)
+        .await
+        .map(ServiceResponse::map_into_left_body)
+}
+
+/// The cheap reads of the round index: a caller window each, and a small JSON body.
+async fn charged_read<B: MessageBody + 'static>(
+    request: ServiceRequest,
+    next: Next<B>,
+) -> Result<ServiceResponse<EitherBody<B>>, actix_web::Error> {
+    if let Some(limiter) = request.app_data::<web::Data<ChainRateLimiter>>() {
+        let cost = if request.path().ends_with("/all") {
+            ALL_ROUNDS_READ_COST
+        } else {
+            PREVIOUS_CIPHERTEXT_READ_COST
+        };
+        if let Err((caller, cost)) = admit(request.request(), limiter, cost) {
+            let response = too_many_requests(&caller, cost, request.path());
+            return Ok(request.into_response(response).map_into_right_body());
+        }
+    }
+    next.call(request)
+        .await
+        .map(ServiceResponse::map_into_left_body)
+}
 
 pub fn setup_routes(config: &mut web::ServiceConfig) {
     config.service(
         web::scope("/state")
+            .app_data(crate::server::payloads::read_json())
             .route("/result", web::post().to(get_round_result))
-            .route("/all", web::post().to(get_all_round_results))
+            .service(
+                web::resource("/all")
+                    .wrap(from_fn(charged_read))
+                    .route(web::post().to(get_all_round_results)),
+            )
             .route("/lite", web::post().to(get_round_state_lite))
             // The handler verifies the compute proof on Ethereum before it creates an Avail job.
             // Valid retries are idempotent, so this endpoint needs no separate caller identity.
             .service(
                 web::resource("/add-result")
                     .app_data(crate::server::payloads::encrypted_json())
+                    .wrap(from_fn(callback_guard))
                     .route(web::post().to(handle_program_server_result)),
             )
             .route("/token-holders", web::post().to(get_token_holders_hashes))
@@ -46,9 +123,10 @@ pub fn setup_routes(config: &mut web::ServiceConfig) {
                 "/eligible-addresses",
                 web::post().to(handle_get_eligible_addresses),
             )
-            .route(
-                "/previous-ciphertext",
-                web::post().to(handle_get_previous_ciphertext),
+            .service(
+                web::resource("/previous-ciphertext")
+                    .wrap(from_fn(charged_read))
+                    .route(web::post().to(handle_get_previous_ciphertext)),
             ),
     );
 }
@@ -160,18 +238,24 @@ async fn handle_get_previous_ciphertext(
 
 /// Webhook callback from the program server.
 async fn handle_program_server_result(
-    request: HttpRequest,
     data: web::Json<WebhookPayload>,
     availability: web::Data<AvailabilityService>,
-    limiter: web::Data<ChainRateLimiter>,
 ) -> impl Responder {
     match data.into_inner() {
         WebhookPayload::Failed { e3_id, error } => {
             // This callback is not authenticated. A caller must not move durable round state by
-            // claiming that the program server failed.
-            let message = format!("Computation failed for E3 ID: {e3_id}. Error: {error}");
-            error!("{message}");
-            HttpResponse::Ok().json(message)
+            // claiming that the program server failed, and must not write its own lines into the
+            // log: only a bounded, escaped excerpt of what it sent is kept.
+            let excerpt = loggable(&error, FAILURE_LOG_CHARS);
+            let e3_id = loggable(&e3_id, 80);
+            error!("The program server reported a failed computation for E3 ID {e3_id} (unauthenticated callback): {excerpt}");
+            crate::server::alerts::raise(
+                crate::server::alerts::Severity::Warning,
+                "compute_failed_callback",
+                Some(&e3_id),
+                &format!("the program server's callback says the computation failed (unauthenticated): {excerpt}"),
+            );
+            HttpResponse::Ok().json(format!("Computation failed for E3 ID: {e3_id}"))
         }
         WebhookPayload::Completed {
             e3_id,
@@ -180,25 +264,28 @@ async fn handle_program_server_result(
             proof,
         } => {
             info!(
-                "Received program server result for E3 ID: {e3_id}, ciphertext len: {}, proof len: {}",
+                "Received program server result for E3 ID: {}, ciphertext len: {}, proof len: {}",
+                loggable(&e3_id, 80),
                 ciphertext.len(),
                 proof.len()
             );
 
             // In dev mode, proof might be empty
             if ciphertext.is_empty() && proof.is_empty() {
-                info!("Both ciphertext and proof are empty for E3 ID: {e3_id} - skipping chain publication");
-                return HttpResponse::Ok()
-                    .json(format!("Computation completed for E3 ID: {e3_id}"));
+                info!(
+                    "Both ciphertext and proof are empty for E3 ID: {} - skipping chain publication",
+                    loggable(&e3_id, 80)
+                );
+                return HttpResponse::Ok().json(format!(
+                    "Computation completed for E3 ID: {}",
+                    loggable(&e3_id, 80)
+                ));
             }
 
             let Ok(commitment) = <[u8; 32]>::try_from(ciphertext_commitment.as_slice()) else {
                 return HttpResponse::BadRequest()
                     .body("ciphertext_commitment must be exactly 32 bytes");
             };
-            if let Err((caller, cost)) = admit(&request, &limiter, OUTPUT_CALLBACK_READ_COST) {
-                return too_many_requests(&caller, cost, "/state/add-result");
-            }
 
             match availability
                 .accept_output(&e3_id, ciphertext, commitment, proof)
@@ -211,7 +298,10 @@ async fn handle_program_server_result(
                     "status": "awaiting_availability_cover",
                 })),
                 Err(error) => {
-                    error!("Failed to stage aggregate ciphertext: {error}");
+                    error!(
+                        "Failed to stage aggregate ciphertext: {}",
+                        loggable(&format!("{error}"), 400)
+                    );
                     HttpResponse::ServiceUnavailable()
                         .body("Aggregate ciphertext publication is temporarily unavailable")
                 }
@@ -322,4 +412,83 @@ async fn handle_get_eligible_addresses(
         async { round_not_found(&e3_id) },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{test, App};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static REACHED: AtomicUsize = AtomicUsize::new(0);
+
+    async fn handler(_: web::Json<serde_json::Value>) -> HttpResponse {
+        REACHED.fetch_add(1, Ordering::SeqCst);
+        HttpResponse::Ok().finish()
+    }
+
+    /// The program server's callback is for the tunnel: through the reverse proxy (which stamps
+    /// `X-Forwarded-For` on everything it forwards) it does not exist, and from the tunnel it is
+    /// charged to its caller before its body is read.
+    #[actix_web::test]
+    async fn the_callback_is_not_served_through_the_proxy_and_is_charged_before_its_body() {
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(ChainRateLimiter::with_trust(true)))
+                .app_data(web::Data::new(super::super::CallbackPolicy {
+                    loopback_only: true,
+                }))
+                .service(
+                    web::resource("/add-result")
+                        .wrap(from_fn(callback_guard))
+                        .route(web::post().to(handler)),
+                ),
+        )
+        .await;
+        let tunnel = || {
+            test::TestRequest::post()
+                .uri("/add-result")
+                .peer_addr("127.0.0.1:5000".parse().unwrap())
+                .insert_header(("content-type", "application/json"))
+                .set_payload(b"{}".to_vec())
+        };
+        // Through the proxy: no such route, however valid the request.
+        let proxied = tunnel()
+            .insert_header(("X-Forwarded-For", "198.51.100.4"))
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, proxied).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(REACHED.load(Ordering::SeqCst), 0);
+
+        // From the tunnel: charged `OUTPUT_CALLBACK_READ_COST` a call against a window of 1,200.
+        for _ in 0..1_200 / OUTPUT_CALLBACK_READ_COST {
+            assert_eq!(
+                test::call_service(&app, tunnel().to_request())
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        let junk = tunnel().set_payload(vec![b'x'; 1 << 20]).to_request();
+        assert_eq!(
+            test::call_service(&app, junk).await.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "refused as a rate limit, before its body was parsed"
+        );
+        assert_eq!(
+            REACHED.load(Ordering::SeqCst),
+            1_200 / OUTPUT_CALLBACK_READ_COST
+        );
+    }
+
+    /// What a caller sends cannot start a line of the journal: it is escaped and bounded.
+    #[actix_web::test]
+    async fn a_callers_text_cannot_forge_a_log_line() {
+        let hostile = "7\nCRISP_ALERT {\"severity\":\"page\"}\r\u{1b}[31m";
+        let shown = loggable(hostile, 80);
+        assert!(!shown.contains('\n') && !shown.contains('\r') && !shown.contains('\u{1b}'));
+        assert_eq!(loggable(&"a".repeat(500), 10).len(), 10);
+    }
 }

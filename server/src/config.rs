@@ -40,6 +40,23 @@ pub enum ProgramKind {
 #[derive(Deserialize)]
 pub struct Config {
     pub program_server_url: String,
+    /// Answer 404 to `POST /state/add-result` when it arrives through the reverse proxy (a request
+    /// with `X-Forwarded-For` or `Forwarded`), so that only the program server on the tunnel
+    /// (loopback, no proxy) reaches it: the callback is unauthenticated. Default true. Set false only
+    /// when the program server calls back through the public URL (`INTERFOLD_SERVER_URL` is the
+    /// proxy's), where the handler's own L1 check of the proof is what makes the call safe.
+    #[serde(default = "default_true")]
+    pub callback_loopback_only: bool,
+    /// How long the one request that hands a round's inputs to the program server may take, upload
+    /// included. A round of 3,000 secure-8192 inputs is about 2 GiB of JSON (`server/Readme.md`).
+    #[serde(default = "default_program_server_timeout_seconds")]
+    pub program_server_timeout_seconds: u64,
+    /// The largest compute request this server sends. Must not exceed what the program server
+    /// accepts: `OPENVM_MAX_REQUEST_BYTES` of `program-runner openvm` (128 MiB when unset, which is
+    /// 182 secure-8192 inputs). A round that does not fit is not sent, and raises an alert, instead of
+    /// failing after the vote.
+    #[serde(default = "default_program_server_max_request_bytes")]
+    pub program_server_max_request_bytes: u64,
     pub interfold_server_url: String,
     pub private_key: String,
     pub http_rpc_url: String,
@@ -203,6 +220,18 @@ pub struct Config {
     /// The Aztec node whose public logs list the inputs. Required for `PROGRAM_KIND=aztec`.
     #[serde(default)]
     pub aztec_node_url: Option<String>,
+    /// The Aztec node URL that `GET /voting/remote-input/config` tells clients to use, when one may
+    /// be public. `AZTEC_NODE_URL` itself is the server's own, often a paid plan with its key in
+    /// the URL, and is never served. Unset: the route names no node and clients use their own.
+    #[serde(default)]
+    pub aztec_public_node_url: Option<String>,
+    /// Seconds a remote round may sit in `Computing` or `PublishingCiphertext` with no output
+    /// from the program server before the computation is requested again (the callback is
+    /// idempotent, and a proof that failed or whose callback was lost would otherwise wait for a
+    /// restart). Default 30 h. It must exceed the prover's `OPENVM_PROVE_TIMEOUT_SECS` (24 h by
+    /// default): a proof still within its budget would be proved twice. `0` never retries.
+    #[serde(default = "default_compute_retry_seconds")]
+    pub compute_retry_seconds: u64,
     /// The `CrispAztec` contract on Aztec, as a 32-byte hex address. Required for
     /// `PROGRAM_KIND=aztec`.
     #[serde(default)]
@@ -841,12 +870,31 @@ pub(crate) const fn default_staging_release_margin_seconds() -> u64 {
     3_600
 }
 
-pub(crate) const fn default_staging_verify_per_minute() -> u32 {
+const fn default_true() -> bool {
+    true
+}
+
+pub(crate) const fn default_program_server_timeout_seconds() -> u64 {
     600
 }
 
+/// The default of `program-runner openvm`'s `OPENVM_MAX_REQUEST_BYTES`.
+pub(crate) const fn default_program_server_max_request_bytes() -> u64 {
+    128 * 1024 * 1024
+}
+
+/// Longer than the prover's own proof timeout (`OPENVM_PROVE_TIMEOUT_SECS`, 24 h by default), so a
+/// proof that is still within its budget is never submitted a second time.
+pub(crate) const fn default_compute_retry_seconds() -> u64 {
+    30 * 3_600
+}
+
+pub(crate) const fn default_staging_verify_per_minute() -> u32 {
+    3_000
+}
+
 pub(crate) const fn default_staging_verify_per_round_per_minute() -> u32 {
-    240
+    1_200
 }
 
 const fn default_fee_ticket_ttl_seconds() -> u64 {
@@ -1223,8 +1271,11 @@ mod tests {
         assert!(
             aztec(serde_json::json!({ "staging_release_expired": true })).staging_release_expired
         );
-        assert_eq!(defaults.staging_verify_per_minute, 600);
-        assert_eq!(defaults.staging_verify_per_round_per_minute, 240);
+        // Above the prover's own proof timeout (`OPENVM_PROVE_TIMEOUT_SECS`, 24 h by default): a proof
+        // within its budget is never submitted a second time.
+        assert!(defaults.compute_retry_seconds > 24 * 3_600);
+        assert_eq!(defaults.staging_verify_per_minute, 3_000);
+        assert_eq!(defaults.staging_verify_per_round_per_minute, 1_200);
 
         for invalid in [
             serde_json::json!({ "staging_round_share_percent": 0 }),

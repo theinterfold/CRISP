@@ -173,7 +173,9 @@ pub struct RemoteInputConfig {
     pub chain_id: u64,
     /// The L1 program, which is the verifying contract of the attestation.
     pub program: String,
-    pub aztec_node_url: String,
+    /// The node clients may use (`AZTEC_PUBLIC_NODE_URL`); absent when the operator names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aztec_node_url: Option<String>,
     pub aztec_contract: String,
     pub signer: String,
     /// The signer's uncompressed secp256k1 public key, `x || y`, 64 bytes hex. The Aztec contract

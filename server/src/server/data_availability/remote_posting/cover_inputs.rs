@@ -106,14 +106,18 @@ pub(in crate::server::data_availability) fn avail_proof_of(
 
 /// Run the guest's own check of a bridge proof natively (`avail-cover`), so that a proof it would
 /// refuse is never stored as `Proven`: the cover would otherwise halt on it for good.
+///
+/// Returns the range hash the proof names and the data-root commitment its path leads to. Whether
+/// VectorX holds that commitment for that range is a separate question (L1 asks it, and so does
+/// the poll before it stores the proof).
 pub(in crate::server::data_availability) fn check_bridge_proof(
     abi_proof: &[u8],
     ct_hash: &[u8; 32],
-) -> anyhow::Result<()> {
-    let (proof, _) = avail_proof_of(abi_proof, ct_hash)?;
-    avail_cover::verify_avail_proof::<avail_cover::Host>(ct_hash, &proof)
+) -> anyhow::Result<([u8; 32], [u8; 32])> {
+    let (proof, range_hash) = avail_proof_of(abi_proof, ct_hash)?;
+    let commitment = avail_cover::verify_avail_proof::<avail_cover::Host>(ct_hash, &proof)
         .map_err(|error| anyhow::anyhow!("the guest would refuse it: {error:?}"))?;
-    Ok(())
+    Ok((range_hash, commitment))
 }
 
 impl RemotePosting {
@@ -144,6 +148,62 @@ impl RemotePosting {
             unproven_block = None;
         }
         Ok((options, unproven_block))
+    }
+
+    /// Take back the stored proofs that name one of `ranges`: the posts go back to awaiting a
+    /// bridge proof, so the poll asks the bridge again. For a range VectorX does not back the way
+    /// the proof says. Returns how many proofs were dropped.
+    pub(in crate::server::data_availability) fn demote_ranges(
+        &self,
+        e3_id: U256,
+        num_inputs: u64,
+        ranges: &HashSet<[u8; 32]>,
+    ) -> anyhow::Result<usize> {
+        let mut dropped = 0;
+        let mut seen = HashSet::new();
+        for index in 0..num_inputs {
+            let Some(bytes) = self.leaves.get(leaf_key(e3_id, index))? else {
+                continue;
+            };
+            let record = decode_leaf(&bytes)?;
+            if !seen.insert(record.ct_hash) {
+                continue;
+            }
+            let Some(mut post) = self.post(&record.ct_hash)? else {
+                continue;
+            };
+            let mut changed = false;
+            if let PostState::Proven {
+                publication,
+                abi_proof,
+            } = &post.state
+            {
+                if ranges.contains(&range_of(abi_proof, &record.ct_hash)?) {
+                    post.state = PostState::Posted {
+                        publication: publication.clone(),
+                    };
+                    post.updated_at = wall_clock_seconds();
+                    post.gave_up = false;
+                    changed = true;
+                    dropped += 1;
+                }
+            }
+            for alternate in &mut post.alternates {
+                if let Some(abi_proof) = &alternate.abi_proof {
+                    if ranges.contains(&range_of(abi_proof, &record.ct_hash)?) {
+                        alternate.abi_proof = None;
+                        alternate.posted_at = wall_clock_seconds();
+                        changed = true;
+                        dropped += 1;
+                    }
+                }
+            }
+            if changed {
+                self.save_post(&post)?;
+                lock(&self.polled).remove(&record.ct_hash);
+            }
+        }
+        Ok(dropped)
     }
 
     /// Whether a re-post of one of the round's leaves still awaits its bridge proof. When it gets
@@ -1071,5 +1131,38 @@ pub(in crate::server::data_availability) mod tests {
         assert_eq!(alternates.len(), 1);
         assert_eq!(alternates[0].avail_block_number, 77);
         assert!(alternates[0].bridge_proof.is_none());
+    }
+
+    /// The largest page the route serves (`COORDINATES_MAX_LIMIT`) with proofs of real shape (11
+    /// data-root and 4 blob siblings): what one request makes the server read and render.
+    #[test]
+    fn a_maximum_coordinates_page_is_bounded_in_records_and_bytes() {
+        use super::super::tests::{posting_service, FakeAvail};
+        let db = temporary_db();
+        let avail = Arc::new(FakeAvail::default());
+        let service = posting_service(&db, &[&avail]);
+        const LEAVES: u64 = 5_000;
+        const PAGE: usize = 500;
+        record(&service, LEAVES);
+        for index in 0..LEAVES {
+            let ct_hash = keccak256(bytes_of(index)).0;
+            let proof = AvailMerkleProofInput {
+                dataRootProof: vec![B256::repeat_byte(1); 11],
+                leafProof: vec![B256::repeat_byte(3); 4],
+                rangeHash: B256::repeat_byte(7),
+                dataRootIndex: U256::from(3),
+                blobRoot: B256::repeat_byte(2),
+                bridgeRoot: B256::ZERO,
+                leaf: ct_hash.into(),
+                leafIndex: U256::ZERO,
+            }
+            .abi_encode();
+            seed_post(&service, ct_hash, 1, Some(proof));
+        }
+        let page = service.leaf_coordinates(E3, 0, PAGE).unwrap().unwrap();
+        let body = serde_json::to_vec(&page).unwrap();
+        assert_eq!(page.leaves.len(), PAGE);
+        // About 1.9 KB a record: a page is under a megabyte, not the nine of the old 5,000.
+        assert!(body.len() < 1_100_000, "{}", body.len());
     }
 }
