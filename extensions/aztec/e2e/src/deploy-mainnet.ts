@@ -15,6 +15,7 @@
 //   pnpm deploy:aztec-mainnet crisp             deploy CrispAztec
 //   pnpm deploy:aztec-mainnet fpc               deploy CrispFpc
 //   pnpm deploy:aztec-mainnet admin-call <set-policy|propose-admin <address>|accept-admin>   a call of the FPC admin account, signed OUTSIDE (see below); the admin pays
+//   pnpm deploy:aztec-mainnet check-signer (--key-env VAR | --ssm-parameter NAME)   offline: the server key derives the pinned availability signer (nothing printed but the match)
 //   pnpm deploy:aztec-mainnet deploy-admin      deploy the FPC admin's ECDSA-K account (class and instance published; the deployer pays; only the signer's PUBLIC key is needed)
 //
 // Every command that sends (`bridge`, `crisp`, `fpc`) is a dry run unless `--send` is given: it checks, computes the class id and the
@@ -54,7 +55,8 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { hostname } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
 import { AztecAddress } from '@aztec-labs/aztec.js/addresses'
@@ -88,6 +90,7 @@ import {
   parseEventLogs,
   type PublicClient,
   publicActions,
+  sha256,
   toHex,
 } from 'viem'
 import { mnemonicToAccount, privateKeyToAccount, publicKeyToAddress } from 'viem/accounts'
@@ -214,6 +217,16 @@ const OPTIONS = {
     env: 'EXPECT_CLASS_ID',
     help: 'refuse unless the artifact has this class id (crisp: default the vendored class 0x167b5397…, the override for a deliberate new class; fpc: no default)',
   },
+  'key-env': {
+    env: undefined,
+    help: 'check-signer: the name of the environment variable that holds the server key (the server loader exports PRIVATE_KEY)',
+  },
+  'ssm-parameter': { env: undefined, help: 'check-signer: an SSM SecureString holding the key, read with the aws CLI (never printed)' },
+  'signer-checked-offline': { env: undefined, help: 'crisp --send: the token `check-signer` printed on a match, instead of --server-url' },
+  'signer-check-record': {
+    env: undefined,
+    help: `check-signer / crisp: where the match is recorded (default .work/signer-check.json under e2e)`,
+  },
   fpc: { env: 'FPC_ADDRESS', help: 'admin-call: the CrispFpc to call (default: the one this state deployed; mainnet: the reviewed one)' },
   'signature-file': {
     env: undefined,
@@ -248,7 +261,6 @@ const { values: flags, positionals } = parseArgs({
     ...Object.fromEntries(Object.keys(OPTIONS).map((name) => [name, { type: 'string' as const }])),
     send: { type: 'boolean' },
     'allow-mock-documents': { type: 'boolean' },
-    'waive-server-check': { type: 'boolean' },
     mint: { type: 'boolean' },
     force: { type: 'boolean' },
   },
@@ -468,7 +480,7 @@ const usedWaivers: string[] = []
 const confirmSend = async (phrase: string, network: Network, l1Chain = network.l1ChainId) => {
   if (!send) return
   if (l1Chain !== MAINNET.l1ChainId) return
-  if (usedWaivers.length > 0) console.log(`WAIVED checks: ${usedWaivers.join(', ')}`)
+  if (usedWaivers.length > 0) console.log(`NOT CHECKED BY THE SERVER / WAIVED: ${usedWaivers.join('; ')}`)
   const given = option('confirm')
   if (given !== undefined) {
     if (given !== phrase) throw new Error(`--confirm does not match: expected "${phrase}"`)
@@ -997,11 +1009,12 @@ const buildCrispParams = async (
     )
   // The server signs the attestations the contract checks: before a send on the mainnet the running server must say it is that signer, on this chain and program.
   if (network.mainnet && send && !option('server-url')) {
-    if (flags['waive-server-check'] !== true)
+    const evidence = offlineSignerEvidence()
+    if (!evidence)
       throw new Error(
-        'A mainnet send needs --server-url <CRISP server>: its GET /voting/remote-input/config must report the pinned availability signer. --waive-server-check sends without that check (the prompt lists it).',
+        'A mainnet send needs the availability signer checked: --server-url <CRISP server> (its GET /voting/remote-input/config must report the pinned signer), or, while the server has no Aztec contract to serve that from, `check-signer` run where the server key is (then --signer-checked-offline <token>, or the record it writes on this machine).',
       )
-    usedWaivers.push('server-signer-check')
+    usedWaivers.push(`availability signer checked offline: ${evidence}`)
   }
   const validity = reviewed(network.mainnet, 'validity-seconds', pins.zkpassportValiditySeconds, sameNumber)
   if (network.mainnet && validity === undefined)
@@ -1247,7 +1260,80 @@ const signatureFromTheSigner =
     }
   }
 
+/** The token `check-signer` prints on a match: it names the pinned key, so evidence for another key is refused. */
+const signerCheckToken = (publicKey: string) => {
+  const xy = signingKeyXY(publicKey)
+  return `signer-check:v1:${publicKeyToAddress(`0x04${bytesToHex(xy).slice(2)}`)}:${sha256(xy).slice(2, 18)}`
+}
+const signerCheckRecordPath = () => resolve(option('signer-check-record') ?? join(E2E_DIR, '.work', 'signer-check.json'))
+
+/** What shows the pinned availability signer was checked against the real key: the token given, or the record `check-signer` wrote here. Undefined when neither matches. */
+const offlineSignerEvidence = (): string | undefined => {
+  const expected = signerCheckToken(INPUTS.crispAztec.availabilitySignerPublicKey)
+  const given = option('signer-checked-offline')
+  if (given) {
+    if (given !== expected)
+      throw new Error(`--signer-checked-offline is not the token of the pinned availability signer (expected ${expected})`)
+    return `token ${given}`
+  }
+  const path = signerCheckRecordPath()
+  if (!existsSync(path)) return undefined
+  const record = JSON.parse(readFileSync(path, 'utf8')) as { token?: string; checkedAt?: string; source?: string }
+  if (record.token !== expected) return undefined
+  return `record ${path} (${record.source}, ${record.checkedAt})`
+}
+
 const commands: Record<string, () => Promise<void>> = {
+  /**
+   * Offline: derives the uncompressed secp256k1 public key from the server's key in memory (never printed) and compares it with `availabilitySignerPublicKey` of
+   * mainnet-inputs.json. Run it where the key is: on the host through the secrets loader (`--key-env PRIVATE_KEY`), or anywhere with the aws CLI (`--ssm-parameter`).
+   */
+  async 'check-signer'() {
+    const envName = option('key-env')
+    const parameter = option('ssm-parameter')
+    if (!!envName === !!parameter)
+      throw new Error('usage: pnpm deploy:aztec-mainnet check-signer (--key-env <VARIABLE> | --ssm-parameter <name>)')
+    let raw = envName
+      ? process.env[envName]
+      : execFileSync(
+          'aws',
+          ['ssm', 'get-parameter', '--with-decryption', '--name', parameter!, '--query', 'Parameter.Value', '--output', 'text'],
+          {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        )
+    if (!raw?.trim()) throw new Error(envName ? `${envName} is not set` : `${parameter} is empty`)
+    raw = raw.trim()
+    const account = privateKeyToAccount((raw.startsWith('0x') ? raw : `0x${raw}`) as Hex)
+    raw = ''
+    const derived = normalizePublicKey(account.publicKey)
+    const c = INPUTS.crispAztec
+    const matches = derived === normalizePublicKey(c.availabilitySignerPublicKey as Hex)
+    note(
+      'the key of the server',
+      `${account.address} (from ${envName ? `$${envName}` : `SSM ${parameter}`}; the key itself is not printed)`,
+    )
+    note('the pinned availability signer', `${c.availabilitySignerAddress} (mainnet-inputs.json)`)
+    check(matches, 'the server key derives the pinned availability signer public key')
+    check(getAddress(account.address) === getAddress(c.availabilitySignerAddress), 'and its address is the pinned one')
+    requireChecks()
+    const token = signerCheckToken(c.availabilitySignerPublicKey)
+    const path = signerCheckRecordPath()
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(
+      path,
+      json({
+        token,
+        checkedAt: new Date().toISOString(),
+        source: envName ? `$${envName} on ${hostname()}` : `SSM ${parameter} on ${hostname()}`,
+      }),
+    )
+    console.log(
+      `MATCH. token: ${token}\nrecorded in ${path}; on another machine pass --signer-checked-offline ${token} to \`crisp --send\``,
+    )
+  },
+
   async init() {
     const network = await connectNetwork()
     const path = statePath(network)
