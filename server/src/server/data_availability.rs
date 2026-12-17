@@ -793,12 +793,10 @@ pub struct AvailabilityService {
     /// The bytes held in `remote_objects`, in total and by round, so admitting an object reads two
     /// numbers instead of every stored object (`remote_input`). Changed only under `storage`.
     staged_bytes: Arc<Mutex<remote_input::StagedBytes>>,
-    /// Where sled keeps the files of large values (`<database>/blobs`), when known: a staged
+    /// Puts the files of large values on the disk, when the database's directory is known: a staged
     /// ciphertext is a file there, which `Tree::flush` does not sync, and it must be on the disk
-    /// before its attestation is signed.
-    blobs_dir: Option<std::path::PathBuf>,
-    /// Files in `blobs_dir` older than this were synced already.
-    blobs_synced_at: Arc<Mutex<std::time::SystemTime>>,
+    /// before its attestation is signed (the same goes for a held output).
+    blob_sync: Option<Arc<crate::server::database::BlobSync>>,
     /// The tags of the staging passes used, keyed by round and tag (`staging_pass`).
     staging_tags: Tree,
     /// The fee tickets handed out, per credential, round and day (`fee_ticket`). Kept here so that
@@ -933,8 +931,7 @@ impl AvailabilityService {
                 fee_ledger: FeeLedger::open(db)?,
                 remote: RemoteInputs::from_config(config)?,
                 remote_posting,
-                blobs_dir: None,
-                blobs_synced_at: Arc::new(Mutex::new(std::time::UNIX_EPOCH)),
+                blob_sync: None,
                 cover: None,
                 input_duration_seconds: config.e3_duration,
                 proof_lead_seconds: config.avail_proof_lead(),
@@ -1411,9 +1408,9 @@ impl AvailabilityService {
     }
 
     /// Tell the service where the database lives, so a staged ciphertext is on the disk before its
-    /// attestation is signed (`make_staged_durable`).
+    /// attestation is signed (`make_staged_durable`), and a held output before it is acknowledged.
     pub fn with_database_dir(mut self, database: &std::path::Path) -> Self {
-        self.blobs_dir = Some(database.join("blobs"));
+        self.blob_sync = Some(Arc::new(crate::server::database::BlobSync::new(database)));
         self
     }
 
@@ -2894,8 +2891,7 @@ pub(in crate::server) mod tests {
             fee_ledger: FeeLedger::open(db).unwrap(),
             remote: None,
             remote_posting: None,
-            blobs_dir: None,
-            blobs_synced_at: Arc::new(Mutex::new(std::time::UNIX_EPOCH)),
+            blob_sync: None,
             cover: None,
             input_duration_seconds: 0,
             proof_lead_seconds: 0,

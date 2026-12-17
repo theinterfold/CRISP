@@ -17,8 +17,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// An alert about a round too large for the hand-off repeats no more often than this.
+/// An alert about a round too large for the hand-off repeats no more often than this, and the round
+/// is not read and built again for as long.
 const TOO_LARGE_ALERT_REPEAT: Duration = Duration::from_secs(900);
+
+/// The program server is computing: it answered 429 because its one proof slot is taken.
+#[derive(Debug)]
+pub struct ProgramServerBusy;
+
+impl std::fmt::Display for ProgramServerBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the program server is busy with a computation (429)")
+    }
+}
+
+impl std::error::Error for ProgramServerBusy {}
 
 #[derive(Serialize)]
 struct ComputeRequest {
@@ -150,20 +163,40 @@ impl EncodedRequest {
     }
 }
 
-/// Alerts about a round whose request does not fit, at most one per round per interval.
-fn too_large_alert_due(e3_id: &str) -> bool {
-    static LAST: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
-    let mut last = LAST
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match last.get(e3_id) {
-        Some(at) if at.elapsed() < TOO_LARGE_ALERT_REPEAT => false,
-        _ => {
-            last.insert(e3_id.to_owned(), Instant::now());
-            true
-        }
+/// The error of a compute request the program server did not accept. A 429 is the program server
+/// saying its one proof slot is taken: typed, so the caller can tell it from a refusal.
+fn rejection(status: reqwest::StatusCode, body: &str) -> eyre::Report {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return ProgramServerBusy.into();
     }
+    eyre::eyre!("program server rejected the compute request ({status}): {body}")
+}
+
+fn too_large_rounds() -> std::sync::MutexGuard<'static, HashMap<String, Instant>> {
+    static LAST: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    LAST.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Note that a round's request does not fit; true when that is news (an alert is due).
+fn note_too_large(e3_id: &str) -> bool {
+    let mut last = too_large_rounds();
+    let due = last
+        .get(e3_id)
+        .is_none_or(|at| at.elapsed() >= TOO_LARGE_ALERT_REPEAT);
+    if due {
+        last.insert(e3_id.to_owned(), Instant::now());
+    }
+    due
+}
+
+/// Whether the round's request was found too large a moment ago: reading and building the round
+/// again would find the same, so the ingest waits for the alert's interval.
+pub fn too_large_recently(e3_id: &str) -> bool {
+    too_large_rounds()
+        .get(e3_id)
+        .is_some_and(|at| at.elapsed() < TOO_LARGE_ALERT_REPEAT)
 }
 
 #[derive(Deserialize)]
@@ -201,7 +234,7 @@ pub async fn run_compute(e3_id: &str, e3: E3, inputs: InputSnapshot) -> Result<(
             encoded.inputs.len(),
             CONFIG.program_server_max_request_bytes
         );
-        if too_large_alert_due(e3_id) {
+        if note_too_large(e3_id) {
             log::error!("[e3_id={e3_id}] {message}");
             super::alerts::raise(
                 super::alerts::Severity::Page,
@@ -227,8 +260,12 @@ pub async fn run_compute(e3_id: &str, e3: E3, inputs: InputSnapshot) -> Result<(
     // a bare "400 Bad Request".
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        bail!("program server rejected the compute request ({status}): {body}");
+        let body = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            String::new()
+        } else {
+            response.text().await.unwrap_or_default()
+        };
+        return Err(rejection(status, &body));
     }
 
     let response: ProcessingResponse = response
@@ -368,5 +405,35 @@ mod tests {
             "the program server's default holds this many inputs"
         );
         assert!(size(fits as usize + 1) > default_limit);
+    }
+
+    /// A 429 is the program server computing, typed so that a resubmission can wait for it; every
+    /// other refusal keeps its status and reason.
+    #[test]
+    fn a_429_is_the_program_server_computing_and_other_refusals_are_not() {
+        let busy = super::rejection(reqwest::StatusCode::TOO_MANY_REQUESTS, "");
+        assert!(busy.downcast_ref::<super::ProgramServerBusy>().is_some());
+        let refused = super::rejection(reqwest::StatusCode::BAD_REQUEST, "params too large");
+        assert!(refused.downcast_ref::<super::ProgramServerBusy>().is_none());
+        assert!(
+            refused.to_string().contains("400") && refused.to_string().contains("params too large")
+        );
+    }
+
+    /// A round found too large is not read and built again for as long as its alert is quiet; one
+    /// that was not found too large is not held back.
+    #[test]
+    fn an_oversize_round_is_not_read_again_while_its_alert_is_quiet() {
+        assert!(!super::too_large_recently("oversize-test-round"));
+        assert!(
+            super::note_too_large("oversize-test-round"),
+            "the first is news"
+        );
+        assert!(super::too_large_recently("oversize-test-round"));
+        assert!(
+            !super::note_too_large("oversize-test-round"),
+            "the second is not"
+        );
+        assert!(!super::too_large_recently("another-round"));
     }
 }

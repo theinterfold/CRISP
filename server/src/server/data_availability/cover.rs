@@ -338,6 +338,8 @@ pub(super) fn cover_timing(seconds_left: u64, proof_lead: u64, margin: u64) -> C
 pub(super) struct CoverPipeline {
     records: Tree,
     pending: Tree,
+    /// Puts the file of a held output (a large value) on the disk: set by `with_cover`.
+    blob_sync: Option<Arc<crate::server::database::BlobSync>>,
     chain_id: u64,
     program: [u8; 20],
     /// The worker of this host, for development. Without one the cover is proved elsewhere and its
@@ -433,6 +435,7 @@ impl CoverPipeline {
             prover: settings.prover,
             chain: settings.chain,
             exe_commit: settings.exe_commit,
+            blob_sync: None,
             prepared: Mutex::default(),
             build_slot: Semaphore::new(1),
             seal_slots: Semaphore::new(MAX_CONCURRENT_SEALS),
@@ -493,6 +496,18 @@ impl CoverPipeline {
             Some(serde_json::to_vec(output)?),
         )?;
         self.pending.flush()?;
+        self.sync_blobs()?;
+        Ok(())
+    }
+
+    /// A held output is a large value: its file is on the disk before the callback is answered, or
+    /// a crash would lose the compute guest's output and cost a second proof.
+    fn sync_blobs(&self) -> anyhow::Result<()> {
+        if let Some(blobs) = &self.blob_sync {
+            blobs.sync_new().map_err(|error| {
+                anyhow::anyhow!("could not sync the held output to the disk: {error}")
+            })?;
+        }
         Ok(())
     }
 
@@ -502,6 +517,7 @@ impl CoverPipeline {
             self.pending
                 .insert(round_key(e3_id), serde_json::to_vec(&output)?)?;
             self.pending.flush()?;
+            self.sync_blobs()?;
         }
         Ok(())
     }
@@ -2479,7 +2495,7 @@ impl AvailabilityService {
             program,
             vectorx,
         };
-        self.cover = Some(Arc::new(CoverPipeline::new(
+        let mut pipeline = CoverPipeline::new(
             db,
             CoverSettings {
                 chain_id: config.chain_id,
@@ -2497,7 +2513,9 @@ impl AvailabilityService {
                 proof_lead_seconds: config.avail_proof_lead(),
                 margin_seconds: config.avail_gate_compute_margin(),
             },
-        )?));
+        )?;
+        pipeline.blob_sync = self.blob_sync.clone();
+        self.cover = Some(Arc::new(pipeline));
         info!(
             "The E3 program enforces an availability cover: {}",
             match mode {
@@ -4025,6 +4043,29 @@ mod tests {
 
         assert!(service.cover_view(E3).unwrap().is_none());
         assert!(!service.cover_outstanding(E3));
+    }
+
+    /// The ingest does not submit a round again while its output is held: the output is what the
+    /// computation was for, however long ago it was submitted and whatever the status says.
+    #[tokio::test]
+    async fn a_held_output_is_known_as_received_so_the_round_is_not_computed_again() {
+        let spec = spec(12);
+        let round = round(&spec);
+        let db = temporary_db();
+        let chain = StubChain::new(HashMap::new(), round.header.root, 12);
+        let service = submission_service(&db, &spec, &chain);
+        *lock(&chain.vectorx) = seed_round(&service, &round, &[]);
+        service.note_input_root(E3, round.header.root, 12).unwrap();
+        settle(&service).await;
+        assert!(!service.compute_output_received(E3));
+        let (proof_a, ciphertext) = proof_a_and_ciphertext();
+        let held = service
+            .accept_output(&E3.to_string(), ciphertext, COMMITMENT, proof_a)
+            .await
+            .unwrap();
+        assert!(matches!(held, OutputAcceptance::Held));
+        assert!(service.compute_output_received(E3));
+        assert!(!service.compute_output_received(U256::from(99)));
     }
 
     /// A cover that was verified is final: the worker of this host failing later, or a stale pass,

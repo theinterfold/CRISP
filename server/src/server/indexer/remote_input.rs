@@ -400,6 +400,16 @@ async fn compute_if_ready<S: DataStore>(
     let Some(round) = repo.try_get_crisp().await? else {
         return Ok(());
     };
+    let e3_value = e3_id_to_u256(e3_id).map_err(report)?;
+    // The program server's output is held already (the round was submitted again, or a callback
+    // arrived while it waited): nothing to compute, whatever the status says.
+    if availability.compute_output_received(e3_value) {
+        return Ok(());
+    }
+    // This round was found too large for the hand-off a moment ago: reading it again finds the same.
+    if crate::server::program_server_request::too_large_recently(e3_id) {
+        return Ok(());
+    }
     // The record is a cheap count; the snapshot below reads every ciphertext.
     if compute_gate(root.as_ref(), &round.status, round.input_commitments.len())?
         == ComputeGate::NotYet
@@ -408,9 +418,8 @@ async fn compute_if_ready<S: DataStore>(
     }
     let root = root.expect("a gate that passes has a root");
     let unposted = availability
-        .unposted_inputs(e3_id_to_u256(e3_id).map_err(report)?, root.num_inputs)
+        .unposted_inputs(e3_value, root.num_inputs)
         .map_err(report)?;
-    let e3_value = e3_id_to_u256(e3_id).map_err(report)?;
     if unposted > 0 && !availability.gate_released(e3_value) {
         info!("[e3_id={e3_id}] Holding the computation: {unposted} accepted input(s) are not on Avail yet");
         return Ok(());
@@ -432,7 +441,28 @@ async fn compute_if_ready<S: DataStore>(
         return Ok(());
     }
     let voter_count = repo.get_vote_count().await?;
-    compute_snapshot(&mut repo, e3_id, e3, voter_count, snapshot).await
+    let resubmission = lock_resubmitting().contains(e3_id);
+    let outcome = compute_snapshot(&mut repo, e3_id, e3, voter_count, snapshot, resubmission).await;
+    if outcome.is_ok()
+        && matches!(
+            repo.get_status().await.as_deref(),
+            Ok(PUBLISHING_CIPHERTEXT)
+        )
+    {
+        lock_resubmitting().remove(e3_id);
+    }
+    outcome
+}
+
+/// Rounds whose stalled computation was reset for another submission: a program server that answers
+/// 429 to one of them is still computing it.
+fn lock_resubmitting() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static ROUNDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    ROUNDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What one ingest pass of a round did.
@@ -760,11 +790,19 @@ pub(super) async fn run_ingest<S: DataStore>(
                         &message,
                     );
                     submitted_since.remove(&e3_id);
-                    if let Err(error) = CrispE3Repository::new(store.clone(), &e3_id)
-                        .update_status(EXPIRED)
+                    // Only a round still waiting for its output moves: one that a callback or an
+                    // output event advanced meanwhile is left alone.
+                    match CrispE3Repository::new(store.clone(), &e3_id)
+                        .try_reset_stalled_computation()
                         .await
                     {
-                        warn!("[e3_id={e3_id}] Could not reset the round for another computation: {error:#}");
+                        Ok(true) => {
+                            lock_resubmitting().insert(e3_id.clone());
+                        }
+                        Ok(false) => {}
+                        Err(error) => warn!(
+                            "[e3_id={e3_id}] Could not reset the round for another computation: {error:#}"
+                        ),
                     }
                 }
                 continue;
@@ -840,6 +878,15 @@ pub(super) async fn run_ingest<S: DataStore>(
                                      without bytes staged on this server; the round cannot be \
                                      computed until they are staged",
                                     missing.0, missing.1
+                                );
+                                crate::server::alerts::raise(
+                                    crate::server::alerts::Severity::Critical,
+                                    "input_accepted_without_bytes",
+                                    Some(&e3_id),
+                                    &format!(
+                                        "remote input {} (ciphertext {}) was accepted without bytes staged on this server; the round cannot be computed until they are staged",
+                                        missing.0, missing.1
+                                    ),
                                 );
                                 reported_missing.insert(e3_id.clone(), missing);
                             }

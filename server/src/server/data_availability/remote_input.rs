@@ -496,16 +496,21 @@ impl AvailabilityService {
         ciphertext: &[u8],
         expires_at: u64,
     ) -> anyhow::Result<()> {
-        let _storage = lock(&self.storage);
-        self.ensure_remote_capacity(e3_id, content_hash, ciphertext.len())?;
-        self.ensure_census_capacity(e3_id, content_hash, ciphertext.len())?;
         let key = staging_key(e3_id, content_hash);
-        if !self.remote_objects.contains_key(key)? {
-            self.remote_objects.insert(key, ciphertext)?;
-            lock(&self.staged_bytes).add(e3_id, ciphertext.len() as u64);
-            self.remote_objects.flush()?;
+        {
+            let _storage = lock(&self.storage);
+            self.ensure_remote_capacity(e3_id, content_hash, ciphertext.len())?;
+            self.ensure_census_capacity(e3_id, content_hash, ciphertext.len())?;
+            if !self.remote_objects.contains_key(key)? {
+                self.remote_objects.insert(key, ciphertext)?;
+                lock(&self.staged_bytes).add(e3_id, ciphertext.len() as u64);
+                self.remote_objects.flush()?;
+            }
         }
+        // Outside the storage lock: the scan of the blob directory must not hold up every other
+        // staging, and the bytes are stored and counted already.
         self.make_staged_durable()?;
+        let _storage = lock(&self.storage);
         // A later attestation for the same bytes extends their life; an accepted input keeps them.
         self.staging_expiry.update_and_fetch(key, |held| {
             let held = held.and_then(expiry_of).unwrap_or(0);
@@ -521,18 +526,12 @@ impl AvailabilityService {
     /// power loss, so the bytes must too, or an input the chain accepted has no bytes anywhere.
     /// Files already synced are not synced again.
     fn make_staged_durable(&self) -> anyhow::Result<usize> {
-        let Some(dir) = &self.blobs_dir else {
+        let Some(blobs) = &self.blob_sync else {
             return Ok(0);
         };
-        let started = std::time::SystemTime::now();
-        let since = *lock(&self.blobs_synced_at);
-        let synced = crate::server::database::sync_files_since(dir, since)
-            .map_err(|error| anyhow::anyhow!("could not sync the staged ciphertext: {error}"))?;
-        // A margin for the file system's timestamp granularity.
-        *lock(&self.blobs_synced_at) = started
-            .checked_sub(std::time::Duration::from_secs(2))
-            .unwrap_or(std::time::UNIX_EPOCH);
-        Ok(synced)
+        blobs
+            .sync_new()
+            .map_err(|error| anyhow::anyhow!("could not sync the staged ciphertext: {error}"))
     }
 
     /// Whether `len` more bytes fit the staging allowance, and the share of it that the round may
@@ -1197,12 +1196,8 @@ mod tests {
             .admit_remote_object(U256::from(1), keccak256(&bytes), &bytes, 100)
             .unwrap();
         assert!(blobs() > before, "the ciphertext is a file of its own");
-        assert!(
-            *lock(&service.blobs_synced_at) > std::time::UNIX_EPOCH,
-            "the files were synced when the object was admitted"
-        );
-        // A second call (a margin of a couple of seconds is re-synced) still succeeds.
-        service.make_staged_durable().unwrap();
+        // The file is there to be synced (a margin of a couple of seconds is looked at again).
+        assert!(service.make_staged_durable().unwrap() >= 1);
         // The same bytes again need no new file and no sync error.
         service
             .admit_remote_object(U256::from(1), keccak256(&bytes), &bytes, 200)

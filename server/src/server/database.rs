@@ -15,6 +15,7 @@ use std::{
     fs::{self, File},
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use thiserror::Error;
 
@@ -59,6 +60,7 @@ pub struct SledDB {
     cursor: Tree,
     input_generations: Tree,
     path: PathBuf,
+    blobs: Arc<BlobSync>,
 }
 
 impl SledDB {
@@ -86,6 +88,7 @@ impl SledDB {
             ciphertexts: db.open_tree("crisp-ciphertexts")?,
             cursor,
             input_generations: db.open_tree("crisp-input-generations")?,
+            blobs: Arc::new(BlobSync::new(&path)),
             db,
             path,
         })
@@ -179,6 +182,54 @@ pub(crate) fn sync_files_since(
     Ok(synced)
 }
 
+/// Puts the files sled writes for large values on the disk. `Tree::flush` syncs the log and not
+/// these files (recovery skips a log entry whose file is missing), so a value that must survive a
+/// crash (a staged ciphertext before its attestation is signed, the ingest's copy, a held output)
+/// is followed by `sync_new`. sled does not say which file it wrote, so the files changed since
+/// the last sync are the ones synced; that scan costs the directory's size (about 0.6 s for 30,000
+/// files), runs outside any lock of the stores, and one scan at a time.
+pub struct BlobSync {
+    dir: PathBuf,
+    /// Files last changed before this were synced already.
+    synced_at: std::sync::Mutex<std::time::SystemTime>,
+    running: std::sync::Mutex<()>,
+}
+
+impl BlobSync {
+    pub fn new(database: &Path) -> Self {
+        Self {
+            dir: database.join("blobs"),
+            synced_at: std::sync::Mutex::new(std::time::UNIX_EPOCH),
+            running: std::sync::Mutex::new(()),
+        }
+    }
+
+    /// Sync the files written since the last call, and say how many that was.
+    pub fn sync_new(&self) -> Result<usize, DatabaseError> {
+        let _one_at_a_time = self
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let started = std::time::SystemTime::now();
+        let mut synced_at = self
+            .synced_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A clock that stepped back would hide the files written since: look at all of them.
+        let since = if started < *synced_at {
+            std::time::UNIX_EPOCH
+        } else {
+            *synced_at
+        };
+        let synced = sync_files_since(&self.dir, since)?;
+        // A margin for the file system's timestamp granularity.
+        *synced_at = started
+            .checked_sub(std::time::Duration::from_secs(2))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        Ok(synced)
+    }
+}
+
 /// Copy a stopped server's database into a new directory, without the old page copies that sled
 /// keeps on disk. The copy can still be up to about three times the size of the data. The copy
 /// gets the name `to` only when it is complete and on the disk, so a failed run or a crash never
@@ -232,7 +283,14 @@ impl DataStore for SledDB {
         value: &T,
     ) -> Result<(), Self::Error> {
         let serialized = serde_json::to_vec(value)?;
-        self.tree(key).insert(key.as_bytes(), serialized)?;
+        let tree = self.tree(key);
+        tree.insert(key.as_bytes(), serialized)?;
+        // A ballot ciphertext is a file of its own under `blobs/`, and the ingest's copy is what the
+        // round is computed from: it is on the disk before the ingest moves on.
+        if key.starts_with(CIPHERTEXT_KEY_PREFIX) {
+            tree.flush()?;
+            self.blobs.sync_new()?;
+        }
         Ok(())
     }
 
@@ -510,5 +568,20 @@ mod tests {
                 assert!(second < EMOJIS.len());
             }
         }
+    }
+
+    /// The files sled writes for large values are synced on request: the ingest's copy of a
+    /// ciphertext is a file of its own, and `BlobSync` finds and syncs it.
+    #[tokio::test]
+    async fn a_large_ciphertext_is_a_file_that_blob_sync_syncs() {
+        let dir =
+            std::env::temp_dir().join(format!("crisp-blob-sync-{:016x}", rand::random::<u64>()));
+        let mut store = SledDB::new(dir.to_str().unwrap()).unwrap();
+        let key = format!("{CIPHERTEXT_KEY_PREFIX}1:0");
+        store.insert(&key, &vec![7u8; 368_666]).await.unwrap();
+        // The insert synced it; a second look (within the timestamp margin) finds the same file.
+        assert!(store.blobs.sync_new().unwrap() >= 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

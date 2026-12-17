@@ -6,11 +6,20 @@
 
 //! Alerts a monitor can pick up from the journal without parsing prose.
 //!
-//! Each is one log line that starts with `CRISP_ALERT ` and continues with a JSON object:
-//! `{"severity":"page","code":"cover_waits_for_seal","e3_id":"7","message":"..."}`. `severity` is
-//! `warning`, `critical` or `page` (act now); `code` is stable and listed in `server/Readme.md`;
-//! `e3_id` is absent for an alert that is not about one round. The line is written at `warn` for a
-//! warning and `error` for the others, next to the human-readable line the code already wrote.
+//! Each is one log line that contains `CRISP_ALERT ` followed by a JSON object, after whatever
+//! header the logger writes (a timestamp and the source file: `[...] [alerts.rs:NN] - CRISP_ALERT
+//! {...}`), so a monitor finds it by searching for the marker, not by anchoring at the line's
+//! start. The object is, in whatever key order serde writes (alphabetical today):
+//! `{"code":"cover_waits_for_seal","e3_id":"7","message":"...","severity":"page"}`.
+//!
+//! - `severity` is `warning`, `critical` or `page` (act now);
+//! - `code` is stable and listed in `server/Readme.md`;
+//! - `e3_id` is absent for an alert that is not about one round;
+//! - `message` is for a person and can quote a worker's or a caller's text: **a monitor forwards
+//!   `code`, `severity` and `e3_id` only**, and ignores any key it does not know (keys can be added).
+//!
+//! The line is written at `warn` for a warning and `error` for the others, next to the
+//! human-readable line the code already wrote.
 
 use log::{error, warn};
 

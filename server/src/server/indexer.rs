@@ -854,7 +854,7 @@ async fn handle_e3_input_deadline_expiration<S: DataStore>(
         }
     };
 
-    compute_snapshot(&mut repo, &e3_id, e3, voter_count, snapshot).await
+    compute_snapshot(&mut repo, &e3_id, e3, voter_count, snapshot, false).await
 }
 
 /// Finish or compute a round whose indexed inputs are exactly the inputs its program committed.
@@ -867,6 +867,7 @@ async fn compute_snapshot<S: DataStore>(
     e3: e3_sdk::indexer::models::E3,
     voter_count: u64,
     snapshot: InputSnapshot,
+    busy_means_computing: bool,
 ) -> eyre::Result<()> {
     if snapshot.ciphertexts.is_empty() {
         if voter_count > 0 {
@@ -891,6 +892,18 @@ async fn compute_snapshot<S: DataStore>(
             return Ok(());
         }
         if let Err(error) = run_compute(e3_id, e3, snapshot).await {
+            // A round submitted before, whose proof was thought lost, meets a program server that
+            // is still proving it (one proof slot, 429 before the body is read): it is computing,
+            // not refusing. Keep the submitted status, and do not read the round again each minute.
+            if busy_means_computing
+                && error
+                    .downcast_ref::<crate::server::program_server_request::ProgramServerBusy>()
+                    .is_some()
+            {
+                warn!("[e3_id={e3_id}] The program server is busy; assuming it is still computing this round");
+                repo.mark_compute_submitted().await?;
+                return Ok(());
+            }
             if let Err(release_error) = repo.release_compute_claim().await {
                 error!(
                     "[e3_id={e3_id}] Failed to release compute claim after submission error: {release_error:#}"

@@ -259,8 +259,8 @@ async fn a_pass_the_server_accepted_gets_a_signed_ticket_for_its_account_and_its
     let ticket_id = U256::from_str_radix(&ticket.ticket_id, 10).unwrap();
     assert!(ticket_id < (U256::from(1) << 248) && !ticket_id.is_zero());
     // An empty input tree: no hash to compute, the cheapest cast.
-    assert_eq!(ticket.max_l2_gas, "960000");
-    assert_eq!(ticket.max_da_gas, "1200");
+    assert_eq!(ticket.max_l2_gas, "1020000");
+    assert_eq!(ticket.max_da_gas, "1264");
     let signature = hex::decode(ticket.signature.trim_start_matches("0x")).unwrap();
     assert_eq!(signature.len(), 64);
 
@@ -272,8 +272,8 @@ async fn a_pass_the_server_accepted_gets_a_signed_ticket_for_its_account_and_its
         account: U256::from(0x2222),
         ticket_id,
         expires_at,
-        max_l2_gas: 960_000,
-        max_da_gas: 1_200,
+        max_l2_gas: 1_020_000,
+        max_da_gas: 1_264,
     };
     let recovered = |facts: &ticket::TicketFacts| {
         [27u8, 28].into_iter().find_map(|v| {
@@ -320,11 +320,11 @@ async fn the_limits_follow_how_full_the_tree_is() {
     let cast = at(0, 7).await;
     assert_eq!(
         cast.max_l2_gas,
-        ((800_000 + 3 * 276_000) * 12 / 10).to_string()
+        ((850_000 + 3 * 276_000) * 12 / 10).to_string()
     );
     // The last leaf of a full round: capped by what the policy admits.
     let last = at(0, 65_535).await;
-    assert_eq!(last.max_l2_gas, "6259200");
+    assert_eq!(last.max_l2_gas, "6319200");
 }
 
 #[tokio::test]
@@ -347,7 +347,7 @@ async fn a_registration_is_sized_by_the_census() {
     // Three bits set, thirteen clear: the hashes and the stores of the lean insert.
     assert_eq!(
         ticket.max_l2_gas,
-        ((800_000 + 3 * 276_000 + 13 * 33_140) * 12 / 10).to_string()
+        ((850_000 + 3 * 276_000 + 13 * 33_140) * 12 / 10).to_string()
     );
     assert_eq!(ticket.max_da_gas, (1_200 + 13 * 64).to_string());
 }
@@ -363,7 +363,7 @@ async fn the_limits_leave_room_for_the_leaves_added_before_inclusion() {
         .unwrap();
     assert_eq!(
         ticket.max_l2_gas,
-        ((800_000 + 4 * 276_000) * 12 / 10).to_string()
+        ((850_000 + 4 * 276_000) * 12 / 10).to_string()
     );
 }
 
@@ -474,15 +474,15 @@ async fn rounds_that_accept_mock_documents_get_cast_tickets_only_where_the_opera
 
 #[tokio::test]
 async fn the_round_and_the_day_have_hard_budgets_in_fee_juice() {
-    // A cast at an empty tree can cost 960 000 · 3e12 + 1200 · 1e9 wei: 2.88 Fee Juice.
-    // 30 of them fit 10 tickets of the priority class.
+    // A cast at an empty tree can cost 1 020 000 · 3e12 + 1264 · 1e9 wei: 3.06 Fee Juice.
+    // 30 of them fit 9 tickets of the priority class.
     let directory = Arc::new(Directory::accepting(tag()));
     for byte in 1..=11u8 {
         directory.add(B256::repeat_byte(byte));
     }
     let mut service = shared(directory, None, 0, 0);
     service.settings.reserved_percent = 1;
-    for byte in 1..=10u8 {
+    for byte in 1..=9u8 {
         service
             .issue_at(NOW, CALLER, &cast_body(B256::repeat_byte(byte), &account()))
             .await
@@ -490,7 +490,7 @@ async fn the_round_and_the_day_have_hard_budgets_in_fee_juice() {
     }
     let spent = failure(
         service
-            .issue_at(NOW, CALLER, &cast_body(B256::repeat_byte(11), &account()))
+            .issue_at(NOW, CALLER, &cast_body(B256::repeat_byte(10), &account()))
             .await,
     );
     assert!(
@@ -502,7 +502,7 @@ async fn the_round_and_the_day_have_hard_budgets_in_fee_juice() {
     let directory = Arc::new(Directory::accepting(tag()));
     directory.add(B256::repeat_byte(3));
     let mut service = shared(directory, None, 0, 0);
-    service.settings.daily_budget = 3 * FJ;
+    service.settings.daily_budget = 4 * FJ;
     service
         .issue_at(NOW, CALLER, &cast_body(tag(), &account()))
         .await
@@ -538,11 +538,11 @@ async fn only_registrations_can_use_the_share_kept_back() {
                 .await
         }
     };
-    // 70 % of 30 Fee Juice is 21: seven casts of 2.88.
-    for byte in 1..=7 {
+    // 70 % of 30 Fee Juice is 21: six casts of 3.06 (a seventh would make 21.4).
+    for byte in 1..=6 {
         ask(byte).await.unwrap();
     }
-    let reserved = failure(ask(8).await);
+    let reserved = failure(ask(7).await);
     assert!(
         reserved.starts_with("429:") && reserved.contains("kept for"),
         "{reserved}"
@@ -550,11 +550,11 @@ async fn only_registrations_can_use_the_share_kept_back() {
     assert_eq!(
         service
             .ledger
-            .last(U256::from(ROUND), Credential::Pass(B256::repeat_byte(8)))
+            .last(U256::from(ROUND), Credential::Pass(B256::repeat_byte(7)))
             .unwrap(),
         None
     );
-    // The rest is for a registration, which costs 4.79 Fee Juice and still fits.
+    // The rest is for a registration, which costs 4.97 Fee Juice and still fits.
     service
         .issue_at(FIXTURE_DATE + 100, CALLER, &register_body(FIXTURE_ACCOUNT))
         .await
@@ -1088,7 +1088,7 @@ async fn tickets_are_sized_by_the_larger_of_the_node_and_the_index() {
         .unwrap();
     assert_eq!(
         ticket.max_l2_gas,
-        ((800_000 + 4 * 276_000) * 12 / 10).to_string()
+        ((850_000 + 4 * 276_000) * 12 / 10).to_string()
     );
     // And the other way round: the node ahead of an index that lags (the inputs follow proven blocks).
     let directory = Arc::new(Directory::accepting(tag()));
@@ -1100,7 +1100,7 @@ async fn tickets_are_sized_by_the_larger_of_the_node_and_the_index() {
         .unwrap();
     assert_eq!(
         ticket.max_l2_gas,
-        ((800_000 + 3 * 276_000) * 12 / 10).to_string()
+        ((850_000 + 3 * 276_000) * 12 / 10).to_string()
     );
 }
 

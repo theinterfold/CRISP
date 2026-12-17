@@ -598,6 +598,14 @@ impl AvailabilityService {
                  cannot compute until they are posted",
                 POST_CAPPED_RETRY_SECONDS / 3_600
             );
+            crate::server::alerts::raise(
+                crate::server::alerts::Severity::Critical,
+                "avail_post_capped",
+                Some(&e3_id.to_string()),
+                &format!(
+                    "{capped} accepted input(s) failed to post to Avail {POST_ATTEMPT_CAP} times"
+                ),
+            );
         }
 
         let mut posted = 0;
@@ -920,6 +928,12 @@ impl AvailabilityService {
              to the compute deadline; the proof lead and compute margin need {needed} s. The round is \
              lost unless the posts land now (check the Avail endpoint, AVAIL_APP_ID and the signer \
              balances)"
+        );
+        crate::server::alerts::raise(
+            crate::server::alerts::Severity::Page,
+            "posting_gate_late",
+            Some(&e3_id.to_string()),
+            &format!("{unposted} accepted input(s) are not on Avail and {seconds_left} s remain to the compute deadline (needed {needed} s)"),
         );
         if posting.gate.release_at_deadline {
             warn!("[e3_id={e3_id}] Releasing the computation without every post (AVAIL_GATE_RELEASE_AT_DEADLINE)");

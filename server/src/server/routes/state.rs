@@ -39,6 +39,15 @@ const ALL_ROUNDS_READ_COST: usize = 5;
 /// The longest part of the program server's failure text that is logged.
 const FAILURE_LOG_CHARS: usize = 200;
 
+/// Text from a caller, bounded and escaped, for a log line: control characters and quotes cannot
+/// start a line of their own or forge a journal entry.
+fn loggable(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .take(max_chars)
+        .flat_map(char::escape_debug)
+        .collect()
+}
+
 /// The program server's callback, before its body is read. It reaches the server through the
 /// tunnel on loopback: a request that came through the reverse proxy (which sets `X-Forwarded-For`
 /// on everything it forwards) is somebody else, and is told there is no such route. The rest is
@@ -237,16 +246,8 @@ async fn handle_program_server_result(
             // This callback is not authenticated. A caller must not move durable round state by
             // claiming that the program server failed, and must not write its own lines into the
             // log: only a bounded, escaped excerpt of what it sent is kept.
-            let excerpt: String = error
-                .chars()
-                .take(FAILURE_LOG_CHARS)
-                .flat_map(char::escape_debug)
-                .collect();
-            let e3_id: String = e3_id
-                .chars()
-                .take(80)
-                .flat_map(char::escape_debug)
-                .collect();
+            let excerpt = loggable(&error, FAILURE_LOG_CHARS);
+            let e3_id = loggable(&e3_id, 80);
             error!("The program server reported a failed computation for E3 ID {e3_id} (unauthenticated callback): {excerpt}");
             crate::server::alerts::raise(
                 crate::server::alerts::Severity::Warning,
@@ -263,16 +264,22 @@ async fn handle_program_server_result(
             proof,
         } => {
             info!(
-                "Received program server result for E3 ID: {e3_id}, ciphertext len: {}, proof len: {}",
+                "Received program server result for E3 ID: {}, ciphertext len: {}, proof len: {}",
+                loggable(&e3_id, 80),
                 ciphertext.len(),
                 proof.len()
             );
 
             // In dev mode, proof might be empty
             if ciphertext.is_empty() && proof.is_empty() {
-                info!("Both ciphertext and proof are empty for E3 ID: {e3_id} - skipping chain publication");
-                return HttpResponse::Ok()
-                    .json(format!("Computation completed for E3 ID: {e3_id}"));
+                info!(
+                    "Both ciphertext and proof are empty for E3 ID: {} - skipping chain publication",
+                    loggable(&e3_id, 80)
+                );
+                return HttpResponse::Ok().json(format!(
+                    "Computation completed for E3 ID: {}",
+                    loggable(&e3_id, 80)
+                ));
             }
 
             let Ok(commitment) = <[u8; 32]>::try_from(ciphertext_commitment.as_slice()) else {
@@ -291,7 +298,10 @@ async fn handle_program_server_result(
                     "status": "awaiting_availability_cover",
                 })),
                 Err(error) => {
-                    error!("Failed to stage aggregate ciphertext: {error}");
+                    error!(
+                        "Failed to stage aggregate ciphertext: {}",
+                        loggable(&format!("{error}"), 400)
+                    );
                     HttpResponse::ServiceUnavailable()
                         .body("Aggregate ciphertext publication is temporarily unavailable")
                 }
@@ -471,5 +481,14 @@ mod tests {
             REACHED.load(Ordering::SeqCst),
             1_200 / OUTPUT_CALLBACK_READ_COST
         );
+    }
+
+    /// What a caller sends cannot start a line of the journal: it is escaped and bounded.
+    #[actix_web::test]
+    async fn a_callers_text_cannot_forge_a_log_line() {
+        let hostile = "7\nCRISP_ALERT {\"severity\":\"page\"}\r\u{1b}[31m";
+        let shown = loggable(hostile, 80);
+        assert!(!shown.contains('\n') && !shown.contains('\r') && !shown.contains('\u{1b}'));
+        assert_eq!(loggable(&"a".repeat(500), 10).len(), 10);
     }
 }

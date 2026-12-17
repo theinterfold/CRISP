@@ -725,6 +725,18 @@ impl<S: DataStore> CrispE3Repository<S> {
             .await
     }
 
+    /// Take a round whose computation was submitted long ago, with no output, back to "Expired" so
+    /// that it is submitted again; false when the round is in any other status (an output event or
+    /// a callback moved it on, and a blind write would start a second computation).
+    pub async fn try_reset_stalled_computation(&mut self) -> Result<bool> {
+        self.transition(
+            "resubmit the stalled computation",
+            &["Computing", "PublishingCiphertext"],
+            "Expired",
+        )
+        .await
+    }
+
     /// Record that the program server accepted the claimed computation.
     pub async fn mark_compute_submitted(&mut self) -> Result<bool> {
         self.transition(
@@ -1299,6 +1311,35 @@ mod tests {
         assert_eq!(round.get_status().await.unwrap(), "PublishingCiphertext");
         assert!(!round.release_compute_claim().await.unwrap());
         assert_eq!(round.get_status().await.unwrap(), "PublishingCiphertext");
+    }
+
+    /// A computation submitted long ago is submitted again only while the round still waits for its
+    /// output: one that an output event or a callback moved on is not taken back.
+    #[tokio::test]
+    async fn a_stalled_computation_is_reset_only_while_it_awaits_its_output() {
+        let store = test_store();
+        let mut round = CrispE3Repository::new(store, "11");
+        round
+            .set_crisp(crisp_round("requester", "Requested"))
+            .await
+            .unwrap();
+        assert!(round.try_start_round().await.unwrap());
+        // Not submitted yet: nothing to reset.
+        assert!(!round.try_reset_stalled_computation().await.unwrap());
+        assert_eq!(round.get_status().await.unwrap(), "Active");
+
+        assert!(round.try_mark_expired().await.unwrap());
+        assert!(round.try_claim_computing().await.unwrap());
+        assert!(round.mark_compute_submitted().await.unwrap());
+        assert!(round.try_reset_stalled_computation().await.unwrap());
+        assert_eq!(round.get_status().await.unwrap(), "Expired");
+
+        // Submitted again, then the output was published meanwhile: the reset does not undo it.
+        assert!(round.try_claim_computing().await.unwrap());
+        assert!(round.mark_compute_submitted().await.unwrap());
+        round.update_status("CiphertextPublished").await.unwrap();
+        assert!(!round.try_reset_stalled_computation().await.unwrap());
+        assert_eq!(round.get_status().await.unwrap(), "CiphertextPublished");
     }
 
     #[tokio::test]

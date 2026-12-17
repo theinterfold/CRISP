@@ -62,9 +62,11 @@ const MAX_BATCH: usize = 64;
 /// deployment block and are expected to start there.
 const MAX_LOG_WINDOWS: u64 = 500;
 
-/// What a `/chain/rpc` `eth_getLogs` is charged beyond its one call: it can open up to
-/// `MAX_LOG_WINDOWS` upstream scans, and when it does the answer is built from all of them.
-const RPC_LOGS_EXTRA_COST: usize = 24;
+/// Charges `n` more units to the caller of the request in progress, and says whether they fit.
+type ChargeWindows<'a> = &'a dyn Fn(usize) -> bool;
+
+/// The refusal text of a log scan whose windows do not fit the caller's window.
+const SCAN_RATE_LIMITED: &str = "Too many chain reads from this address, slow down";
 
 /// `eth_getLogs` calls one JSON-RPC batch may carry.
 const MAX_LOGS_PER_BATCH: usize = 4;
@@ -234,6 +236,10 @@ async fn rpc(
         ));
     }
 
+    // The upstream scans an `eth_getLogs` opens are charged when its range is known, as
+    // `/chain/logs` charges them: a query the index answers, or a single block, costs one unit.
+    let charge_windows = |windows: usize| admit(&request, &limiter, windows).is_ok();
+
     // A top-level array is a JSON-RPC batch; viem sends one whenever `batch: true` is set.
     match body.into_inner() {
         // An empty batch is an Invalid Request per the spec.
@@ -243,18 +249,18 @@ async fn rpc(
         Value::Array(entries) => {
             let mut responses = Vec::with_capacity(entries.len());
             for entry in entries {
-                responses.push(handle_rpc_call(entry, &store).await);
+                responses.push(handle_rpc_call(entry, &store, &charge_windows).await);
             }
             HttpResponse::Ok().json(responses)
         }
-        single => HttpResponse::Ok().json(handle_rpc_call(single, &store).await),
+        single => HttpResponse::Ok().json(handle_rpc_call(single, &store, &charge_windows).await),
     }
 }
 
 /// What a JSON-RPC body is charged to the caller's window, or why it is refused. A batch of N is N
-/// sequential upstream requests held open on one connection, and an `eth_getLogs` can be up to
-/// `MAX_LOG_WINDOWS` of them, so each is charged `RPC_LOGS_EXTRA_COST` more and a batch may hold
-/// only a few.
+/// sequential upstream requests held open on one connection. An `eth_getLogs` can be up to
+/// `MAX_LOG_WINDOWS` of them: it is charged for the windows it opens once its range is known
+/// (`ChargeWindows`), and a batch may hold only a few.
 fn rpc_cost(body: &Value) -> Result<usize, String> {
     match body.as_array() {
         Some(entries) if entries.len() > MAX_BATCH => {
@@ -267,13 +273,9 @@ fn rpc_cost(body: &Value) -> Result<usize, String> {
                     "At most {MAX_LOGS_PER_BATCH} eth_getLogs calls per batch"
                 ));
             }
-            Ok(entries.len() + logs * RPC_LOGS_EXTRA_COST)
+            Ok(entries.len())
         }
-        None => Ok(1 + if is_get_logs(body) {
-            RPC_LOGS_EXTRA_COST
-        } else {
-            0
-        }),
+        None => Ok(1),
     }
 }
 
@@ -282,7 +284,11 @@ fn is_get_logs(entry: &Value) -> bool {
 }
 
 /// One JSON-RPC call, as a response object so the batch path can collect them.
-async fn handle_rpc_call(entry: Value, store: &web::Data<AppData>) -> Value {
+async fn handle_rpc_call(
+    entry: Value,
+    store: &web::Data<AppData>,
+    charge_windows: ChargeWindows<'_>,
+) -> Value {
     let id = entry.get("id").cloned();
 
     let request: RpcRequest = match serde_json::from_value(entry) {
@@ -362,7 +368,7 @@ async fn handle_rpc_call(entry: Value, store: &web::Data<AppData>) -> Value {
         }
         read_cache::record_logs(false);
 
-        return match forward_windowed_logs(&request.params).await {
+        return match forward_windowed_logs(&request.params, charge_windows).await {
             Ok(logs) => rpc_result(id, logs),
             // The range-cap message is the one thing a caller can act on, so it survives.
             Err(e) => {
@@ -370,6 +376,8 @@ async fn handle_rpc_call(entry: Value, store: &web::Data<AppData>) -> Value {
                 error!("chain/rpc eth_getLogs: {message}");
                 if message.contains("too wide") {
                     rpc_error(id, -32602, &message)
+                } else if message == SCAN_RATE_LIMITED {
+                    rpc_error(id, -32005, SCAN_RATE_LIMITED)
                 } else {
                     rpc_error(id, -32000, "Upstream log query failed")
                 }
@@ -543,7 +551,10 @@ async fn fetch_logs(filter: &impl Serialize) -> anyhow::Result<Vec<Value>> {
 }
 
 /// Run an `eth_getLogs` request as a series of bounded windows and concatenate the results.
-async fn forward_windowed_logs(params: &Value) -> eyre::Result<Vec<Value>> {
+async fn forward_windowed_logs(
+    params: &Value,
+    charge_windows: ChargeWindows<'_>,
+) -> eyre::Result<Vec<Value>> {
     let mut filter = params.get(0).cloned().unwrap_or_else(|| json!({}));
 
     // A `blockHash` filter names one block and excludes a range, so windowing it would produce a
@@ -568,6 +579,11 @@ async fn forward_windowed_logs(params: &Value) -> eyre::Result<Vec<Value>> {
         );
     }
 
+    // Charged after the width cap, so a range too wide to serve is refused with the message that
+    // explains it, and before the first upstream call.
+    if !charge_windows(window_count(from, to) as usize) {
+        eyre::bail!(SCAN_RATE_LIMITED);
+    }
     let Some(window) = filter.as_object_mut() else {
         eyre::bail!("the log filter must be an object");
     };
@@ -1176,19 +1192,17 @@ mod tests {
         );
     }
 
-    /// An `eth_getLogs` is charged for the scans it can open, and a batch holds only a few.
+    /// An `eth_getLogs` costs one unit up front (a single block, or an answer from the index, costs
+    /// no more) and the windows it opens when its range is known; a batch holds only a few.
     #[test]
-    fn an_rpc_get_logs_is_charged_for_the_scans_it_can_open() {
+    fn an_rpc_get_logs_costs_a_unit_and_its_windows_are_charged_later() {
         let logs = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getLogs", "params": [{}]});
         let call = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": []});
         assert_eq!(rpc_cost(&call), Ok(1));
-        assert_eq!(rpc_cost(&logs), Ok(1 + RPC_LOGS_EXTRA_COST));
-        assert_eq!(rpc_cost(&json!([logs, call])), Ok(2 + RPC_LOGS_EXTRA_COST));
+        assert_eq!(rpc_cost(&logs), Ok(1));
+        assert_eq!(rpc_cost(&json!([logs, call])), Ok(2));
         let batch = |n: usize| Value::Array(vec![logs.clone(); n]);
-        assert_eq!(
-            rpc_cost(&batch(MAX_LOGS_PER_BATCH)),
-            Ok(MAX_LOGS_PER_BATCH * (1 + RPC_LOGS_EXTRA_COST))
-        );
+        assert_eq!(rpc_cost(&batch(MAX_LOGS_PER_BATCH)), Ok(MAX_LOGS_PER_BATCH));
         assert!(rpc_cost(&batch(MAX_LOGS_PER_BATCH + 1)).is_err());
         // The one-unit batch of 64 getLogs is gone.
         assert!(rpc_cost(&batch(MAX_BATCH)).is_err());

@@ -228,7 +228,8 @@ pub struct Config {
     /// Seconds a remote round may sit in `Computing` or `PublishingCiphertext` with no output
     /// from the program server before the computation is requested again (the callback is
     /// idempotent, and a proof that failed or whose callback was lost would otherwise wait for a
-    /// restart). Set it above the longest proof of the prover machine; `0` never retries.
+    /// restart). Default 30 h. It must exceed the prover's `OPENVM_PROVE_TIMEOUT_SECS` (24 h by
+    /// default): a proof still within its budget would be proved twice. `0` never retries.
     #[serde(default = "default_compute_retry_seconds")]
     pub compute_retry_seconds: u64,
     /// The `CrispAztec` contract on Aztec, as a 32-byte hex address. Required for
@@ -882,8 +883,10 @@ pub(crate) const fn default_program_server_max_request_bytes() -> u64 {
     128 * 1024 * 1024
 }
 
+/// Longer than the prover's own proof timeout (`OPENVM_PROVE_TIMEOUT_SECS`, 24 h by default), so a
+/// proof that is still within its budget is never submitted a second time.
 pub(crate) const fn default_compute_retry_seconds() -> u64 {
-    12 * 3_600
+    30 * 3_600
 }
 
 pub(crate) const fn default_staging_verify_per_minute() -> u32 {
@@ -1268,6 +1271,9 @@ mod tests {
         assert!(
             aztec(serde_json::json!({ "staging_release_expired": true })).staging_release_expired
         );
+        // Above the prover's own proof timeout (`OPENVM_PROVE_TIMEOUT_SECS`, 24 h by default): a proof
+        // within its budget is never submitted a second time.
+        assert!(defaults.compute_retry_seconds > 24 * 3_600);
         assert_eq!(defaults.staging_verify_per_minute, 3_000);
         assert_eq!(defaults.staging_verify_per_round_per_minute, 1_200);
 

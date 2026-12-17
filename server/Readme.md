@@ -116,8 +116,9 @@ The server exposes several RESTful API endpoints:
 - Every route that reads a request body of megabytes charges the caller's window first (`/voting/remote-input`,
   `/voting/broadcast`, `/state/add-result`); bodies are capped at what the route needs (2 MiB plus a pass for the staging routes,
   16 KiB for the read routes). `/chain/read` and `/chain/rpc` give a node error as a fixed message (a revert's reason is kept), and
-  `/chain/read` holds a Multicall3 call to the same allowlist as a direct call; an `eth_getLogs` over `/chain/rpc` is charged 25
-  units, at most 4 to a batch, and an answer holds at most 20,000 logs.
+  `/chain/read` holds a Multicall3 call to the same allowlist as a direct call; an `eth_getLogs` over `/chain/rpc` is charged for
+  the upstream windows it opens (as `/chain/logs` is; one unit when the index answers or the range is one window), at most 4 go in a
+  batch, and an answer holds at most 20,000 logs.
 - `GET /availability/cover/{e3_id}`: only when the program enforces an availability cover (see below; 404 otherwise). The state of
   the round's cover (`tracking`, `awaiting_seal`, `proving`, `ready`, `halted`, `not_required`) and, once the cover and the compute guest's output
   both exist, `output.proof` (the compute proof with the cover appended), `ciphertext_hash` and `ciphertext_commitment`: what
@@ -172,8 +173,8 @@ which the server reads from the Aztec node (`CrispAztec`'s `census_count` and `i
 fee payer's policy (`CrispFpc`'s `policy`, read through the node and kept for five minutes). The model is
 measured on the live testnet (`../extensions/aztec/contracts/crisp_fpc/README.md`, "Sizing"): a registration
 costs `787 793 + 271 251·h` L2 gas with `h` the one bits of the census index, a cast `794 684 + 275 580 +
-270 834·(h − 1)` with `h` the trailing ones of the input index. The server signs `(800 000 + 276 000·h) × 1.2`,
-which bounds both, and a registration adds `33 140` L2 gas for each zero bit of its census index below the
+270 834·(h − 1)` with `h` the trailing ones of the input index. The server signs `(850 000 + 276 000·h) × 1.2`
+(the fixed part carries 50 000 for the replay set of #68, whose cost is not measured yet), which bounds both, and a registration adds `33 140` L2 gas for each zero bit of its census index below the
 tree's depth (the `lean_insert` stores of new nodes). The limit covers the dearest *total* among the next
 `FEE_INDEX_SLACK` leaves (default 32, at least 8: the server refuses to start with less), because others add
 leaves between the issue and the inclusion and a transaction that finds more than the limit covers runs out of gas
@@ -393,8 +394,10 @@ PROGRAM_SERVER_TIMEOUT_SECONDS=1800
 
 The prover host needs memory for the body and its parse (about twice the body). A request over `PROGRAM_SERVER_MAX_REQUEST_BYTES`
 raises `compute_request_too_large` (page) every 15 minutes and is retried every minute until the limits are raised. A computation
-that has been submitted for `COMPUTE_RETRY_SECONDS` (12 h) with no output from the program server is submitted again
-(`compute_retried`). Not done: a cap on the number of leaves a round takes (it needs the size a rehearsal has actually computed),
+that has been submitted for `COMPUTE_RETRY_SECONDS` (30 h, above the prover's `OPENVM_PROVE_TIMEOUT_SECS` of 24 h, so a
+proof within its budget is never proved twice) with no output from the program server is submitted again (`compute_retried`); a
+program server that answers 429 to that (its one proof slot is taken) is taken to be still computing, and the round keeps its
+status. An output already held, or a round found too large a moment ago, is not read and built again. Not done: a cap on the number of leaves a round takes (it needs the size a rehearsal has actually computed),
 and the prover fetching inputs by hash instead of one body.
 
 ## Alerts
@@ -404,7 +407,14 @@ Alerts a monitor can act on are written to the journal as one line, `CRISP_ALERT
 start a line of its own). Codes: `cover_waits_for_seal` and `cover_output_not_staged` (the output is not staged and the compute
 deadline is near; `page` when late), `cover_halted` (the cover cannot be built now), `cover_prove_failed`, `cover_ranges` (the
 VectorX range count of a round; severity by level), `compute_retried`, `compute_request_too_large`, `compute_failed_callback`
-(the unauthenticated callback says the proof failed). The lines written before stay.
+(the unauthenticated callback says the proof failed), `posting_gate_late` (inputs not on Avail and the deadline near),
+`input_accepted_without_bytes`, `avail_post_capped`, `fee_budget_spent`, `fee_count_slots_disagree`, `fee_tickets_suspended`.
+The line is `[timestamp] [file:line] - CRISP_ALERT {...}`: search for the marker, and read `code`, `severity` and `e3_id` only
+(`message` can quote text of a worker or a caller; keys may be added). The lines written before stay.
+
+Large values (a staged ciphertext, the ingest's copy of an input, a held output) are files that sled does not sync. The server syncs
+the files written since its last sync after each of those writes, outside the stores' locks, one scan at a time; sled does not say
+which file it wrote, so the scan costs the size of `blobs/`.
 
 ## Availability cover (programs that enforce Avail availability on L1)
 
