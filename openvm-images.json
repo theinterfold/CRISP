@@ -8,10 +8,10 @@
       "image_id": "0xf810ab105e2397c44571e876baf278fc55de8202d460dcc97fdbec067c9af06f"
     },
     "guest-avail": {
-      "exe_commit": "",
+      "exe_commit": "0x008ad1f280adcb042c24fc07c8f28da235f010c3425b6a6bd7be934216c9ee4e",
       "vm_commit": "0x009034802c4d22df352e22772fc613453a77e387b95479ef296bbef78edc588a",
-      "vmexe_sha256": "",
-      "image_id": ""
+      "vmexe_sha256": "7933386d6ea0c21b6fd592f7b480237eace8a0eaee33f2c890b35f34dbc3e560",
+      "image_id": "0x52ea6d8c925fa02f5448567131282a7daed6569fac5db844cb5a0f9165283705"
     }
   }
 }
