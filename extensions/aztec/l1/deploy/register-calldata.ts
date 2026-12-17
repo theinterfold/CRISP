@@ -9,7 +9,7 @@ import path from 'node:path'
 import { getAddress } from 'ethers'
 import { connect, programAddress } from './context'
 import { buildRegisterProgramProposal } from './governance'
-import { compareWithReviewed, MAINNET } from './mainnet'
+import { compareWithReviewed, MAINNET, MAINNET_INPUTS } from './mainnet'
 import { isMainnetRules } from './safety'
 
 /**
@@ -22,6 +22,9 @@ import { isMainnetRules } from './safety'
  * - `CRISP_GOVERNANCE_OUTPUT_DIR`: where the files go (default `governance-out/`).
  * - Off mainnet only: `INTERFOLD_ADDRESS`, `CRISP_ADMIN_PLUGIN`, `CRISP_PROPOSER_SAFE` and `CRISP_PROPOSAL_METADATA` (default `0x`).
  *   On mainnet these are the constants in `mainnet.ts` and cannot be overridden.
+ *
+ * On mainnet (and its fork) it also refuses a program whose pinned `expectedParamsHash` is not `keccak256` of what the Interfold
+ * holds for `CRISP_E3_PARAM_SET` in `mainnet-inputs.json`.
  *
  * It refuses a program whose `l2Program` is not set yet on chain id 1: the DAO should register a finished program, so run
  * `pnpm wire:set-l2` first.
@@ -42,7 +45,11 @@ async function main() {
   if ((await ethers.provider.getCode(program)) === '0x') throw new Error(`${program} has no code on ${chain}`)
   const interfoldContract = new ethers.Contract(
     interfold,
-    ['function owner() view returns (address)', 'function e3Programs(address) view returns (bool)'],
+    [
+      'function owner() view returns (address)',
+      'function e3Programs(address) view returns (bool)',
+      'function paramSetRegistry(uint8) view returns (bytes)',
+    ],
     ethers.provider,
   )
   if (await interfoldContract.e3Programs(program)) throw new Error(`${program} is already registered with the Interfold ${interfold}`)
@@ -80,6 +87,15 @@ async function main() {
     } else {
       programFacts.push(`Matches deploy/mainnet-inputs.json (${matches.join(', ')})`)
     }
+    // The program serves one BFV parameter set; the hash it pins must be what the Interfold holds for that set today.
+    const paramSet = Number(MAINNET_INPUTS.CRISP_E3_PARAM_SET)
+    const registered = ethers.keccak256(await interfoldContract.paramSetRegistry(paramSet))
+    if (String(onChain.expectedParamsHash).toLowerCase() !== registered.toLowerCase()) {
+      throw new Error(
+        `The program pins params hash ${onChain.expectedParamsHash}, but keccak256(Interfold.paramSetRegistry(${paramSet})) is ${registered}; do not propose it`,
+      )
+    }
+    programFacts.push(`expectedParamsHash equals keccak256(Interfold.paramSetRegistry(${paramSet}))`)
   }
 
   const proposal = buildRegisterProgramProposal({

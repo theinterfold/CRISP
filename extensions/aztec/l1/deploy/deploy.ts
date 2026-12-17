@@ -86,7 +86,9 @@ function required(name: string): string {
  * `CRISP_OUTPUT_PIPELINE_BUDGET` (all three non-zero) and `CRISP_INITIAL_OWNER`. Mock documents are always off. It refuses
  * `CRISP_AZTEC_KIND=votes` (the token-weighted program is not deployed on mainnet) and checks the inputs against live state before
  * sending anything (`crossCheckMainnet`): the Interfold and its owner, the Inbox, Outbox and rollup version against the Aztec registry's
- * canonical rollup, and the OpenVM verifier, image id and data-availability verifier against the live `CRISPProgram`.
+ * canonical rollup, the receipt verifier's inner Halo2 verifier against the live `CRISPProgram`'s, the data-availability verifier against
+ * the reviewed pin, and that the live `CRISPProgram` is still bound and registered. The image id is checked against the receipt
+ * verifier's own `imageId()`; whether verifier, image id and DA verifier equal the live program's is printed, not required.
  *
  * On mainnet the environment must carry exactly the values of `deploy/mainnet-inputs.json` (a difference is refused; on
  * `mainnetFork` it is printed), so a verifier, image id or timing change is a reviewed change of that file. The script is a dry run (every check, plus a gas estimate of the deployment) unless `CRISP_SEND=true` and
