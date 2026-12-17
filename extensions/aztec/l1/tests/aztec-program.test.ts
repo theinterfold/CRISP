@@ -12,6 +12,7 @@ import {
   customParams,
   type CustomParamsInput,
   defaultWindow,
+  deployAvailMocks,
   deployFixture,
   ethers,
   FIELD_MODULUS,
@@ -201,6 +202,64 @@ describe('CRISPAztecProgram', function () {
         ),
       ).to.equal(true)
       expect(await program.supportsInterface(xor(['verifyDataAvailability(bytes32,bytes)']))).to.equal(true)
+    })
+  })
+
+  describe('validate refuses a round whose proofs cannot verify', function () {
+    it('accepts a round while the bridge and the protocol verifier match', async function () {
+      const f = await deployFixture()
+      await request(f)
+    })
+
+    it('refuses a round once the Avail bridge points at another VectorX, and takes it again when it points back', async function () {
+      const f = await deployFixture()
+      const pinned = await f.vectorx.getAddress()
+      const { vectorx: rotated } = await deployAvailMocks()
+      await (await f.availBridge.setVectorx(await rotated.getAddress())).wait()
+      const before = await f.inbox.getTotalMessagesInserted()
+      // The request reverts before it sends the ROUND message or pulls a fee: nothing is paid for a round that could never verify.
+      await expect(request(f)).to.be.revertedWithCustomError(f.program, 'BridgeVectorXChanged')
+      expect(await f.inbox.getTotalMessagesInserted()).to.equal(before)
+      await (await f.availBridge.setVectorx(pinned)).wait()
+      await request(f)
+    })
+
+    it('refuses a round when the protocol ciphertext verifier checks another image or another receipt verifier, or is none', async function () {
+      const f = await deployFixture()
+      const receipt = await f.receiptVerifier.getAddress()
+      const imageId = await f.receiptVerifier.imageId()
+      const point = async (verifier: string) => (await f.interfold.setCiphertextVerifier(verifier)).wait()
+
+      const otherImage = await ethers.deployContract('MockCiphertextVerifier', [receipt, ethers.id('another image')])
+      await point(await otherImage.getAddress())
+      await expect(request(f))
+        .to.be.revertedWithCustomError(f.program, 'CiphertextVerifierMismatch')
+        .withArgs(await otherImage.getAddress())
+
+      const otherReceipt = await ethers.deployContract('MockCiphertextVerifier', [await f.availVerifier.getAddress(), imageId])
+      await point(await otherReceipt.getAddress())
+      await expect(request(f))
+        .to.be.revertedWithCustomError(f.program, 'CiphertextVerifierMismatch')
+        .withArgs(await otherReceipt.getAddress())
+
+      // A contract without the getters, an account and no verifier at all.
+      for (const notAVerifier of [await f.vectorx.getAddress(), (await ethers.getSigners())[3].address, ethers.ZeroAddress]) {
+        await point(notAVerifier)
+        await expect(request(f)).to.be.revertedWithCustomError(f.program, 'CiphertextVerifierMismatch').withArgs(notAVerifier)
+      }
+
+      await point(await f.ciphertextVerifier.getAddress())
+      await request(f)
+    })
+
+    it('applies to the token-weighted program too (before it reads its own parameters)', async function () {
+      const f = await deployFixture({ contract: 'CRISPAztecVotesProgram' })
+      await (await f.availBridge.setVectorx(ethers.ZeroAddress)).wait()
+      const now = (await ethers.provider.getBlock('latest'))!.timestamp
+      await expect(f.interfold.request(await f.program.getAddress(), [now + 600, now + 4200], '0x')).to.be.revertedWithCustomError(
+        f.program,
+        'BridgeVectorXChanged',
+      )
     })
   })
 
@@ -404,11 +463,12 @@ describe('CRISPAztecProgram', function () {
       ).to.be.revertedWithCustomError(f.program, 'CallerNotAuthorized')
     })
 
-    it('keys a round by the low 96 bits of an e3Id that does not fit a field element', async function () {
+    it('keys a round by the low 96 bits of the e3Id', async function () {
       const f = await deployFixture()
       const { e3Id } = await request(f)
-      // Interfold issues uint160(interfold) << 96 | sequence: far above the BN254 modulus, so only the sequence travels.
-      expect(e3Id).to.be.greaterThan(FIELD_MODULUS)
+      // Interfold issues uint160(interfold) << 96 | sequence (a word that need not fit a field element, whichever address the
+      // Interfold has): only the sequence travels.
+      expect(e3Id >> 96n).to.equal(BigInt(await f.interfold.getAddress()))
       expect(await f.program.remoteRoundId(e3Id)).to.equal(roundIdOf(e3Id))
       expect(roundIdOf(e3Id)).to.equal(0n)
       expect(await f.program.e3IdOf(roundIdOf(e3Id))).to.equal(e3Id)

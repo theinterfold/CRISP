@@ -19,7 +19,7 @@ library CRISPRemoteMessages {
   uint256 internal constant KIND_ROOT = 3;
 
   /// @dev Word 2 of every message is the round id (`CRISPRemoteProgram.remoteRoundId`: the low 96 bits of the E3 id): a
-  /// full E3 id does not fit a field element.
+  /// full E3 id is a 256-bit word that need not fit a field element.
   struct RoundConfig {
     uint256 roundId;
     uint256 numOptions;
