@@ -4,8 +4,8 @@
 // This file is provided WITHOUT ANY WARRANTY;
 // without even the implied warranty of MERCHANTABILITY
 // or FITNESS FOR A PARTICULAR PURPOSE.
-import { readFileSync, writeFileSync, existsSync } from 'fs'
-import { join, resolve, dirname } from 'path'
+import { readFileSync, writeFileSync, existsSync, rmSync } from 'fs'
+import { join, resolve, dirname, relative } from 'path'
 import { execSync } from 'child_process'
 import { fileURLToPath } from 'url'
 
@@ -27,6 +27,13 @@ const NOIR_JS = '@noir-lang/noir_js'
 
 /** The packages this script versions and publishes, in workspace order. */
 const PACKAGE_DIRS = ['packages/crisp-sdk', 'packages/crisp-contracts', 'packages/crisp-zk-inputs', 'extensions/aztec/sdk']
+
+/**
+ * Every file a publish rewrites and commits, relative to the repository root: the version bump,
+ * the client pin and both lock files. A failed publish restores them, a resumed one expects them
+ * to carry the bump, and the commit adds exactly these.
+ */
+const OWNED_PATHS = [...PACKAGE_DIRS.map((dir) => `${dir}/package.json`), 'client/package.json', 'client/pnpm-lock.yaml', 'pnpm-lock.yaml']
 
 /**
  * Release channels, split by BFV preset.
@@ -95,15 +102,94 @@ class CRISPPublisher {
    */
   private snapshot: Map<string, string> | null = null
 
-  private takeSnapshot(): void {
-    const paths = [
-      ...PACKAGE_DIRS.map((dir) => join(this.crispDir, dir, 'package.json')),
-      join(this.crispDir, 'client/package.json'),
-      join(this.crispDir, 'client/pnpm-lock.yaml'),
-      join(this.crispDir, 'pnpm-lock.yaml'),
-    ]
+  /**
+   * Where a kept bump records what it replaced, inside the git directory so it never shows as a
+   * change. Null when this is not a git checkout.
+   */
+  private snapshotFile(): string | null {
+    try {
+      const path = execSync('git rev-parse --git-path crisp-publish-snapshot.json', { cwd: this.crispDir, encoding: 'utf-8' }).trim()
+      return resolve(this.crispDir, path)
+    } catch {
+      return null
+    }
+  }
 
-    this.snapshot = new Map(paths.filter((path) => existsSync(path)).map((path) => [path, readFileSync(path, 'utf-8')]))
+  /** The record a stopped attempt left, or null when there is none. */
+  private keptAttempt(): { version: string; channel: string; files: Record<string, string> } | null {
+    const file = this.snapshotFile()
+    if (!file || !existsSync(file)) return null
+
+    // A record only describes a tree that still carries its bump. After a manual restore it is stale.
+    const record = JSON.parse(readFileSync(file, 'utf-8'))
+    const bumped = JSON.parse(readFileSync(join(this.crispDir, 'packages/crisp-sdk/package.json'), 'utf-8')).version
+    return bumped === record.version ? record : null
+  }
+
+  private forgetKeptAttempt(): void {
+    const file = this.snapshotFile()
+    if (file) rmSync(file, { force: true })
+  }
+
+  /**
+   * A resumed run continues the attempt that kept a bump, and only that attempt: another version or
+   * channel would re-bump a tree whose "before" is the earlier attempt's, and the earlier attempt's
+   * packages may already be on npm.
+   */
+  private checkResumeTarget(): void {
+    const kept = this.keptAttempt()
+
+    if (!kept) {
+      // No record: an attempt that predates them, or none at all. A tree already bumped to some other
+      // version than the one asked for is still not this release's.
+      if (this.options.skipGit) return
+      const sdkPath = 'packages/crisp-sdk/package.json'
+      const head = JSON.parse(execSync(`git show HEAD:${sdkPath}`, { cwd: this.crispDir, encoding: 'utf-8' })).version
+      const now = JSON.parse(readFileSync(join(this.crispDir, sdkPath), 'utf-8')).version
+      if (now !== head && now !== this.newVersion) {
+        throw new Error(
+          `--resume ${this.newVersion} does not match the bump in the tree (${now}). Resume ${now}, or restore: git checkout -- ${OWNED_PATHS.join(' ')}`,
+        )
+      }
+      return
+    }
+
+    if (kept.version !== this.newVersion || kept.channel !== this.channel) {
+      throw new Error(
+        `--resume ${this.newVersion} (${this.channel}) does not match the stopped attempt, which kept the bump for ${kept.version} (${kept.channel}). ` +
+          `Resume that one, or restore the tree first: git checkout -- ${OWNED_PATHS.join(' ')}`,
+      )
+    }
+  }
+
+  /**
+   * Remember the files as they were before this attempt bumped them.
+   *
+   * A first attempt reads them from the tree and records them in the git directory. A resumed attempt
+   * starts from the bump that the stopped one kept, so it takes the record, which also covers
+   * `--skip-git`. Without a record (an attempt from before records existed) it falls back to HEAD,
+   * which is right because a tree had to be clean to publish unless `--skip-git` was given.
+   */
+  private takeSnapshot(): void {
+    const paths = OWNED_PATHS.map((path) => join(this.crispDir, path))
+    const kept = this.options.resume ? this.keptAttempt() : null
+
+    const read = (path: string): string => {
+      const relativePath = relative(this.crispDir, path)
+      if (kept) return kept.files[relativePath]
+      if (this.options.resume && !this.options.skipGit) {
+        return execSync(`git show HEAD:${relativePath}`, { cwd: this.crispDir, encoding: 'utf-8', maxBuffer: 1 << 28 })
+      }
+      return readFileSync(path, 'utf-8')
+    }
+
+    this.snapshot = new Map(paths.filter((path) => existsSync(path)).map((path) => [path, read(path)]))
+
+    const file = this.snapshotFile()
+    if (file && !kept) {
+      const files = Object.fromEntries([...this.snapshot].map(([path, content]) => [relative(this.crispDir, path), content]))
+      writeFileSync(file, JSON.stringify({ version: this.newVersion, channel: this.channel, files }))
+    }
   }
 
   /**
@@ -120,9 +206,42 @@ class CRISPPublisher {
     for (const [path, content] of this.snapshot) {
       writeFileSync(path, content)
     }
+    this.forgetKeptAttempt()
 
     console.log(`\n↩️  Restored the working tree (${reason}).`)
     console.log(`   Package versions are back at ${this.oldVersion ?? 'their previous value'}; npm keeps what was published.`)
+  }
+
+  /** The command that continues this release attempt, with the options that shape it. */
+  private resumeCommand(): string {
+    const flags = [
+      `--channel ${this.channel}`,
+      ...(this.options.tag ? [`--tag ${this.options.tag}`] : []),
+      ...(this.options.skipGit ? ['--skip-git'] : []),
+      ...(this.options.noVerify ? ['--no-verify'] : []),
+      '--resume',
+    ]
+    return `pnpm publish:packages ${flags.join(' ')} ${this.newVersion}`
+  }
+
+  /**
+   * Leave the bumped tree as it is after a failure at or after the first publish.
+   *
+   * npm publication is not transactional, so some packages may already be live at this version.
+   * Restoring the bump would then make the tree disagree with the registry, and `--resume` needs the
+   * bump to continue. The circuits stay staged and the builds stay in place, so the retry compiles
+   * nothing that is still current.
+   */
+  private keepForResume(): void {
+    console.error('\n⏸  The publish stopped. The version bump is kept so this release can continue.')
+    console.error('   npm web authentication needs an interactive terminal and an approval within a few minutes.')
+    console.error('   A timeout, EOTP, or a 404 from the web-auth poll means the approval did not arrive in time.')
+    console.error('   Check what npm accepted, and wait until it serves every accepted version:')
+    console.error(`     npm view @crisp-e3/zk-inputs@${this.newVersion} version`)
+    console.error('   Then continue the same release attempt:')
+    console.error(`     ${this.resumeCommand()}`)
+    console.error('   To give up instead, restore the bumped files:')
+    console.error(`     git checkout -- ${OWNED_PATHS.join(' ')}`)
   }
 
   /** Report the client pin that the selected channel may update. */
@@ -166,6 +285,10 @@ class CRISPPublisher {
       console.log(`📌 Current version: ${this.oldVersion || 'unknown'}`)
 
       this.reportClientPin()
+
+      if (this.options.resume && !this.options.dryRun) {
+        this.checkResumeTarget()
+      }
 
       // Check for uncommitted changes
       if (!this.options.skipGit && !this.options.dryRun) {
@@ -217,9 +340,17 @@ class CRISPPublisher {
 
       // Everything the bump is about to touch, so it can be put back. See restoreSnapshot().
       this.takeSnapshot()
+      if (this.options.resume && this.snapshot) {
+        const sdkJson = this.snapshot.get(join(this.crispDir, 'packages/crisp-sdk/package.json'))
+        if (sdkJson) this.oldVersion = JSON.parse(sdkJson).version ?? this.oldVersion
+      }
 
       // Bump npm packages
       this.bumpNpmPackages()
+
+      // From the first publish on, a failure keeps the bump: npm may already hold some of the
+      // versions, and `--resume` continues from the bumped tree. Failures before that restore it.
+      let publishing = false
 
       try {
         // Update client dependency when the selected channel owns the deployable client pin.
@@ -235,6 +366,7 @@ class CRISPPublisher {
         await this.buildPackages()
 
         // Publish packages
+        publishing = true
         await this.publishPackages()
 
         // Update the client lock file, which resolves the packages from npm
@@ -244,9 +376,13 @@ class CRISPPublisher {
           console.log(`\n↷ Channel "${this.channel}" leaves the client on its own pin (${this.clientPin() ?? 'unknown'}).`)
         }
       } catch (error) {
-        // A half-bumped tree is worse than no bump: the workspace no longer matches the client pin,
-        // so the next install quietly resolves the client from the registry.
-        this.restoreSnapshot('the publish failed')
+        if (publishing) {
+          this.keepForResume()
+        } else {
+          // A half-bumped tree is worse than no bump: the workspace no longer matches the client pin,
+          // so the next install quietly resolves the client from the registry.
+          this.restoreSnapshot('the build failed before any publish')
+        }
         throw error
       }
 
@@ -255,6 +391,7 @@ class CRISPPublisher {
         if (!this.options.skipGit && !this.options.dryRun) {
           this.performGitOperations()
         }
+        this.forgetKeptAttempt()
       } else {
         this.restoreSnapshot(`channel "${this.channel}" does not bump the repository`)
       }
@@ -424,21 +561,21 @@ class CRISPPublisher {
    */
   private checkGitStatus(): void {
     try {
+      // Not trimmed: the first column of a porcelain line can be a space, and the paths below are cut at column 3.
       const status = execSync('git status --porcelain', {
         cwd: this.crispDir,
         encoding: 'utf-8',
-      }).trim()
+      }).trimEnd()
 
-      if (status) {
+      // A resumed attempt expects the bump that the failed attempt kept, and nothing else.
+      const owned = new Set(OWNED_PATHS)
+      const unexpected = status.split('\n').filter((line) => line && !(this.options.resume && owned.has(line.slice(3))))
+
+      if (unexpected.length > 0) {
         console.error('❌ Error: You have uncommitted changes.')
         console.error('   Please commit or stash your changes before publishing.')
         console.error('\n   Uncommitted files:')
-        console.error(
-          status
-            .split('\n')
-            .map((line) => '   ' + line)
-            .join('\n'),
-        )
+        console.error(unexpected.map((line) => '   ' + line).join('\n'))
         console.error('\n   To proceed anyway, use --skip-git flag')
         process.exit(1)
       }
@@ -469,19 +606,7 @@ class CRISPPublisher {
 
       // Add the exact files this script owns, including the workspace lockfile.
       console.log('   Adding changes...')
-      execSync(
-        [
-          'git add',
-          'packages/crisp-sdk/package.json',
-          'packages/crisp-contracts/package.json',
-          'packages/crisp-zk-inputs/package.json',
-          'extensions/aztec/sdk/package.json',
-          'client/package.json',
-          'client/pnpm-lock.yaml',
-          'pnpm-lock.yaml',
-        ].join(' '),
-        { cwd: this.crispDir },
-      )
+      execSync(['git add', ...OWNED_PATHS].join(' '), { cwd: this.crispDir })
 
       // Create commit message
       const commitMessage = `chore(crisp): publish version ${this.newVersion}
@@ -806,7 +931,8 @@ Options:
   --tag <name>        npm dist-tag override (default: the channel's tag)
   --skip-git          Skip all git operations (no commit)
   --dry-run           Show what would be done without making changes
-  --resume            Resume the same release attempt and skip versions already on npm
+  --resume            Continue a release attempt that stopped at or after the first publish: skips versions
+                      already on npm and accepts the version bump the stopped attempt kept
   --help, -h          Show this help message
 
 Channels:
@@ -852,7 +978,10 @@ The script will:
   7. Update the standalone client/pnpm-lock.yaml               (prod only)
   8. Commit changes (no tags)
 
-Note: Make sure you're logged in to npm (npm login) before publishing.
+Note: Make sure you're logged in to npm (npm login) before publishing. npm web authentication needs
+an interactive terminal and an approval within a few minutes. A failure from the first publish on
+keeps the version bump and prints the exact --resume command; failures before it restore the tree.
+Circuits are compiled again only when the staged artifacts no longer match the circuit sources.
 `)
 }
 
