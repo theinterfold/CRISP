@@ -32,10 +32,10 @@ OK, WARN, CRIT = "OK", "WARN", "CRIT"
 RANK = {OK: 0, WARN: 1, CRIT: 2}
 WEI = 10**18
 
-QUIET_RECOVERY = {"server-alerts"}
+QUIET_RECOVERY = {"server-alerts", "keeper-alerts"}
 # What the alert-line check consumed this run (journal cursor before it, and the keys it marked as seen), to give back when the webhook
 # does not take the message: an alert that was not delivered must be found again next run.
-CONSUMED = {"cursor": None, "since": None, "keys": []}
+CONSUMED = {"positions": {}, "keys": []}
 
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 # twox128("System") ++ twox128("Account"): the storage prefix of frame_system's account map.
@@ -292,6 +292,7 @@ ALERT_LINE = re.compile(
     r"\b(?:ALERT|PAGE|CRITICAL|FATAL)\b"
     r"|remain to the compute deadline and the output is not staged"
     r"|The round is lost"
+    r"|over PROGRAM_SERVER_MAX_REQUEST_BYTES"
     r"|The availability cover names"
     r"|seal was refused"
     r"|staging it failed and is retried"
@@ -305,7 +306,7 @@ ALERT_LINE = re.compile(
 )
 # Of those, the ones where a round is lost or about to be, and an operator must act now.
 CRITICAL_LINE = re.compile(
-    r"\b(?:PAGE|FATAL|CRITICAL)\b|The round is lost|failed to post to Avail|cannot compute until|cannot be computed until|Could not compute the round"
+    r"\b(?:PAGE|FATAL|CRITICAL)\b|The round is lost|over PROGRAM_SERVER_MAX_REQUEST_BYTES|failed to post to Avail|cannot compute until|cannot be computed until|Could not compute the round"
 )
 LOG_PREFIX = re.compile(r"^\[[^\]]*\] \[[^\]]*\] - ")
 
@@ -316,49 +317,115 @@ def repeat_key(text):
     return " ".join(rounds) + "|" + re.sub(r"\d+", "#", text)
 
 
-def check_server_alerts(report):
-    """Forward the server's own alert lines. They are lines of its journal, already passed through the redacting wrapper, whose message
-    starts `ALERT` or `PAGE`, or holds `FATAL` or a spent fee budget (the server marks no log level)."""
-    cursor = report.state.get("journal_cursor")
-    CONSUMED["cursor"] = cursor
-    CONSUMED["since"] = report.state.get("journal_since")
-    command = ["journalctl", "-u", "crisp-signal-server.service", "-o", "cat", "--no-pager", "--show-cursor"]
-    # No cursor yet (the unit has logged nothing so far): everything since the last run, and on the very first run nothing.
-    since = int(report.state.get("journal_since", time.time()))
-    report.state["journal_since"] = int(time.time())
+ALERT_JSON = re.compile(r"^\[[^\]]*\] \[[^\]]*\] - CRISP_ALERT (\{.*\})$")
+ALERT_SEVERITY = {"warning": WARN, "critical": CRIT, "page": CRIT}
+ALERT_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+ALERT_ROUND = re.compile(r"^[0-9]{1,80}$")
+KEEPER_ALERT = re.compile(r"\bALERT\b")
+KEEPER_PREFIX = re.compile(r"^\d{4}-\d\d-\d\dT[0-9:.]+Z ")
+
+
+def structured_alert(line):
+    """(level, text, repeat key, round) of a `CRISP_ALERT {json}` line, or None. Only `code`, `severity` and `e3_id` are read, and only
+    when they have the shape the server writes: `message` can quote a worker's or a caller's text and is never forwarded. The marker
+    must follow the logger's own header, so text that merely contains it (a caller's, in another line) is not an alert."""
+    found = ALERT_JSON.match(line)
+    if not found:
+        return None
+    try:
+        alert = json.loads(found.group(1))
+    except ValueError:
+        return None
+    code, severity, e3_id = alert.get("code"), alert.get("severity"), alert.get("e3_id")
+    if not isinstance(code, str) or not ALERT_CODE.match(code) or severity not in ALERT_SEVERITY:
+        return None
+    if e3_id is not None and not (isinstance(e3_id, str) and ALERT_ROUND.match(e3_id)):
+        e3_id = None
+    text = f"{code} [{severity}]" + (f" e3_id={e3_id}" if e3_id else "")
+    return ALERT_SEVERITY[severity], text, f"crisp_alert {code} {e3_id}", e3_id
+
+
+def read_journal(report, unit):
+    """The unit's journal lines since the last run, as one message per line. Position is a cursor once the unit has logged, and the time
+    of the last run before that (on the very first run, now: no history is forwarded)."""
+    positions = report.state.setdefault("journal", {}).setdefault(unit, {})
+    CONSUMED["positions"].setdefault(unit, dict(positions))
+    cursor = positions.get("cursor")
+    since = int(positions.get("since", time.time()))
+    positions["since"] = int(time.time())
+    command = ["journalctl", "-u", f"{unit}.service", "-o", "cat", "--no-pager", "--show-cursor"]
     command += ["--after-cursor", cursor] if cursor else ["--since", f"@{since}"]
     done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30)
     if done.returncode != 0 and cursor:  # the cursor is gone (journal rotated): start over from now, without forwarding history
-        report.state.pop("journal_cursor", None)
+        positions.pop("cursor", None)
         raise CheckError("journalctl could not continue from its cursor; restarting from now")
     if done.returncode != 0:
         raise CheckError(f"journalctl exited {done.returncode}")
     lines = done.stdout.splitlines()
     if lines and lines[-1].startswith("-- cursor: "):
-        report.state["journal_cursor"] = lines.pop()[len("-- cursor: "):]
-    pattern = re.compile(env("ALERT_LINE_PATTERN") or ALERT_LINE.pattern)
+        positions["cursor"] = lines.pop()[len("-- cursor: "):]
+    return lines
+
+
+def printable(text):
+    return "".join(character for character in text if character.isprintable())[:300]
+
+
+def report_alerts(report, name, alerts):
+    """Dedupe `(level, text, key)` alerts against the repeat windows and report one result. A critical alert repeats hourly, the rest six
+    hourly; the key keeps the round, so two rounds are two alerts."""
     seen, now = report.state.setdefault("alerts_seen", {}), time.time()
     repeat_warn, repeat_crit = number("ALERT_REPEAT_SECONDS", 6 * 3600), number("ALERT_REPEAT_CRIT_SECONDS", 3600)
     fresh, worst = [], WARN
-    for line in lines:
-        if not pattern.search(line):
-            continue
-        text = "".join(character for character in LOG_PREFIX.sub("", line) if character.isprintable())[:300]
-        critical = bool(CRITICAL_LINE.search(text))
-        key = repeat_key(text)
-        if now - seen.get(key, 0) < (repeat_crit if critical else repeat_warn):
+    for level, text, key in alerts:
+        if now - seen.get(key, 0) < (repeat_crit if level == CRIT else repeat_warn):
             continue
         seen[key] = now
         CONSUMED["keys"].append(key)
         fresh.append(text)
-        worst = CRIT if critical else worst
+        worst = CRIT if level == CRIT else worst
     for key in [key for key, when in seen.items() if now - when > 2 * repeat_warn]:
         del seen[key]
     if not fresh:
-        report.add(OK, "server-alerts", "no new alert line")
+        report.add(OK, name, "no new alert line")
     else:
         shown = " | ".join(fresh[:5]) + (f" | and {len(fresh) - 5} more" if len(fresh) > 5 else "")
-        report.add(worst, "server-alerts", f"{len(fresh)} new: {shown}")
+        report.add(worst, name, f"{len(fresh)} new: {shown}")
+
+
+def check_server_alerts(report):
+    """Forward the server's alerts from its journal (already through the redacting wrapper). The server writes a `CRISP_ALERT {json}` line
+    for each alert that a monitor can act on, beside its human-readable line: those are read first, by `code`, `severity` and `e3_id`
+    only. Other lines are recognised by their words (`ALERT_LINE`), as before, for whatever the server has not given a code: the
+    human line of a round that has a structured alert in the same batch is dropped as its duplicate."""
+    lines = read_journal(report, "crisp-signal-server")
+    pattern = re.compile(env("ALERT_LINE_PATTERN") or ALERT_LINE.pattern)
+    alerts, covered = [], set()
+    for line in lines:
+        alert = structured_alert(line)
+        if alert:
+            level, text, key, e3_id = alert
+            alerts.append((level, text, key))
+            if e3_id:
+                covered.add(e3_id)
+    for line in lines:
+        if structured_alert(line) or not pattern.search(line):
+            continue
+        text = printable(LOG_PREFIX.sub("", line))
+        if any(f"e3_id={e3_id}]" in text for e3_id in covered):
+            continue
+        alerts.append((CRIT if CRITICAL_LINE.search(text) else WARN, text, repeat_key(text)))
+    report_alerts(report, "server-alerts", alerts)
+
+
+def check_keeper_alerts(report):
+    """The keeper's ALERT lines (a step overdue, a spend bound reached), from its journal."""
+    alerts = []
+    for line in read_journal(report, "crisp-signal-keeper"):
+        if KEEPER_ALERT.search(line):
+            text = printable(KEEPER_PREFIX.sub("", line))
+            alerts.append((WARN, text, repeat_key(text)))
+    report_alerts(report, "keeper-alerts", alerts)
 
 
 def check_relayer(report):
@@ -471,9 +538,8 @@ def notify(results, state):
         urllib.request.urlopen(request, timeout=15).close()
     except Exception as error:  # noqa: BLE001 - a dead webhook must not hide the checks themselves
         print(f"WARN alert-webhook could not be sent: {type(error).__name__}", flush=True)
-        if "server-alerts" in due:
-            state["journal_cursor"] = CONSUMED["cursor"]
-            state["journal_since"] = CONSUMED["since"]
+        if QUIET_RECOVERY & set(due):
+            state["journal"] = {unit: dict(positions) for unit, positions in CONSUMED["positions"].items()}
             for key in CONSUMED["keys"]:
                 state.get("alerts_seen", {}).pop(key, None)
         return
@@ -492,6 +558,7 @@ def main():
     report.guarded("aztec-proven-lag", lambda: check_aztec_proof_lag(report))
     report.guarded("covers", lambda: check_covers(report))
     report.guarded("server-alerts", lambda: check_server_alerts(report))
+    report.guarded("keeper-alerts", lambda: check_keeper_alerts(report))
     report.guarded("fee-juice", lambda: check_fee_juice(report))
     report.guarded("imds-blocked", lambda: check_metadata_service(report))
     report.guarded("disk", lambda: check_disk(report))

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-3.0-only
+#
+# This file is provided WITHOUT ANY WARRANTY;
+# without even the implied warranty of MERCHANTABILITY
+# or FITNESS FOR A PARTICULAR PURPOSE.
+#
+# Replace the keeper's checkout (/opt/crisp-signal/src) with the one in a bundle from `crisp-signal-make-keeper-bundle`. Run as root.
+#
+#   crisp-signal-install-keeper <bundle.tgz> <sha256 of the bundle>
+#
+# The new checkout is unpacked beside the old one and built there as the unprivileged `crisp-signal` user. It is installed only if the
+# class id of the CrispAztec artifact it inlines (the class the SDK, and so the keeper, can use) equals `crispAztec.classId` of
+# `extensions/aztec/e2e/mainnet-inputs.json` in the same bundle, the class the deployment is made from. The old checkout stays as
+# `src.old-<time>` for a rollback (`mv`). The keeper must be stopped: its working directory is inside the checkout.
+set -euo pipefail
+
+bundle="${1:?Usage: crisp-signal-install-keeper <bundle.tgz> <sha256>}"
+sha="${2:?Usage: crisp-signal-install-keeper <bundle.tgz> <sha256>}"
+root="${CRISP_SIGNAL_ROOT:-/opt/crisp-signal}"  # the directory that holds src, .pnpm-store and the Node
+node="${CRISP_SIGNAL_NODE:-$root/node/bin}"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[ "$(id -u)" = 0 ] || { echo "Run as root" >&2; exit 2; }
+echo "$sha  $bundle" | sha256sum -c - >/dev/null || { echo "The bundle does not match its SHA-256" >&2; exit 1; }
+! systemctl is-active --quiet crisp-signal-keeper.service || { echo "Stop crisp-signal-keeper first" >&2; exit 1; }
+
+new="$root/src.new"
+rm -rf "$new"
+install -d -o crisp-signal -g crisp-signal -m 0755 "$new"
+tar -xzf "$bundle" -C "$new" --no-same-owner
+chown -R crisp-signal:crisp-signal "$new"
+home="$(mktemp -d)"
+trap 'rm -rf "$home"; chown -R root:root "$root/.pnpm-store" 2>/dev/null || true' EXIT  # the store belongs to the build user only while it builds
+chown crisp-signal:crisp-signal "$home"
+chown -R crisp-signal:crisp-signal "$root/.pnpm-store" 2>/dev/null || install -d -o crisp-signal -g crisp-signal "$root/.pnpm-store"
+build() { runuser -u crisp-signal -- env PATH="$node:/usr/bin:/bin" HOME="$home" CI=true bash -c "cd '$new' && $1"; }
+build "pnpm install --frozen-lockfile --store-dir '$root/.pnpm-store' --filter @crisp-e3/aztec-keeper..."
+build "pnpm -C extensions/aztec/sdk build && pnpm -C extensions/aztec/keeper build"
+
+expected="$(jq -r '.crispAztec.classId' "$new/extensions/aztec/e2e/mainnet-inputs.json")"
+actual="$(runuser -u crisp-signal -- env PATH="$node:/usr/bin:/bin" HOME="$home" node "$here/crisp-signal-class-id.mjs" "$new")"
+if [ "${actual,,}" != "${expected,,}" ]; then
+  echo "The CrispAztec artifact in this bundle has class $actual, not the deployment's $expected. Left in $new, nothing installed." >&2
+  exit 1
+fi
+
+chown -R root:root "$new"
+stamp="$(date +%s)"
+mv "$root/src" "$root/src.old-$stamp"
+mv "$new" "$root/src"
+echo "Installed: class $actual. The previous checkout is $root/src.old-$stamp"

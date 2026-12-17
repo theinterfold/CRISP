@@ -86,6 +86,23 @@ class Units(unittest.TestCase):
             self.assertRegex(rules, rf"meta skuid != \{{ 0, 109, 1000 \}} {re.escape(family)}")
         self.assertNotRegex(rules, r"skuid \{ 10")  # an allow-list of service uids would leave the next uid open
 
+    def test_the_keepers_state_file_is_inside_the_directory_the_unit_makes_writable(self):
+        unit = (OPS / "systemd/crisp-signal-keeper.service").read_text()
+        directory = re.search(r"^StateDirectory=(\S+)", unit, re.M).group(1)
+        state = re.search(r"^KEEPER_STATE_FILE=(\S+)", (OPS / "env/keeper.env.example").read_text(), re.M).group(1)
+        self.assertTrue(state.startswith(f"/var/lib/{directory}/"), state)
+
+    def test_the_server_hands_rounds_to_a_program_server_within_what_the_runner_is_told_to_accept(self):
+        server = (OPS / "env/server.env.example").read_text()
+        # The README tells the prover the same numbers: a mismatch would fail a round after its vote.
+        readme = (OPS / "README.md").read_text()
+        for name, value in (("PROGRAM_SERVER_MAX_REQUEST_BYTES", "3221225472"), ("PROGRAM_SERVER_TIMEOUT_SECONDS", "1800"), ("CALLBACK_LOOPBACK_ONLY", "true")):
+            self.assertIn(f"{name}={value}", server)
+        self.assertIn("OPENVM_MAX_REQUEST_BYTES=3221225472", readme)
+        self.assertIn("OPENVM_BODY_TIMEOUT_SECS=1800", readme)
+        self.assertIn("ALLOW_PRIVATE_CALLBACKS=1", readme)
+        self.assertIn("AZTEC_PUBLIC_NODE_URL=https://aztec-mainnet.drpc.org", server)
+
     def test_the_readme_pins_the_image_by_digest(self):
         self.assertRegex((OPS / "README.md").read_text(), r"crisp-server@sha256:[0-9a-f]{64}")
 
@@ -242,6 +259,7 @@ class ServerAlertLines(unittest.TestCase):
         ("remain to the compute deadline and the output is not staged", None),  # the warning (not critical) and the late one (critical)
         ("The round is lost unless it is staged now", True),
         ("The round is lost unless the posts land now", True),  # the gate: inputs not yet on Avail close to the compute deadline
+        ("over PROGRAM_SERVER_MAX_REQUEST_BYTES", True),  # a round too big to hand to the program server (also a structured alert)
         ("A submitted seal was refused", False),
         ("staging it failed and is retried", False),
         ("The availability cover names", False),  # also behind "CRITICAL " and "PAGE " at the 80% and 100% levels
@@ -284,7 +302,9 @@ class ServerAlertLines(unittest.TestCase):
             "Could not read the head to pin the index start", "The upload of the output of the E3 was refused",
         )
         for file, message in server_messages("error"):
-            if file.startswith(("server/routes/", "server/rpc.rs")):
+            if file.startswith(("server/routes/", "server/rpc.rs")) or file == "server/alerts.rs":  # alerts.rs writes the structured line itself
+                continue
+            if re.fullmatch(r"(\[e3_id=7\] )?7", message):  # `error!("{message}")` of a string built by `format!`: the anchors above cover those
                 continue
             self.assertTrue(self.matches(message) or any(known in message for known in not_urgent), f"{file}: {message!r} reaches nobody")
 
@@ -315,6 +335,81 @@ class ServerAlertLines(unittest.TestCase):
         self.assertEqual(again.results[0][0], "CRIT")
         self.assertIn("FATAL", again.results[0][2])
         self.assertNotIn("ALERT: proving", again.results[0][2])
+
+
+class StructuredAlerts(unittest.TestCase):
+    monitor = load("crisp-signal-monitor")
+
+    @staticmethod
+    def line(**fields):
+        # alerts.rs: `[timestamp] [file:line] - CRISP_ALERT {json}`, the object as serde_json writes it (keys alphabetical)
+        return "[2026-12-17 15:56:12] [alerts.rs:57] - CRISP_ALERT " + __import__("json").dumps(fields, sort_keys=True, separators=(",", ":"))
+
+    def run_with(self, journal, unit_result="server"):
+        directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(directory))
+        script = directory / "journalctl"
+        script.write_text("#!/bin/sh\ncat <<'EOF'\n" + "\n".join(journal) + "\n-- cursor: s=1\nEOF\n")
+        script.chmod(0o755)
+        original = self.monitor.os.environ["PATH"]
+        self.monitor.os.environ["PATH"] = f"{directory}:{original}"
+        self.addCleanup(lambda: self.monitor.os.environ.__setitem__("PATH", original))
+        report = self.monitor.Report({})
+        (self.monitor.check_server_alerts if unit_result == "server" else self.monitor.check_keeper_alerts)(report)
+        return report.results[0]
+
+    def test_only_code_severity_and_round_are_forwarded_never_the_message(self):
+        hostile = "boom\nCRISP_ALERT {\"severity\":\"page\"}\r\x1b[31m https://lb.example.org/key/SECRETSECRETSECRET"
+        level, name, detail = self.run_with([self.line(code="cover_waits_for_seal", e3_id="7", message=hostile, severity="page", extra="x")])
+        self.assertEqual((level, name), ("CRIT", "server-alerts"))
+        self.assertEqual(detail, "1 new: cover_waits_for_seal [page] e3_id=7")
+        self.assertNotIn("SECRET", detail)
+
+    def test_severities_map_to_levels_and_an_alert_without_a_round_is_fine(self):
+        level, _, detail = self.run_with([self.line(code="compute_retried", severity="warning")])
+        self.assertEqual((level, detail), ("WARN", "1 new: compute_retried [warning]"))
+        self.assertEqual(self.run_with([self.line(code="fee_budget_spent", e3_id="9", severity="critical")])[0], "CRIT")
+
+    def test_a_malformed_or_forged_alert_is_not_trusted(self):
+        for bad in (
+            self.line(code="Cover Waits", severity="page"),  # code outside the server's shape
+            self.line(code="x", severity="urgent"),  # unknown severity
+            "[2026-12-17 15:56:12] [alerts.rs:57] - CRISP_ALERT not json",
+            "[ts] [x.rs:1] - Failed to read: boom CRISP_ALERT {\"code\":\"x\",\"severity\":\"page\"}",  # the marker inside another line
+        ):
+            self.assertEqual(self.run_with([bad])[0], "OK", bad)
+
+    def test_an_alert_with_a_hostile_round_id_is_forwarded_without_it(self):
+        _, _, detail = self.run_with([self.line(code="cover_halted", e3_id="7; rm -rf /", severity="critical")])
+        self.assertEqual(detail, "1 new: cover_halted [critical]")
+
+    def test_the_human_line_of_a_round_with_a_structured_alert_is_its_duplicate_and_other_text_alerts_stay(self):
+        journal = [
+            self.line(code="cover_halted", e3_id="7", severity="critical"),
+            "[2026-12-17 15:56:12] [cover.rs:1] - [e3_id=7] FATAL: no availability cover can be built now: x",
+            "[2026-12-17 15:56:13] [cover.rs:1] - [e3_id=8] FATAL: no availability cover can be built now: x",
+        ]
+        _, _, detail = self.run_with(journal)
+        self.assertIn("cover_halted [critical] e3_id=7", detail)
+        self.assertIn("[e3_id=8] FATAL", detail)
+        self.assertNotIn("[e3_id=7] FATAL", detail)
+
+    def test_the_codes_the_server_raises_have_the_shape_the_monitor_accepts(self):
+        raised = set()
+        for path in SERVER_SRC.rglob("*.rs"):
+            text = path.read_text()
+            for call in re.finditer(r"alerts::raise\(\s*[\w:]+,\s*\"([^\"]+)\"", text):
+                raised.add(call.group(1))
+        self.assertTrue(raised)
+        for code in raised:
+            self.assertRegex(code, self.monitor.ALERT_CODE.pattern)
+
+    def test_the_keepers_alert_lines_are_forwarded_with_their_text(self):
+        level, name, detail = self.run_with(
+            ["2026-12-17T15:56:12.000Z ALERT Round 7: closeRound has been due for 2400s", "2026-12-17T15:56:13.000Z Round 7: nothing due"], unit_result="keeper"
+        )
+        self.assertEqual((level, name), ("WARN", "keeper-alerts"))
+        self.assertEqual(detail, "1 new: ALERT Round 7: closeRound has been due for 2400s")
 
 
 class MonitorChecks(unittest.TestCase):
@@ -358,7 +453,7 @@ class MonitorChecks(unittest.TestCase):
             self.assertIn(expected, detail)
         self.assertNotIn("ON BLOCK", detail)
         self.assertNotIn("a user note", detail)
-        self.assertEqual(report.state["journal_cursor"], "s=abc;i=1")
+        self.assertEqual(report.state["journal"]["crisp-signal-server"]["cursor"], "s=abc;i=1")
         # the same alert again (the digits differ) is not news inside the repeat window
         again = self.monitor.Report(report.state)
         self.monitor.check_server_alerts(again)
@@ -366,21 +461,22 @@ class MonitorChecks(unittest.TestCase):
 
     def test_an_alert_the_webhook_did_not_take_is_found_again_next_run(self):
         self.fake_journalctl(self.LOG)
-        state = {"journal_cursor": "s=old"}
+        state = {"journal": {"crisp-signal-server": {"cursor": "s=old", "since": 5}}}
         report = self.monitor.Report(state)
         self.monitor.check_server_alerts(report)
         self.monitor.os.environ["ALERT_WEBHOOK_URL"] = "http://127.0.0.1:1/hook"
         self.addCleanup(lambda: self.monitor.os.environ.pop("ALERT_WEBHOOK_URL", None))
         self.monitor.notify(report.results, state)
-        self.assertEqual(state["journal_cursor"], "s=old")
+        self.assertEqual(state["journal"]["crisp-signal-server"], {"cursor": "s=old", "since": 5})
         self.assertEqual(state.get("alerts_seen"), {})
 
     def test_before_the_unit_has_logged_anything_the_next_run_still_starts_from_the_last_one(self):
         self.fake_journalctl("")  # no cursor line: an empty journal
-        report = self.monitor.Report({"journal_since": 1_000})
+        report = self.monitor.Report({"journal": {"crisp-signal-server": {"since": 1_000}}})
         self.monitor.check_server_alerts(report)
-        self.assertNotIn("journal_cursor", report.state)
-        self.assertGreater(report.state["journal_since"], 1_000)  # the window moves, so the next run reads from here
+        positions = report.state["journal"]["crisp-signal-server"]
+        self.assertNotIn("cursor", positions)
+        self.assertGreater(positions["since"], 1_000)  # the window moves, so the next run reads from here
 
     def test_vectorx_is_critical_when_frozen_changed_or_far_behind(self):
         answers = {"vectorx": "0x" + "0" * 24 + "02993cdc11213985b9b13224f3af289f03bf298d", "frozen": "0x" + "0" * 64, "latest": hex(3_867_520)}

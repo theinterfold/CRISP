@@ -6,6 +6,9 @@
 # file before each command and it does not exist until the loader wrote it. The keeper keeps no state: every pass re-reads L1 and
 # Aztec, so a restart or a second keeper repeats nothing. It refuses to start with an empty Fee Juice balance.
 #
+# StateDirectory is where its spend ledger lives (KEEPER_STATE_FILE): the bounds on what it may spend per round and per day survive a restart,
+# or a crash loop would start them again each time.
+#
 # The keeper proves its own transactions with Barretenberg, which needs the 2^21-point reference string (about 50 MB) on disk:
 # CacheDirectory is where it keeps it, downloaded on the first proof and reused after. Without a writable CRS_PATH every proof
 # would fail inside a pass, which the keeper only logs.
@@ -30,6 +33,8 @@ RuntimeDirectory=crisp-signal-keeper
 RuntimeDirectoryMode=0700
 CacheDirectory=crisp-signal-keeper
 CacheDirectoryMode=0700
+StateDirectory=crisp-signal-keeper
+StateDirectoryMode=0700
 UMask=0077
 
 ExecStartPre=+/opt/crisp-signal/bin/crisp-signal-secrets keeper /run/crisp-signal-keeper/keeper.env --static /etc/crisp-signal/keeper.env
