@@ -89,6 +89,27 @@ pnpm -C extensions/aztec/sdk build && pnpm -C extensions/aztec/keeper build
 `CrispAztec` class is not the one compiled into the checkout, put the deployed artifact in `contracts/target` and rebuild the SDK and
 the keeper before the first start.
 
+### What the keeper checkout contains, and where it came from
+
+The keeper loads `@crisp-e3/aztec` (the SDK, built on the host), which imports `@crisp-e3/sdk` (`packages/crisp-sdk`) and its wasm
+(`packages/crisp-zk-inputs`) at load time. It uses none of their preset-bound code: it builds no ballot, and the ballot circuits live
+in `dist/presets/*`, which are imported only by the voter flows. The two `dist` directories are still shipped as the repo defines
+them for production, built from a clean tree of the release commit (the checkout has `preset.nr` at its committed insecure-64; the
+`build:prod` script stages both presets itself and leaves the tree as it found it):
+
+```sh
+git worktree add --detach <dir> 5f7f01c && cd <dir> && pnpm install --frozen-lockfile    # wasm-pack and nargo 1.0.0-rc.3 on PATH
+pnpm -C packages/crisp-sdk build:prod
+```
+
+The 2026-12-17 build (`git status` clean afterwards) gives these file lists, `sha256sum` of each file under the directory, sorted by
+path, hashed again as one manifest: `crisp-sdk/dist` `0d7f3ddc40f806050b2796330a4a806e96e21e84e25bd817dec3f75aae44eeb8` (17 files;
+`index.js` `f1c7de21…`, `presets/secure-8192.js` `5d7909c9…`) and `crisp-zk-inputs/dist`
+`82181e2646572cb81004b9759319e320d092dcd5d3fe82a31541a08ef2eb8833` (3 files). The wasm package is the same bytes with either preset.
+The compiled Aztec contracts that the SDK inlines (`extensions/aztec/contracts/target`, built with aztec 6.0.0): `crisp_aztec-CrispAztec.json`
+`e65a7ace…`, `crisp_aztec_votes-CrispAztecVotes.json` `788ba240…`, `crisp_fpc-CrispFpc.json` `766dbfb0…`,
+`zkpassport_registry_contract-ZKPassportRegistry.json` `18f292ad…`. Replace them with the deployed artifact if its class differs.
+
 ## Firewall
 
 `firewall.nft` is its own table (`inet crisp_signal`) with one chain that rejects traffic from uids 10420 and 10421 to
@@ -141,11 +162,11 @@ cover is proved on the same machine (`scripts/prove-cover.sh <server URL> <e3-id
 - **One L1 wallet.** The server's `PRIVATE_KEY` and the keeper's `KEEPER_L1_PRIVATE_KEY` are the same key, SSM `relayer-l1-key`
   (`0x1b97…B8b2`), which is also the availability signer that `CrispAztec` stores: `GET /voting/remote-input/config` must show its
   public key. (`availability-signer`, `0x7594…754c`, is no longer used by any unit.) In Aztec mode the server's L1 transactions are
-  `publishCiphertextOutput` only: the broadcast and relay routes answer 400, so it sends no input commitments. The keeper sends
+  `publishCiphertextOutput` only: the broadcast and relay routes answer 400, so it sends no input commitments (`routes/voting.rs`: "stage them at /voting/remote-input"). The keeper sends
   `publishCommitteeKey` and `submitInputRoot`. In one round these are sequential (the output needs the input root and the 10,800 s Avail
   finality), so a nonce is contended only by concurrent rounds. Both processes take the chain's pending count for each send (the
   server's `send_with_next_nonce`, the keeper's `getTransactionCount(pending)`); a send that still collides fails and is retried: the
-  keeper on its next pass (10 s), the server's output job back to waiting for a bridge proof and re-sending at its next 30 s step. One
+  keeper on its next pass (10 s), the server's output job through `recover_rejected_proof` (it asks the Avail bridge once for a fresh proof, falls back to its last candidate, then sends again on a following 30 s queue pass: about a minute, no second Avail post, no extra cost). One
   wallet means one balance to watch (the monitor's `relayer-eth`, warn 0.08, critical 0.04): a round costs it three transactions, and
   the proof-carrying `publishCiphertextOutput` is the dearest, so keep a few tenths of an ETH in it rather than the 0.1 it was funded with.
 
