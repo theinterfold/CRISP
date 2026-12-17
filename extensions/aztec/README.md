@@ -80,7 +80,7 @@ when the server is busy (429), the node is unavailable (503) or the connection f
 submits the kept seal without proving again. Exit codes: 0 done, 2 setup, 3 round not ready (cover still tracking), 4 cannot be covered, 5 unexpected
 answer, 6 a pin does not match, 7 input/journal digest mismatch, 8 server unreachable, 9 seal refused or not submitted.
 
-**What the operator installs**
+**What the operator installs.** `scripts/setup-cover-prover.sh` does all of it and checks it against the pins; [`docs/COVER_PROVER.md`](../../docs/COVER_PROVER.md) has the details, the cost and the list of what must be kept forever.
 
 - The availability guest's executable from the release: `guest-avail.vmexe`, whose SHA-256 and execution commitment are the
   `guest-avail` entry of [`openvm-images.json`](../../openvm-images.json). Use the released file: a local rebuild has another
