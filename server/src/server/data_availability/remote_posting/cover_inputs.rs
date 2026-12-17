@@ -146,6 +146,31 @@ impl RemotePosting {
         Ok((options, unproven_block))
     }
 
+    /// Whether a re-post of one of the round's leaves still awaits its bridge proof. When it gets
+    /// one, the choice of ranges, and so the cover's journal, can change.
+    pub(in crate::server::data_availability) fn has_unproven_alternates(
+        &self,
+        e3_id: U256,
+        num_inputs: u64,
+    ) -> anyhow::Result<bool> {
+        for index in 0..num_inputs {
+            let Some(bytes) = self.leaves.get(leaf_key(e3_id, index))? else {
+                continue;
+            };
+            let record = decode_leaf(&bytes)?;
+            if let Some(post) = self.post(&record.ct_hash)? {
+                if post
+                    .alternates
+                    .iter()
+                    .any(|alternate| alternate.abi_proof.is_none())
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn collect(&self, e3_id: U256, num_inputs: u64) -> anyhow::Result<Collected> {
         let mut collected = Collected {
             leaves: Vec::new(),

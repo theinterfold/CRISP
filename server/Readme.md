@@ -366,12 +366,13 @@ with the same crate, proves it with the OpenVM worker, and publishes `A || B`:
 - Proving needs about 37 GB, so by default nothing is proved on the server host: the cover waits (**AwaitingSeal**) until whoever has
   the memory and the keys, typically the prover machine that proves the compute guest, proves `cover-input` and submits the seal
   (`scripts/prove-cover.sh`; what that operator installs is in `../extensions/aztec/README.md`). A seal is stored only after the
-  program's receipt verifier accepts it for the journal of the round as it stands, so a bad or stale seal cannot become the cover. A
+  program's receipt verifier accepts it for the journal of the round as it stands, so a bad or stale seal cannot become the cover. A round with a re-post still awaiting its bridge proof stays in Tracking (its ranges, and so its journal, can still change), and a ready cover is never replaced. A
   held output that waits for a seal is logged hourly and, inside 48 hours of the compute deadline, alerted. `COVER_PROVER_BIN` and
   `COVER_PROVER_CONFIG` make this host prove it itself instead (one proof at a time; a failed proof is retried with a backoff and
   alerts); the seal of such a worker is checked the same way. The start needs `COVER_EXE_COMMIT` (see `.env.example`), and the
   worker configuration, if any, and the program's receipt verifier must carry the commitment this release pins.
-- A cover is refused (state **Halted**, a `FATAL` log, retried every ten minutes) when the inputs are not a tree of the L1 root,
+- A cover is refused (state **Halted**, a `FATAL` log, retried every ten minutes; also while a round waits for a seal, which is
+  checked again every ten minutes and before it starts waiting) when the inputs are not a tree of the L1 root,
   VectorX does not hold a proof's commitment, or the round names more than 1,024 VectorX ranges, which L1 does not accept. The
   range count warns at 50%, turns critical at 80% and pages at 100% of that cap (`AVAIL_RANGE_ALERT_PERCENT`). With
   `AVAIL_CONSOLIDATE_RANGES=true` the server then re-posts the leaves of the sparsest ranges in one burst (each re-post pays an

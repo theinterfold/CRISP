@@ -6,16 +6,24 @@
 //! only with a second proof appended: guest B, which proves that every one of the round's `n`
 //! leaves has its ciphertext hash under a VectorX data-root commitment. This module builds B's input
 //! from the durable posts and bridge proofs, predicts B's journal with `avail-cover` (the code the
-//! guest runs), proves it with the OpenVM worker and holds the result until the compute guest's
-//! output arrives; it appends `A || B` when it publishes.
+//! guest runs), has it proved, and holds the result until the compute guest's output arrives; it
+//! appends `A || B` when it publishes. Guest B needs far more memory than a server host usually has,
+//! so by default nobody proves it here: the input is served (`GET /availability/cover-input`) and a
+//! seal from whoever proved it is accepted (`POST /availability/cover-seal`) once the program's
+//! receipt verifier accepts it for the journal of the round as it stands. A worker of this host
+//! (`COVER_PROVER_BIN`) can prove it instead.
 //!
 //! The state machine of a round (`CoverState`), every step durable:
 //!
 //! * **Tracking**: the L1 root and count are known. Waits until every leaf has its bridge proof
 //!   (`availability_inputs`).
+//! * **AwaitingSeal**: every leaf has its proof, the input can be built, and no worker of this host
+//!   proves it: the round waits for a seal (and is checked again now and then, and halts if it can
+//!   no longer be covered).
 //! * **Proving**: the native cover agrees with the L1 root; the worker is running (or is retried
 //!   after a failure or a restart, from the same inputs).
-//! * **Ready**: the seal and ranges of B, checksummed.
+//! * **Ready**: the seal and ranges of B, checksummed. Verified by the receipt verifier before it
+//!   is stored, and never replaced.
 //! * **Halted**: a cover that must not be proved now: more ranges than L1 accepts, or inputs that
 //!   disagree with the L1 root. Retried after a while, since consolidation or a fixed index can
 //!   resolve it.
@@ -45,8 +53,19 @@ const PROVE_RETRY_MAX_SECONDS: u64 = 3_600;
 /// Seals that are checked at once: each costs a rebuild of the input (if it is not cached) and a
 /// call to the node.
 const MAX_CONCURRENT_SEALS: usize = 2;
+/// The node is asked again this often about a seal the local worker proved, and this many times.
+const SEAL_CHECK_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(15)
+};
+const SEAL_CHECK_ATTEMPTS: u32 = 240;
+/// A round that waits for a seal is checked for being coverable this often.
+const SEAL_RECHECK: Duration = Duration::from_secs(600);
 /// A built input is reused this long. A seal for the input a party fetched is checked against the
-/// same journal, and a round's posts do not change once every leaf has its proof.
+/// same journal. The posts can still change within it (a re-post that gets its bridge proof moves
+/// the ranges), which is why a round waits for a seal only once no re-post is unproven; a seal
+/// proved over an input that changed is refused, not accepted.
 const PREPARED_TTL: Duration = Duration::from_secs(120);
 /// The largest seal accepted (a real one is about 2 KB).
 pub const MAX_SEAL_BYTES: usize = 16 * 1024;
@@ -533,6 +552,19 @@ impl CoverPipeline {
         }
     }
 
+    fn cached_prepared(&self, e3_id: U256, root: [u8; 32], n: u64) -> Option<Arc<Prepared>> {
+        lock(&self.prepared)
+            .get(&e3_id)
+            .filter(|(at, held)| at.elapsed() < PREPARED_TTL && held.root == root && held.n == n)
+            .map(|(_, held)| Arc::clone(held))
+    }
+
+    fn remember_prepared(&self, e3_id: U256, prepared: &Arc<Prepared>) {
+        let mut held = lock(&self.prepared);
+        held.retain(|_, (at, _)| at.elapsed() < PREPARED_TTL);
+        held.insert(e3_id, (Instant::now(), Arc::clone(prepared)));
+    }
+
     fn begin(&self, e3_id: U256) -> bool {
         lock(&self.running).insert(e3_id)
     }
@@ -546,7 +578,8 @@ impl CoverPipeline {
     }
 
     /// Replace a round's record only while it is still for the root and count the caller worked
-    /// from: a proof that finishes after the root changed must not overwrite the new record.
+    /// from: a proof that finishes after the root changed must not overwrite the new record. An
+    /// intact `Ready` is never replaced (`false`).
     fn update_if(
         &self,
         e3_id: U256,
@@ -565,6 +598,11 @@ impl CoverPipeline {
                 |record: &CoverRecord| record.schema_version,
             )?;
             if record.root != root || record.n != n {
+                return Ok(false);
+            }
+            // A verified cover is final for its root: a stale pass, a failing worker attempt or a
+            // second seal must not replace it.
+            if matches!(&record.state, CoverState::Ready(ready) if ready.is_intact()) {
                 return Ok(false);
             }
             let next = serde_json::to_vec(&CoverRecord {
@@ -787,6 +825,8 @@ impl AvailabilityService {
         if let Err(error) = result {
             warn!("[e3_id={e3_id}] Could not drop the availability cover of a finished round: {error}");
         }
+        lock(&cover.prepared)
+            .retain(|round, (at, _)| *round != e3_id && at.elapsed() < PREPARED_TTL);
         lock(&cover.range_watch).remove(&e3_id);
         lock(&cover.job_failed_at).remove(&e3_id);
         lock(&cover.stage_failed_at).remove(&e3_id);
@@ -1080,7 +1120,42 @@ impl AvailabilityService {
                     cover.update_if(e3_id, record.root, record.n, CoverState::Tracking)?;
                 }
             }
+            CoverState::AwaitingSeal if cover.prover.is_some() => {
+                // The worker of this host was configured since: it proves the round.
+                cover.update_if(e3_id, record.root, record.n, CoverState::Tracking)?;
+            }
             CoverState::AwaitingSeal => {
+                self.watch_ranges(cover, e3_id, record.n);
+                let posting = self.remote_posting();
+                if posting.is_some_and(|posting| {
+                    posting
+                        .has_unproven_alternates(e3_id, record.n)
+                        .unwrap_or(true)
+                }) {
+                    // A re-post is not proven yet: the ranges, and so the journal, may still change.
+                    cover.update_if(e3_id, record.root, record.n, CoverState::Tracking)?;
+                    return Ok(());
+                }
+                // The input can stop being coverable while it waits: look again now and then.
+                if cover.should_log(e3_id, "seal_recheck", 0, SEAL_RECHECK) {
+                    match self
+                        .prepare_for_pass(cover, e3_id, record.root, record.n)
+                        .await
+                    {
+                        Err(PrepareError::Halt(reason)) => {
+                            Self::halt(cover, e3_id, record.root, record.n, reason)?;
+                            return Ok(());
+                        }
+                        Err(PrepareError::NotReady(_)) => {
+                            cover.update_if(e3_id, record.root, record.n, CoverState::Tracking)?;
+                            return Ok(());
+                        }
+                        Err(PrepareError::Other(error)) => {
+                            warn!("[e3_id={e3_id}] Could not check the availability input while it waits for a seal: {error:#}");
+                        }
+                        Ok(_) => {}
+                    }
+                }
                 // A held output that waits for a seal is what an operator has to act on.
                 if cover.should_log(e3_id, "awaiting_seal", 0, LOG_REPEAT) {
                     let held = cover
@@ -1135,13 +1210,38 @@ impl AvailabilityService {
                         self.watch_ranges(cover, e3_id, record.n);
                         if cover.prover.is_some() {
                             self.start_cover_job(cover, e3_id, &record);
+                        } else if posting.has_unproven_alternates(e3_id, record.n)? {
+                            if cover.should_log(e3_id, "repost_unproven", 0, LOG_REPEAT) {
+                                info!(
+                                    "[e3_id={e3_id}] Every input has its bridge proof, but a re-post does not yet: \
+                                     the round waits for it, since its ranges can still change, before it waits for a seal"
+                                );
+                            }
                         } else {
-                            cover.update_if(
-                                e3_id,
-                                record.root,
-                                record.n,
-                                CoverState::AwaitingSeal,
-                            )?;
+                            // Wait for a seal only for an input that can be covered, and whose
+                            // ranges no pending re-post can still change.
+                            match self
+                                .prepare_for_pass(cover, e3_id, record.root, record.n)
+                                .await
+                            {
+                                Ok(_) => {
+                                    cover.update_if(
+                                        e3_id,
+                                        record.root,
+                                        record.n,
+                                        CoverState::AwaitingSeal,
+                                    )?;
+                                }
+                                Err(PrepareError::Halt(reason)) => {
+                                    Self::halt(cover, e3_id, record.root, record.n, reason)?;
+                                }
+                                Err(PrepareError::NotReady(_)) => {}
+                                Err(PrepareError::Other(error)) => {
+                                    if cover.should_log(e3_id, "prepare", 0, LOG_REPEAT) {
+                                        warn!("[e3_id={e3_id}] Could not build the availability input: {error:#}");
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1319,11 +1419,29 @@ impl AvailabilityService {
         };
         Ok(Prepared {
             journal_sha256: Sha256::digest(built.journal).into(),
+            input_sha256: Sha256::digest(&built.input).into(),
             built,
             ranges,
             root,
             n,
         })
+    }
+
+    /// `prepare` for the pass: the cached input, or one built here without taking the build slot
+    /// that serves the public routes, so that requests cannot starve the state machine.
+    async fn prepare_for_pass(
+        &self,
+        cover: &CoverPipeline,
+        e3_id: U256,
+        root: [u8; 32],
+        n: u64,
+    ) -> Result<Arc<Prepared>, PrepareError> {
+        if let Some(held) = cover.cached_prepared(e3_id, root, n) {
+            return Ok(held);
+        }
+        let prepared = Arc::new(self.prepare(cover, e3_id, root, n).await?);
+        cover.remember_prepared(e3_id, &prepared);
+        Ok(prepared)
     }
 
     /// `prepare`, remembered for a short while and built by one caller at a time.
@@ -1334,15 +1452,7 @@ impl AvailabilityService {
         root: [u8; 32],
         n: u64,
     ) -> Result<Arc<Prepared>, PrepareError> {
-        let cached = |cover: &CoverPipeline| {
-            lock(&cover.prepared)
-                .get(&e3_id)
-                .filter(|(at, held)| {
-                    at.elapsed() < PREPARED_TTL && held.root == root && held.n == n
-                })
-                .map(|(_, held)| Arc::clone(held))
-        };
-        if let Some(held) = cached(cover) {
+        if let Some(held) = cover.cached_prepared(e3_id, root, n) {
             return Ok(held);
         }
         let _building = cover
@@ -1351,14 +1461,33 @@ impl AvailabilityService {
             .await
             .map_err(anyhow::Error::from)?;
         // Another caller may have built it while this one waited.
-        if let Some(held) = cached(cover) {
+        if let Some(held) = cover.cached_prepared(e3_id, root, n) {
             return Ok(held);
         }
         let prepared = Arc::new(self.prepare(cover, e3_id, root, n).await?);
-        let mut held = lock(&cover.prepared);
-        held.retain(|_, (at, _)| at.elapsed() < PREPARED_TTL);
-        held.insert(e3_id, (Instant::now(), Arc::clone(&prepared)));
+        cover.remember_prepared(e3_id, &prepared);
         Ok(prepared)
+    }
+
+    /// Record that no cover can be built for the round now; it is looked at again later.
+    fn halt(
+        cover: &CoverPipeline,
+        e3_id: U256,
+        root: [u8; 32],
+        n: u64,
+        reason: String,
+    ) -> anyhow::Result<()> {
+        error!("[e3_id={e3_id}] FATAL: no availability cover can be built now: {reason}");
+        cover.update_if(
+            e3_id,
+            root,
+            n,
+            CoverState::Halted {
+                reason,
+                until: wall_clock_seconds() + HALT_RETRY_SECONDS,
+            },
+        )?;
+        Ok(())
     }
 
     /// Build, check and prove the cover of one round with the worker of this host. Every outcome
@@ -1377,16 +1506,7 @@ impl AvailabilityService {
             Ok(prepared) => prepared,
             Err(PrepareError::NotReady(_)) => return Ok(()),
             Err(PrepareError::Halt(reason)) => {
-                error!("[e3_id={e3_id}] FATAL: no availability cover will be proved now: {reason}");
-                cover.update_if(
-                    e3_id,
-                    root,
-                    n,
-                    CoverState::Halted {
-                        reason,
-                        until: wall_clock_seconds() + HALT_RETRY_SECONDS,
-                    },
-                )?;
+                Self::halt(cover, e3_id, root, n, reason)?;
                 return Ok(());
             }
             Err(PrepareError::Other(error)) => return Err(error),
@@ -1430,12 +1550,37 @@ impl AvailabilityService {
         );
         let proved = prover.prove(built.input, built.journal).await;
         drop(permit);
+        // A seal submitted meanwhile made the cover ready: what this worker returns is not needed.
+        if cover.ready(e3_id)?.is_some() {
+            info!(
+                "[e3_id={e3_id}] The availability cover was made ready by a submitted seal while this host \
+                 proved it; the worker's result ({}) is dropped",
+                if proved.is_ok() { "a seal" } else { "a failure" }
+            );
+            return Ok(());
+        }
         // A seal is stored only once the program's own receipt verifier accepts it for this journal:
         // otherwise a bad one would sit as a ready cover until the output arrives and could not be
         // published.
         let outcome = match proved {
             Ok(seal) if !seal.is_empty() => {
-                match cover.chain.verify_seal(&seal, journal_sha256).await? {
+                // The proof took hours: when the node cannot be asked, ask again rather than prove again.
+                let mut asked = 0;
+                let check = loop {
+                    match cover.chain.verify_seal(&seal, journal_sha256).await {
+                        Ok(check) => break check,
+                        Err(_) if cover.ready(e3_id)?.is_some() => return Ok(()),
+                        Err(error) => {
+                            asked += 1;
+                            if asked >= SEAL_CHECK_ATTEMPTS {
+                                return Err(error.context("the proven seal could not be checked"));
+                            }
+                            warn!("[e3_id={e3_id}] Could not check the proven seal with the node ({asked}/{SEAL_CHECK_ATTEMPTS}); asking again: {error:#}");
+                            tokio::time::sleep(SEAL_CHECK_RETRY).await;
+                        }
+                    }
+                };
+                match check {
                     SealCheck::Accepted => Ok(seal),
                     SealCheck::Refused(reason) => Err(format!(
                         "the program's receipt verifier refuses the seal: {reason}"
@@ -1448,6 +1593,10 @@ impl AvailabilityService {
         let seal = match outcome {
             Ok(seal) => seal,
             Err(reason) => {
+                if cover.ready(e3_id)?.is_some() {
+                    info!("[e3_id={e3_id}] The cover is ready from a submitted seal; the worker's failure is not an alert: {reason}");
+                    return Ok(());
+                }
                 cover.update_if(
                     e3_id,
                     root,
@@ -1471,6 +1620,8 @@ impl AvailabilityService {
             CoverState::Ready(ReadyCover::new(seal, ranges, journal_sha256)),
         )? {
             info!("[e3_id={e3_id}] The availability cover is ready");
+        } else if cover.ready(e3_id)?.is_some() {
+            info!("[e3_id={e3_id}] The cover became ready from a submitted seal first; the worker's seal is dropped");
         } else {
             warn!(
                 "[e3_id={e3_id}] The input root of the round changed while its cover was proving; the \
@@ -1539,7 +1690,7 @@ impl AvailabilityService {
             journal: alloy::hex::encode_prefixed(prepared.built.journal),
             journal_sha256: alloy::hex::encode_prefixed(prepared.journal_sha256),
             input_bytes: prepared.built.input.len(),
-            input_sha256: alloy::hex::encode_prefixed(Sha256::digest(&prepared.built.input)),
+            input_sha256: alloy::hex::encode_prefixed(prepared.input_sha256),
             ranges: prepared
                 .ranges
                 .iter()
@@ -1613,6 +1764,17 @@ impl AvailabilityService {
             )
             .map_err(CoverAccessError::Failed)?;
         if !stored {
+            // Another seal (or the worker of this host) made the cover ready first.
+            if cover
+                .ready(e3_id)
+                .map_err(CoverAccessError::Failed)?
+                .is_some()
+            {
+                return Ok(SealAccepted {
+                    already_ready: true,
+                    staged: false,
+                });
+            }
             return Err(CoverAccessError::Blocked(
                 "the round's input root changed; fetch its input again".to_owned(),
             ));
@@ -1638,6 +1800,7 @@ pub struct Prepared {
     /// `(rangeHash, commitment)`, ascending by commitment.
     ranges: Vec<([u8; 32], [u8; 32])>,
     journal_sha256: [u8; 32],
+    input_sha256: [u8; 32],
     root: [u8; 32],
     n: u64,
 }
@@ -2413,6 +2576,8 @@ mod tests {
         /// `verify_seal` accepts only seals of this journal digest.
         expected_digest: Mutex<Option<[u8; 32]>>,
         seals_checked: AtomicUsize,
+        /// The next this many `verify_seal` calls fail, as an unreachable node does.
+        seal_errors: AtomicUsize,
     }
 
     impl StubChain {
@@ -2427,6 +2592,7 @@ mod tests {
                 reject_seal: Default::default(),
                 expected_digest: Mutex::default(),
                 seals_checked: Default::default(),
+                seal_errors: Default::default(),
             })
         }
     }
@@ -2462,6 +2628,15 @@ mod tests {
             _: &[u8],
             journal_digest: [u8; 32],
         ) -> anyhow::Result<SealCheck> {
+            if self
+                .seal_errors
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                anyhow::bail!("the node is down");
+            }
             self.seals_checked.fetch_add(1, Ordering::SeqCst);
             let wrong =
                 lock(&self.expected_digest).is_some_and(|expected| expected != journal_digest);
@@ -3058,8 +3233,18 @@ mod tests {
         let cover = service.cover.as_ref().unwrap();
         let mut ready = cover.ready(E3).unwrap().unwrap();
         ready.seal[0] ^= 1;
+        // Written as damaged storage would hold it: `update_if` never replaces an intact cover.
         cover
-            .update_if(E3, round.header.root, 8, CoverState::Ready(ready))
+            .save(
+                E3,
+                &CoverRecord {
+                    schema_version: COVER_SCHEMA_VERSION,
+                    root: round.header.root,
+                    n: 8,
+                    state: CoverState::Ready(ready),
+                    updated_at: 0,
+                },
+            )
             .unwrap();
         assert!(cover.ready(E3).unwrap().is_none());
 
@@ -3735,5 +3920,405 @@ mod tests {
 
         assert!(service.cover_view(E3).unwrap().is_none());
         assert!(!service.cover_outstanding(E3));
+    }
+
+    /// A cover that was verified is final: the worker of this host failing later, or a stale pass,
+    /// must not replace a seal that was accepted meanwhile.
+    #[tokio::test]
+    async fn a_ready_cover_is_never_replaced_by_a_later_attempt_or_pass() {
+        let spec = spec(8);
+        let round = round(&spec);
+        let db = temporary_db();
+        let (prover, chain) = (
+            Arc::new(StubProver::default()),
+            StubChain::new(HashMap::new(), round.header.root, 8),
+        );
+        let service = cover_service(&db, &spec, &prover, &chain);
+        *lock(&chain.vectorx) = seed_round(&service, &round, &[]);
+        service.note_input_root(E3, round.header.root, 8).unwrap();
+        let gate = Arc::new(Notify::new());
+        *lock(&prover.gate) = Some(Arc::clone(&gate));
+        prover.fail_next.store(1, Ordering::SeqCst);
+
+        service.cover_pass().await;
+        prover.entered.notified().await;
+        let seal = vec![0x5e; 300];
+        let accepted = service.submit_cover_seal(E3, &seal).await.unwrap();
+        assert!(!accepted.already_ready);
+        // The attempt in flight fails now.
+        gate.notify_one();
+        let cover = service.cover.clone().unwrap();
+        for _ in 0..3_000 {
+            if lock(&cover.running).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let ready = cover.ready(E3).unwrap().expect("the accepted seal is kept");
+        assert_eq!(ready.seal, seal);
+        assert!(
+            lock(&cover.job_failed_at).get(&E3).is_none(),
+            "the worker's late failure is not a failed job (no alert)"
+        );
+        // Nor does a pass that worked from an older snapshot replace it.
+        let record = cover.record(E3).unwrap().unwrap();
+        for stale in [CoverState::AwaitingSeal, CoverState::Tracking] {
+            assert!(!cover.update_if(E3, record.root, record.n, stale).unwrap());
+        }
+        // A second seal for a cover that is ready is a no-op, not an error.
+        assert!(
+            service
+                .submit_cover_seal(E3, &[1, 2, 3])
+                .await
+                .unwrap()
+                .already_ready
+        );
+        assert_eq!(cover.ready(E3).unwrap().unwrap().seal, seal);
+    }
+
+    /// Waiting for a seal does not hide a round that cannot be covered: it halts and alerts as it
+    /// does when this host proves.
+    #[tokio::test]
+    async fn a_round_that_cannot_be_covered_halts_instead_of_waiting_for_a_seal() {
+        let spec = spec(8);
+        let round = round(&spec);
+        let db = temporary_db();
+        let chain = StubChain::new(HashMap::new(), round.header.root, 8);
+        let service = submission_service(&db, &spec, &chain);
+        let mut vectorx = seed_round(&service, &round, &[]);
+        let some = *vectorx.keys().next().unwrap();
+        vectorx.insert(some, [0x42; 32]);
+        *lock(&chain.vectorx) = vectorx;
+        service.note_input_root(E3, round.header.root, 8).unwrap();
+
+        settle(&service).await;
+
+        assert!(matches!(state(&service), CoverState::Halted { .. }));
+        assert!(matches!(
+            service.cover_input(E3).await,
+            Err(CoverAccessError::Blocked(_))
+        ));
+
+        // And a round that waits is looked at again: it halts when L1's root moved under it.
+        let db = temporary_db();
+        let chain = StubChain::new(HashMap::new(), round.header.root, 8);
+        let service = submission_service(&db, &spec, &chain);
+        *lock(&chain.vectorx) = seed_round(&service, &round, &[]);
+        service.note_input_root(E3, round.header.root, 8).unwrap();
+        settle(&service).await;
+        assert_eq!(state(&service), CoverState::AwaitingSeal);
+        *lock(&chain.round) = ([0xee; 32], 8);
+        lock(&service.cover.as_ref().unwrap().logged).clear();
+        lock(&service.cover.as_ref().unwrap().prepared).clear();
+        settle(&service).await;
+        assert!(matches!(state(&service), CoverState::Halted { .. }));
+    }
+
+    /// A round that waits for a seal is proved by the worker of this host once one is configured.
+    #[tokio::test]
+    async fn a_worker_configured_later_proves_the_round_that_waited_for_a_seal() {
+        let spec = spec(8);
+        let round = round(&spec);
+        let db = temporary_db();
+        let chain = StubChain::new(HashMap::new(), round.header.root, 8);
+        let waiting = submission_service(&db, &spec, &chain);
+        *lock(&chain.vectorx) = seed_round(&waiting, &round, &[]);
+        waiting.note_input_root(E3, round.header.root, 8).unwrap();
+        settle(&waiting).await;
+        assert_eq!(state(&waiting), CoverState::AwaitingSeal);
+        drop(waiting);
+
+        let prover = Arc::new(StubProver::default());
+        let service = cover_service(&db, &spec, &prover, &chain);
+        settle(&service).await;
+        assert_eq!(prover.calls(), 1);
+        assert!(matches!(state(&service), CoverState::Ready(_)));
+    }
+
+    /// The proof took hours: a node that cannot be asked about the seal is asked again, and the
+    /// round is not proved again.
+    #[tokio::test]
+    async fn a_local_seal_is_kept_while_the_node_cannot_check_it() {
+        let spec = spec(8);
+        let round = round(&spec);
+        let db = temporary_db();
+        let (prover, chain) = (
+            Arc::new(StubProver::default()),
+            StubChain::new(HashMap::new(), round.header.root, 8),
+        );
+        let service = cover_service(&db, &spec, &prover, &chain);
+        *lock(&chain.vectorx) = seed_round(&service, &round, &[]);
+        service.note_input_root(E3, round.header.root, 8).unwrap();
+        chain.seal_errors.store(3, Ordering::SeqCst);
+
+        settle(&service).await;
+
+        assert_eq!(prover.calls(), 1, "the seal is not proved again");
+        assert!(matches!(state(&service), CoverState::Ready(_)));
+        assert_eq!(chain.seals_checked.load(Ordering::SeqCst), 1);
+    }
+
+    // -- the real receipt verifier ---------------------------------------------------------------
+
+    /// The chain of `real_receipt_verifier_accepts_and_refuses_seals_over_http`: every read of the
+    /// seal path is the real `L1Chain` against a node that holds the real OpenVM receipt verifier.
+    /// Only the compute proof's own checks (guest A, the Interfold lifecycle) are not deployed, so
+    /// they accept and record what would be sent.
+    struct RealChain {
+        l1: L1Chain,
+        validated: Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl CoverChain for RealChain {
+        async fn range_commitment(&self, range_hash: [u8; 32]) -> anyhow::Result<[u8; 32]> {
+            self.l1.range_commitment(range_hash).await
+        }
+
+        async fn round(&self, e3_id: U256) -> anyhow::Result<([u8; 32], u64)> {
+            self.l1.round(e3_id).await
+        }
+
+        async fn check_compute_proof(
+            &self,
+            _: U256,
+            _: B256,
+            _: B256,
+            _: Vec<u8>,
+        ) -> anyhow::Result<ProofCheck> {
+            Ok(ProofCheck::CoverRequired)
+        }
+
+        async fn verify_seal(
+            &self,
+            seal: &[u8],
+            journal_digest: [u8; 32],
+        ) -> anyhow::Result<SealCheck> {
+            self.l1.verify_seal(seal, journal_digest).await
+        }
+
+        async fn validate_output(
+            &self,
+            _: U256,
+            _: B256,
+            _: B256,
+            proof: Vec<u8>,
+        ) -> anyhow::Result<()> {
+            lock(&self.validated).push(proof);
+            Ok(())
+        }
+    }
+
+    fn real_env(name: &str) -> String {
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} is not set; see scripts/cover-real-crypto.sh"))
+    }
+
+    fn cast_send(rpc: &str, args: &[&str]) {
+        let cast = std::env::var("CAST").unwrap_or_else(|_| "cast".into());
+        let status = std::process::Command::new(cast)
+            .args([
+                "send",
+                "--rpc-url",
+                rpc,
+                "--private-key",
+                &real_env("REAL_SENDER_KEY"),
+            ])
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("cast runs");
+        assert!(status.success(), "cast send {args:?}");
+    }
+
+    /// The seal path against real crypto: the OpenVM receipt verifier (the Halo2 verifier and the
+    /// guest's image id) on a node, the real worker proving the real guest through
+    /// `scripts/prove-cover.sh`, and the real HTTP routes. Run by `scripts/cover-real-crypto.sh`,
+    /// which needs the worker, the OpenVM setup and `anvil`; the round is synthetic (valid Avail
+    /// proofs made by `avail-cover`), its L1 state is set on a fixture program.
+    #[ignore = "needs a node with the receipt verifier and the OpenVM worker: scripts/cover-real-crypto.sh"]
+    #[actix_web::test]
+    async fn real_receipt_verifier_accepts_and_refuses_seals_over_http() {
+        let rpc = real_env("REAL_RPC_URL");
+        let program: Address = real_env("REAL_PROGRAM").parse().unwrap();
+        let vectorx: Address = real_env("REAL_VECTORX").parse().unwrap();
+        let mut spec = spec(3);
+        spec.program = program.into();
+        spec.leaves_per_block = 1;
+        spec.blocks_per_range = 2;
+        let round = round(&spec);
+        let db = temporary_db();
+        let chain = Arc::new(RealChain {
+            l1: L1Chain {
+                receipt_verifier: real_env("REAL_VERIFIER").parse().unwrap(),
+                image_id: real_env("REAL_IMAGE_ID").parse().unwrap(),
+                http_rpc_url: rpc.clone(),
+                private_key: real_env("REAL_SENDER_KEY"),
+                program,
+                vectorx,
+            },
+            validated: Mutex::default(),
+        });
+        let mut service = posting_service(&db, &[&Arc::new(FakeAvail::default())]);
+        service.cover = Some(Arc::new(
+            CoverPipeline::new(
+                &db,
+                CoverSettings {
+                    chain_id: spec.chain_id,
+                    program: spec.program,
+                    prover: None,
+                    chain: Arc::clone(&chain) as Arc<dyn CoverChain>,
+                    exe_commit: real_env("REAL_EXE_COMMIT"),
+                    alerts: RangeAlerts::new(MAX_COVER_RANGES, [50, 80, 100]),
+                    consolidate: false,
+                    proof_lead_seconds: 10_800,
+                    margin_seconds: 7_200,
+                },
+            )
+            .unwrap(),
+        ));
+        let service = Arc::new(service);
+
+        // L1 as it stands for this round: VectorX's commitments and the program's root.
+        let commitments = seed_round(&service, &round, &[]);
+        for (range_hash, commitment) in &commitments {
+            cast_send(
+                &rpc,
+                &[
+                    &vectorx.to_string(),
+                    "setCommitment(bytes32,bytes32)",
+                    &alloy::hex::encode_prefixed(range_hash),
+                    &alloy::hex::encode_prefixed(commitment),
+                ],
+            );
+        }
+        cast_send(
+            &rpc,
+            &[
+                &program.to_string(),
+                "setRound(uint256,uint256,uint256)",
+                &E3.to_string(),
+                &U256::from_be_bytes(round.header.root).to_string(),
+                "3",
+            ],
+        );
+        service.note_input_root(E3, round.header.root, 3).unwrap();
+        settle(&service).await;
+        assert_eq!(state(&service), CoverState::AwaitingSeal);
+        let (proof_a, ciphertext) = proof_a_and_ciphertext();
+        let held = service
+            .accept_output(
+                &E3.to_string(),
+                ciphertext.clone(),
+                COMMITMENT,
+                proof_a.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(held, OutputAcceptance::Held));
+
+        // The real routes on a real socket.
+        let data = actix_web::web::Data::from(Arc::clone(&service));
+        let limiter = actix_web::web::Data::new(
+            crate::server::rate_limit::ChainRateLimiter::with_trust(false),
+        );
+        let server = actix_web::HttpServer::new(move || {
+            actix_web::App::new()
+                .app_data(data.clone())
+                .app_data(limiter.clone())
+                .configure(crate::server::routes::setup_routes)
+        })
+        .workers(2)
+        .bind(("127.0.0.1", 0))
+        .unwrap();
+        let url = format!("http://{}", server.addrs()[0]);
+        actix_web::rt::spawn(server.run());
+        eprintln!("REAL: the server's routes are on {url}; round {E3}, program {program}");
+
+        // 1. The operator's script: fetch, check the pins, prove with the worker, POST the seal.
+        let (script, base) = (real_env("REAL_PROVE_SCRIPT"), url.clone());
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(script)
+                .args([base, E3.to_string()])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        eprintln!(
+            "REAL: prove-cover.sh exit {:?}\n{}{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success());
+        assert!(matches!(state(&service), CoverState::Ready(_)));
+        let cover = service.cover.clone().unwrap();
+        let ready = cover.ready(E3).unwrap().unwrap();
+        let job = output_job(&service, &ciphertext).expect("the held output was staged");
+        let staged = job_proof(&job);
+        let expected = with_cover_tail(&proof_a, &ready.seal, &ready.ranges).unwrap();
+        assert_eq!(staged, expected, "A || tail, byte for byte");
+        assert_eq!(lock(&chain.validated).last(), Some(&expected));
+        assert_eq!(&staged[..proof_a.len()], proof_a.as_slice());
+        eprintln!(
+            "REAL: (1) cover Ready; output staged; proof = A ({} bytes) || tail ({} bytes), keccak {}; seal {} bytes",
+            proof_a.len(),
+            staged.len() - proof_a.len(),
+            keccak256(&staged),
+            ready.seal.len()
+        );
+
+        // The same cover, back to waiting, for the refusals below.
+        let client = reqwest::Client::new();
+        let post = |body: Vec<u8>| {
+            let (client, url) = (
+                client.clone(),
+                format!("{url}/availability/cover-seal/{E3}"),
+            );
+            async move {
+                let response = client.post(url).body(body).send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+        let record = cover.record(E3).unwrap().unwrap();
+        // `update_if` never replaces a ready cover, so the record is rewritten directly.
+        cover
+            .save(
+                E3,
+                &CoverRecord {
+                    state: CoverState::AwaitingSeal,
+                    ..record
+                },
+            )
+            .unwrap();
+
+        // 2. One flipped byte anywhere in the seal is refused by the verifier: 422, not 503.
+        for position in [4, 100, 900, ready.seal.len() - 1] {
+            let mut tampered = ready.seal.clone();
+            tampered[position] ^= 1;
+            let (status, body) = post(tampered).await;
+            eprintln!("REAL: (2) seal byte {position} flipped -> {status} {body}");
+            assert_eq!(status, 422, "{body}");
+            assert_eq!(state(&service), CoverState::AwaitingSeal);
+        }
+        let (status, body) = post(ready.seal[..ready.seal.len() - 32].to_vec()).await;
+        eprintln!("REAL: (2) seal cut short -> {status} {body}");
+        assert_eq!(status, 422);
+
+        // 3. The node goes away: the valid seal gets 503 (the verifier was not reached), and the
+        // cover stays unready rather than refused.
+        let pid = real_env("REAL_ANVIL_PID");
+        assert!(std::process::Command::new("kill")
+            .arg(&pid)
+            .status()
+            .unwrap()
+            .success());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (status, body) = post(ready.seal.clone()).await;
+        eprintln!("REAL: (3) node down, the valid seal -> {status} {body}");
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(state(&service), CoverState::AwaitingSeal);
     }
 }
