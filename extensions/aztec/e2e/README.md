@@ -30,9 +30,11 @@ and the result of the round (tally, every transaction hash) in `.work/report.jso
 
 ## Mainnet deployment
 
-- `pnpm deploy:aztec-mainnet <init|status|bridge|claim|crisp|fpc>`: deploy `CrispAztec` and `CrispFpc` to an Aztec network; the one path that sends to the Aztec mainnet. Dry run by
+- `pnpm deploy:aztec-mainnet <init|status|bridge|claim|crisp|fpc|deploy-admin|admin-call|check-signer|forget>`: deploy `CrispAztec` and `CrispFpc` to an Aztec network; the one path that sends to the Aztec mainnet. Dry run by
   default; `--send` (and on the mainnet a typed confirmation) sends. See "The deployment driver" in [`../contracts/README.md`](../contracts/README.md#the-deployment-driver).
   Needs the workspace built (`pnpm build:sdk`, `pnpm -C extensions/aztec/sdk build`).
+  `pnpm sign-admin-hash <outer hash>` signs what `admin-call` asks the FPC admin's signer to sign, on the machine that holds its key; `pnpm test` runs the unit tests
+  of the pure checks (pins, signer evidence, signatures) with Node's test runner, offline.
 
 ## `CrispFpc` tools
 
