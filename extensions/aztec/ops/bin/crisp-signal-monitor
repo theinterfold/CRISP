@@ -35,7 +35,7 @@ WEI = 10**18
 QUIET_RECOVERY = {"server-alerts"}
 # What the alert-line check consumed this run (journal cursor before it, and the keys it marked as seen), to give back when the webhook
 # does not take the message: an alert that was not delivered must be found again next run.
-CONSUMED = {"cursor": None, "keys": []}
+CONSUMED = {"cursor": None, "since": None, "keys": []}
 
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 # twox128("System") ++ twox128("Account"): the storage prefix of frame_system's account map.
@@ -229,6 +229,9 @@ def server_json(path, body=None):
 def check_covers(report):
     """The availability cover of each recent round: `halted` needs an operator, `awaiting_seal` needs the prover machine and is
     watched for how long it has waited. (The server itself alerts 48 hours before a compute deadline.)"""
+    if not report.active.get("crisp-signal-server"):
+        report.add(OK, "covers", "the server is not running")
+        return
     rounds = server_json("/state/all", {"requesters": []}) or []
     now = time.time()
     recent = sorted((r for r in rounds if now - float(r.get("end_time", 0)) < number("COVER_ROUND_DAYS", 14) * 86400), key=lambda r: -float(r.get("end_time", 0)))[:20]
@@ -265,8 +268,12 @@ def check_server_alerts(report):
     starts `ALERT` or `PAGE`, or holds `FATAL` or a spent fee budget (the server marks no log level)."""
     cursor = report.state.get("journal_cursor")
     CONSUMED["cursor"] = cursor
+    CONSUMED["since"] = report.state.get("journal_since")
     command = ["journalctl", "-u", "crisp-signal-server.service", "-o", "cat", "--no-pager", "--show-cursor"]
-    command += ["--after-cursor", cursor] if cursor else ["-n", "0"]
+    # No cursor yet (the unit has logged nothing so far): everything since the last run, and on the very first run nothing.
+    since = int(report.state.get("journal_since", time.time()))
+    report.state["journal_since"] = int(time.time())
+    command += ["--after-cursor", cursor] if cursor else ["--since", f"@{since}"]
     done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30)
     if done.returncode != 0 and cursor:  # the cursor is gone (journal rotated): start over from now, without forwarding history
         report.state.pop("journal_cursor", None)
@@ -412,6 +419,7 @@ def notify(results, state):
         print(f"WARN alert-webhook could not be sent: {type(error).__name__}", flush=True)
         if "server-alerts" in due:
             state["journal_cursor"] = CONSUMED["cursor"]
+            state["journal_since"] = CONSUMED["since"]
             for key in CONSUMED["keys"]:
                 state.get("alerts_seen", {}).pop(key, None)
         return

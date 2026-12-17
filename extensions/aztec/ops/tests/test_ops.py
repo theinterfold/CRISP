@@ -248,6 +248,13 @@ class MonitorChecks(unittest.TestCase):
         self.assertEqual(state["journal_cursor"], "s=old")
         self.assertEqual(state.get("alerts_seen"), {})
 
+    def test_before_the_unit_has_logged_anything_the_next_run_still_starts_from_the_last_one(self):
+        self.fake_journalctl("")  # no cursor line: an empty journal
+        report = self.monitor.Report({"journal_since": 1_000})
+        self.monitor.check_server_alerts(report)
+        self.assertNotIn("journal_cursor", report.state)
+        self.assertGreater(report.state["journal_since"], 1_000)  # the window moves, so the next run reads from here
+
     def test_vectorx_is_critical_when_frozen_changed_or_far_behind(self):
         answers = {"vectorx": "0x" + "0" * 24 + "02993cdc11213985b9b13224f3af289f03bf298d", "frozen": "0x" + "0" * 64, "latest": hex(3_867_520)}
 
@@ -284,6 +291,7 @@ class MonitorChecks(unittest.TestCase):
 
         def run(waited_hours):
             report = self.monitor.Report({"seal_since": {"1": now - waited_hours * 3600}})
+            report.active["crisp-signal-server"] = True
             self.monitor.check_covers(report)
             return {name: level for level, name, _ in report.results}
 
