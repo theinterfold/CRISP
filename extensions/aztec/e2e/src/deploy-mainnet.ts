@@ -10,6 +10,7 @@
 //   pnpm deploy:aztec-mainnet status            node, deployer, Fee Juice balance and the claims
 //   pnpm deploy:aztec-mainnet bridge <amount>   L1 -> Fee Juice portal -> the deployer (or --to <address>, e.g. the FPC); an L1 transaction. The claim secret is made here and
 //                                               saved BEFORE the deposit is sent, so a crash cannot strand it; the next command finds the deposit again
+//   pnpm deploy:aztec-mainnet forget <hash>     drop a bridge whose deposit never reached L1 (frees `bridge`)
 //   pnpm deploy:aztec-mainnet claim             claim a bridge made to another address (e.g. the FPC), paid by the deployer's Fee Juice
 //   pnpm deploy:aztec-mainnet crisp             deploy CrispAztec
 //   pnpm deploy:aztec-mainnet fpc               deploy CrispFpc
@@ -28,7 +29,7 @@
 // Inputs are flags or the environment variables named in `OPTIONS`. Imports go to the SDK's source, not its build.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
@@ -262,10 +263,59 @@ const loadState = (network: Network): DeployState => {
   if (!existsSync(path)) throw new Error(`No state at ${path}: run \`pnpm deploy:aztec-mainnet init\` first`)
   return JSON.parse(readFileSync(path, 'utf8'))
 }
-const saveState = (network: Network, state: DeployState) => {
+
+/** Written through a temporary file and a rename: a crash leaves the old state or the new one, never half of it. */
+const writeState = (network: Network, state: DeployState) => {
   const path = statePath(network)
   mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, json(state), { mode: 0o600 })
+  const temporary = `${path}.${process.pid}.tmp`
+  writeFileSync(temporary, json(state), { mode: 0o600 })
+  renameSync(temporary, path)
+}
+
+/**
+ * Changes the state on disk as it is NOW (another command may have written since this one read it) and brings the caller's copy up to date. Every
+ * mutation goes through here, so a command never writes back an old copy of the claims.
+ */
+const updateState = (network: Network, state: DeployState, change: (fresh: DeployState) => void) => {
+  const fresh = loadState(network)
+  change(fresh)
+  writeState(network, fresh)
+  for (const key of Object.keys(state)) delete (state as Record<string, unknown>)[key]
+  Object.assign(state, fresh)
+}
+
+/**
+ * An exclusive lock for a command that sends: two sends at once would race on the claims and the deployer's nonce-less account state. A lock file holds the
+ * holder's pid; one whose process is gone is stale and taken over. Released when the process exits.
+ */
+const lockState = (network: Network) => {
+  const path = `${statePath(network)}.lock`
+  mkdirSync(dirname(path), { recursive: true })
+  for (let attempt = 0; ; attempt++) {
+    try {
+      closeSync(openSync(path, 'wx', 0o600))
+      writeFileSync(path, `${process.pid}`)
+      break
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'EEXIST') throw error
+      const holder = Number(readFileSync(path, 'utf8')) || 0
+      let alive = holder > 0
+      if (alive) {
+        try {
+          process.kill(holder, 0)
+        } catch (killError) {
+          alive = (killError as { code?: string }).code === 'EPERM'
+        }
+      }
+      if (alive || attempt > 0) throw new Error(`Another command is using ${statePath(network)} (pid ${holder}; lock ${path}): wait for it`)
+      rmSync(path, { force: true })
+    }
+  }
+  const release = () => rmSync(path, { force: true })
+  process.on('exit', release)
+  process.on('SIGINT', () => process.exit(130))
+  process.on('SIGTERM', () => process.exit(143))
 }
 
 const connect = (network: Network, state: DeployState, prove: boolean) =>
@@ -334,9 +384,20 @@ const claimsOf = (state: DeployState, deployer: AztecAddress): Claim[] => {
   return claims
 }
 
+/** The `DepositToAztecPublic` of `claim` among logs, matched by its secret hash and amount. */
+const depositOf = (logs: Parameters<typeof parseEventLogs>[0]['logs'], claim: Claim) =>
+  parseEventLogs({ abi: portalEvent, logs }).find(
+    (log) => log.args.secretHash?.toLowerCase() === claim.secretHash.toLowerCase() && log.args.amount === BigInt(claim.claimAmount),
+  )
+
+/** Blocks per `eth_getLogs`: public RPCs cap the range. */
+const LOG_RANGE = 2_000n
+const MAX_LOG_CALLS = 500
+
 /**
  * Finds the L1 deposit of every claim that has none recorded (a crash or a timeout between sending it and reading its receipt) and fills the
- * message in. Needs the L1 RPC; without it, pending claims are reported and stay pending.
+ * message in: by the transaction receipt when the hash was recorded, otherwise by scanning the portal's events from where the bridge began, in
+ * ranges a public RPC accepts. Needs the L1 RPC; without it, or when it fails, pending claims are reported and stay pending.
  */
 const settleClaims = async (network: Network, state: DeployState) => {
   const pending = (state.claims ?? []).filter((claim) => !isDeposited(claim))
@@ -352,27 +413,57 @@ const settleClaims = async (network: Network, state: DeployState) => {
   const client = l1Client()
   const portal = getAddress(network.info.l1ContractAddresses.feeJuicePortalAddress.toString())
   for (const claim of pending) {
-    const logs = parseEventLogs({
-      abi: portalEvent,
-      logs: await client.getLogs({
-        address: portal,
-        event: portalEvent[0],
-        args: { to: claim.to as Hex },
-        fromBlock: BigInt(claim.fromBlock ?? 0),
-      }),
-    })
-    const found = logs.find((log) => log.args.secretHash?.toLowerCase() === claim.secretHash.toLowerCase())
-    if (found) {
-      claim.messageHash = found.args.key
-      claim.messageLeafIndex = found.args.index!.toString()
-      claim.l1TxHash = found.transactionHash
-      saveState(network, state)
-      note('found the deposit of a bridge', `${fj(BigInt(claim.claimAmount))} to ${claim.to}, message ${claim.messageHash}`)
-    } else
+    try {
+      let found: ReturnType<typeof depositOf>
+      if (claim.l1TxHash) {
+        const receipt = await client.getTransactionReceipt({ hash: claim.l1TxHash as Hex })
+        if (receipt.status !== 'success') {
+          warn(
+            'the deposit of a bridge reverted',
+            `${claim.l1TxHash}: nothing was deposited; \`forget ${claim.secretHash}\` drops the entry`,
+          )
+          continue
+        }
+        found = depositOf(
+          receipt.logs.filter((log) => log.address.toLowerCase() === portal.toLowerCase()),
+          claim,
+        )
+      } else {
+        const latest = await client.getBlockNumber()
+        let from = BigInt(claim.fromBlock ?? 0)
+        for (let calls = 0; from <= latest && !found; calls++) {
+          if (calls === MAX_LOG_CALLS) throw new Error(`more than ${MAX_LOG_CALLS} log ranges to scan since block ${claim.fromBlock}`)
+          const to = from + LOG_RANGE - 1n < latest ? from + LOG_RANGE - 1n : latest
+          found = depositOf(
+            await client.getLogs({ address: portal, event: portalEvent[0], args: { to: claim.to as Hex }, fromBlock: from, toBlock: to }),
+            claim,
+          )
+          from = to + 1n
+        }
+      }
+      if (!found) {
+        warn(
+          'the deposit of a bridge is not on L1',
+          `secret hash ${claim.secretHash}${claim.l1TxHash ? `, sent as ${claim.l1TxHash}` : ''}: not mined (yet?); if it never was sent, \`forget ${claim.secretHash}\` drops the entry`,
+        )
+        continue
+      }
+      updateState(network, state, (fresh) => {
+        const entry = fresh.claims?.find((c) => c.secretHash === claim.secretHash)
+        if (!entry) return
+        entry.messageHash = found!.args.key
+        entry.messageLeafIndex = found!.args.index!.toString()
+        entry.l1TxHash = found!.transactionHash
+      })
+      note('found the deposit of a bridge', `${fj(BigInt(claim.claimAmount))} to ${claim.to}, message ${found.args.key}`)
+    } catch (error) {
       warn(
-        'the deposit of a bridge is not on L1',
-        `secret hash ${claim.secretHash}${claim.l1TxHash ? `, sent as ${claim.l1TxHash}` : ''}: not mined (yet?)`,
+        'could not look for the deposit of a bridge on L1',
+        `secret hash ${claim.secretHash}: ${String(error instanceof Error ? error.message : error)
+          .split('\n')[0]!
+          .slice(0, 200)}`,
       )
+    }
   }
 }
 
@@ -398,8 +489,9 @@ const selectClaim = (claims: Claim[], eligible: (claim: DepositedClaim) => boole
 /** Drops a spent claim from the state (a claim from `--claim-file` is not the state's). */
 const spendClaim = (network: Network, state: DeployState, claim: Claim) => {
   if (claim.fromFile) return
-  state.claims = (state.claims ?? []).filter((c) => c.secretHash !== claim.secretHash)
-  saveState(network, state)
+  updateState(network, state, (fresh) => {
+    fresh.claims = (fresh.claims ?? []).filter((c) => c.secretHash !== claim.secretHash)
+  })
 }
 
 const claimPayment = (session: AztecSession, claim: DepositedClaim) =>
@@ -858,7 +950,8 @@ const commands: Record<string, () => Promise<void>> = {
     const state: DeployState = {
       account: { secret: Fr.random().toString(), salt: Fr.random().toString(), signingKey: Fq.random().toString() },
     }
-    saveState(network, state)
+    lockState(network)
+    writeState(network, state)
     const session = await connect(network, state, false)
     try {
       console.log(`state: ${path} (keys of the deployer: keep it private, and back it up before bridging anything to it)`)
@@ -903,6 +996,7 @@ const commands: Record<string, () => Promise<void>> = {
         "usage: pnpm deploy:aztec-mainnet bridge <amount in Fee Juice> [--send]   (or --mint on a test network: the faucet's fixed 1000 FJ)",
       )
     const network = await connectNetwork()
+    if (send) lockState(network)
     const state = loadState(network)
     const { l1ChainId } = network
     const mint = flags.mint === true
@@ -925,13 +1019,14 @@ const commands: Record<string, () => Promise<void>> = {
     try {
       const rpcChain = await l1.getChainId()
       check(rpcChain === l1ChainId, 'the L1 RPC is the chain the rollup settles on', `RPC chain ${rpcChain}, node L1 chain ${l1ChainId}`)
+      requireChecks()
       await settleClaims(network, state)
       const unresolved = (state.claims ?? []).filter((claim) => !isDeposited(claim))
       check(
         unresolved.length === 0,
         'no earlier bridge is unresolved',
         unresolved.map((claim) => `secret hash ${claim.secretHash}`).join('; ') +
-          (unresolved.length ? ' (its deposit may still land: wait for it, or remove the entry from the state file if it never will)' : ''),
+          (unresolved.length ? ' (its deposit may still land: wait for it, or `forget <secret hash>` if it was never sent)' : ''),
       )
       const unspent = (state.claims ?? []).filter(isDeposited)
       if (unspent.length > 0) note('unspent claims already in the state', `${unspent.length}: \`status\` lists them, \`--claim\` picks one`)
@@ -939,12 +1034,12 @@ const commands: Record<string, () => Promise<void>> = {
       const feeAsset = getAddress(network.info.l1ContractAddresses.feeJuiceAddress.toString())
       const portal = getAddress(network.info.l1ContractAddresses.feeJuicePortalAddress.toString())
       const handler = network.info.l1ContractAddresses.feeAssetHandlerAddress
-      const holds = (await l1.readContract({
-        address: feeAsset,
-        abi: erc20Abi,
-        functionName: 'balanceOf',
-        args: [account.address],
-      })) as bigint
+      const balanceRead = await attempt(
+        () => l1.readContract({ address: feeAsset, abi: erc20Abi, functionName: 'balanceOf', args: [account.address] }) as Promise<bigint>,
+      )
+      if ('error' in balanceRead)
+        throw new Error(`Cannot read the fee asset ${feeAsset} on this L1 RPC (${balanceRead.error}): is it the chain the node settles on?`)
+      const holds = balanceRead.value
       let wanted: bigint
       if (mint) {
         if (!handler || handler.isZero()) throw new Error('this network has no fee asset faucet')
@@ -962,17 +1057,6 @@ const commands: Record<string, () => Promise<void>> = {
       if (!send) return dryRunNote()
       await confirmSend(confirmation('bridge', network, `${fj(wanted)} to ${to.toString()}`), network)
 
-      // The secret is made here and saved before anything is sent: the deposit can land after a timeout or a crash, and without the secret it cannot be claimed.
-      const secret = Fr.random()
-      const claim: Claim = {
-        secretHash: (await computeSecretHash(secret)).toString(),
-        claimSecret: secret.toString(),
-        claimAmount: wanted.toString(),
-        to: to.toString(),
-        fromBlock: (await l1.getBlockNumber()).toString(),
-      }
-      state.claims = [...(state.claims ?? []), claim]
-      saveState(network, state)
       const mined = async (hash: Hex) => {
         const receipt = await l1.waitForTransactionReceipt({ hash, timeout: 10 * 60_000 })
         if (receipt.status !== 'success') throw new Error(`L1 transaction ${hash} reverted`)
@@ -995,14 +1079,33 @@ const commands: Record<string, () => Promise<void>> = {
       })) as bigint
       if (allowance < wanted)
         await mined(await l1.writeContract({ address: feeAsset, abi: erc20Abi, functionName: 'approve', args: [portal, wanted] }))
+      // The secret is made here and saved right before the deposit is sent (nothing before it, the mint and the approval, depends on it): the deposit
+      // can land after a timeout or a crash, and without the secret it cannot be claimed.
+      const secret = Fr.random()
+      const claim: Claim = {
+        secretHash: (await computeSecretHash(secret)).toString(),
+        claimSecret: secret.toString(),
+        claimAmount: wanted.toString(),
+        to: to.toString(),
+        fromBlock: (await l1.getBlockNumber()).toString(),
+      }
+      updateState(network, state, (fresh) => {
+        fresh.claims = [...(fresh.claims ?? []), claim]
+      })
+      const patch = (change: (entry: Claim) => void) =>
+        updateState(network, state, (fresh) => {
+          const entry = fresh.claims?.find((c) => c.secretHash === claim.secretHash)
+          if (entry) change(entry)
+        })
       const hash = await l1.writeContract({
         address: portal,
         abi: depositAbi,
         functionName: 'depositToAztecPublic',
         args: [to.toString() as Hex, wanted, claim.secretHash as Hex],
       })
-      claim.l1TxHash = hash
-      saveState(network, state)
+      patch((entry) => {
+        entry.l1TxHash = hash
+      })
       const receipt = await mined(hash)
       const event = parseEventLogs({ abi: portalEvent, logs: receipt.logs }).find(
         (log) =>
@@ -1010,9 +1113,10 @@ const commands: Record<string, () => Promise<void>> = {
       )
       if (!event)
         throw new Error(`The deposit ${hash} has no DepositToAztecPublic event for this claim; the next command looks for it again`)
-      claim.messageHash = event.args.key
-      claim.messageLeafIndex = event.args.index!.toString()
-      saveState(network, state)
+      patch((entry) => {
+        entry.messageHash = event.args.key
+        entry.messageLeafIndex = event.args.index!.toString()
+      })
       console.log(
         `bridged ${fj(wanted)} to ${to.toString()} (L1 ${hash}); the claim is in ${statePath(network)}: ${to.equals(session.address) ? 'the next `crisp` or `fpc` send claims it in its first transaction' : 'run `claim` once the message is in an L2 block'}`,
       )
@@ -1023,6 +1127,7 @@ const commands: Record<string, () => Promise<void>> = {
 
   async claim() {
     const network = await connectNetwork()
+    if (send) lockState(network)
     const state = loadState(network)
     const session = await connect(network, state, send)
     try {
@@ -1062,8 +1167,25 @@ const commands: Record<string, () => Promise<void>> = {
     }
   },
 
+  async forget() {
+    const hash = positionals[1]?.toLowerCase()
+    if (!hash) throw new Error('usage: pnpm deploy:aztec-mainnet forget <secret hash>   (a bridge whose deposit never reached L1)')
+    const network = await connectNetwork()
+    lockState(network)
+    const state = loadState(network)
+    await settleClaims(network, state)
+    const claim = (state.claims ?? []).find((c) => c.secretHash.toLowerCase() === hash)
+    if (!claim) throw new Error(`no claim with secret hash ${hash}`)
+    if (isDeposited(claim)) throw new Error('that claim has a deposit on L1: it holds Fee Juice, spend it with `claim`, `crisp` or `fpc`')
+    updateState(network, state, (fresh) => {
+      fresh.claims = (fresh.claims ?? []).filter((c) => c.secretHash.toLowerCase() !== hash)
+    })
+    console.log(`dropped the claim ${hash} (no deposit was found on L1; if one lands later its Fee Juice cannot be claimed any more)`)
+  },
+
   async crisp() {
     const network = await connectNetwork()
+    if (send) lockState(network)
     const state = loadState(network)
     const l1Program = getAddress(required('l1-program'))
     note(
@@ -1121,8 +1243,14 @@ const commands: Record<string, () => Promise<void>> = {
       const contract = await retryUntilMessageSeen(() => deployCrispAztec(session, params, { salt: instance.salt, fee }))
       if (!contract.address.equals(instance.address))
         throw new Error(`Deployed at ${contract.address.toString()}, not the computed ${instance.address.toString()}`)
-      state.crisp = { address: contract.address.toString(), classId, salt: instance.salt.toString(), deployedAt: new Date().toISOString() }
-      saveState(network, state)
+      updateState(network, state, (fresh) => {
+        fresh.crisp = {
+          address: contract.address.toString(),
+          classId,
+          salt: instance.salt.toString(),
+          deployedAt: new Date().toISOString(),
+        }
+      })
       if (claim) spendClaim(network, state, claim)
       console.log(`CrispAztec deployed at ${contract.address.toString()} (class ${classId})`)
       console.log(
@@ -1135,6 +1263,7 @@ const commands: Record<string, () => Promise<void>> = {
 
   async fpc() {
     const network = await connectNetwork()
+    if (send) lockState(network)
     const state = loadState(network)
     note(
       'network',
@@ -1154,6 +1283,10 @@ const commands: Record<string, () => Promise<void>> = {
       max_priority_fee_per_da_gas: 0n,
     }
     console.log('policy', json(policy))
+    note(
+      'fee caps',
+      `pin them for the send: --max-fee-per-l2-gas ${policy.max_fee_per_l2_gas} --max-fee-per-da-gas ${policy.max_fee_per_da_gas} (they are constructor arguments: a moved price changes the address, and the confirmation phrase names it)`,
+    )
 
     const session = await connect(network, state, send)
     try {
@@ -1217,8 +1350,9 @@ const commands: Record<string, () => Promise<void>> = {
       const { contract } = await retryUntilMessageSeen(() => deploy.send({ from: session.address, fee }))
       if (!contract.address.equals(instance.address))
         throw new Error(`Deployed at ${contract.address.toString()}, not the computed ${instance.address.toString()}`)
-      state.fpc = { address: contract.address.toString(), classId, salt: instance.salt.toString(), deployedAt: new Date().toISOString() }
-      saveState(network, state)
+      updateState(network, state, (fresh) => {
+        fresh.fpc = { address: contract.address.toString(), classId, salt: instance.salt.toString(), deployedAt: new Date().toISOString() }
+      })
       if (claim) spendClaim(network, state, claim)
       console.log(`CrispFpc deployed at ${contract.address.toString()}, admin ${admin.toString()}`)
       console.log(
