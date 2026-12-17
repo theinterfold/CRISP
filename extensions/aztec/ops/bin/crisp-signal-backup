@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-3.0-only
+#
+# This file is provided WITHOUT ANY WARRANTY;
+# without even the implied warranty of MERCHANTABILITY
+# or FITNESS FOR A PARTICULAR PURPOSE.
+#
+# Copy the Signal server's sled database while the server runs, prove the copy is usable, and keep the newest few.
+#
+# sled files are not safe to copy while they are written, so the live copy is only a candidate: the server's own
+# `compact-database FROM TO` opens it (sled recovery, as after a crash) and writes a clean copy. A candidate that does not
+# open is discarded, and the next hour tries again. The archive is a tar of that clean copy's `server` directory: untar it
+# into the data directory of a stopped server to restore.
+#
+# Environment (all optional; /etc/crisp-signal/backup.env):
+#   DATA_DIR            the server's volume                      (/var/lib/crisp-signal/server)
+#   BACKUP_DIR          where archives are kept                  (/var/backups/crisp-signal)
+#   BACKUP_KEEP         archives to keep                         (4)
+#   CRISP_SERVER_IMAGE  the image whose `compact-database` opens the copy (the one the unit runs)
+#   BACKUP_UPLOAD_CMD   run through `bash -c` with the archive path as $1, to send it off the host (see the README)
+set -euo pipefail
+
+data="${DATA_DIR:-/var/lib/crisp-signal/server}"
+dest="${BACKUP_DIR:-/var/backups/crisp-signal}"
+keep="${BACKUP_KEEP:-4}"
+image="${CRISP_SERVER_IMAGE:-$(grep -o 'ghcr.io/theinterfold/crisp-server@sha256:[0-9a-f]*' /etc/systemd/system/crisp-signal-server.service | head -1)}"
+uid="${CRISP_SIGNAL_UID:-10420}"
+
+[ -d "$data/server" ] || { echo "No database in $data yet: nothing to back up"; exit 0; }
+[ -n "$image" ] || { echo "No server image to open the copy with" >&2; exit 1; }
+
+install -d -m 0700 "$dest"
+work="$(mktemp -d -p "$dest" .work.XXXXXX)"
+trap 'rm -rf "$work"' EXIT
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+
+# 1. The candidate. The cover prover's scratch space is not state. The container's user must reach both directories: it
+# cannot enter the root-only work directory without the search bit.
+chmod 0711 "$work"
+install -d -o "$uid" -g "$uid" -m 0700 "$work/live" "$work/clean"
+rsync -a --exclude cover-work "$data/server" "$work/live/"
+
+# 2. Open it with the server's own sled; write a compacted copy.
+docker run --rm --user "$uid:$uid" --read-only --cap-drop=ALL --security-opt=no-new-privileges --network none \
+  --log-driver=none --volume "$work:/backup" "$image" compact-database /backup/live/server /backup/clean/server
+
+# 3. Archive, then rotate.
+archive="$dest/signal-$stamp.tar"
+tar -C "$work/clean" -cf "$archive.part" server
+chmod 0600 "$archive.part"
+mv "$archive.part" "$archive"
+echo "Backed up $(du -h "$archive" | cut -f1) to $archive"
+# shellcheck disable=SC2012 # names are ours: signal-<timestamp>.tar
+ls -1t "$dest"/signal-*.tar | tail -n +"$((keep + 1))" | xargs -r rm -f --
+
+if [ -n "${BACKUP_UPLOAD_CMD:-}" ]; then
+  bash -c "$BACKUP_UPLOAD_CMD" -- "$archive"
+fi

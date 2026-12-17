@@ -1,0 +1,43 @@
+# CRISP Signal server (PROGRAM_KIND=aztec), Ethereum and Aztec mainnet. Install as /etc/systemd/system/crisp-signal-server.service.
+#
+# The image carries bb 6.0.0, the staging-pass key and the reference string that the server verifies passes with, so it runs
+# as the published image, pinned by digest (bump it with each release). Secrets are fetched from SSM at every start into a
+# 0600 file in the unit's own runtime directory (tmpfs, removed when it stops) and passed to the container as a second
+# --env-file; they never reach the disk or the journal.
+# The container runs as the crisp-signal user, read-only, without capabilities, on the host network (it must reach the program
+# server tunnel on loopback and binds 127.0.0.1:4400, which Caddy proxies). Logs go to the journal through the attached client;
+# the server's access log holds route templates only.
+[Unit]
+Description=CRISP Signal server (Aztec program, mainnet)
+Documentation=https://github.com/theinterfold/crisp/tree/main/extensions/aztec/ops
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=exec
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=45
+RuntimeDirectory=crisp-signal-server
+RuntimeDirectoryMode=0700
+
+ExecStartPre=-/usr/bin/docker rm -f crisp-signal-server
+ExecStartPre=+/opt/crisp-signal/bin/crisp-signal-secrets server /run/crisp-signal-server/server.env --static /etc/crisp-signal/server.env
+ExecStart=/usr/bin/docker run --rm --name crisp-signal-server \
+    --network host \
+    --user 10420:10420 \
+    --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+    --pids-limit=512 --memory=6g --cpus=3 \
+    --log-driver=none \
+    --tmpfs /tmp:rw,noexec,nosuid,size=1g \
+    --env-file /etc/crisp-signal/server.env \
+    --env-file /run/crisp-signal-server/server.env \
+    --volume /var/lib/crisp-signal/server:/database \
+    ghcr.io/theinterfold/crisp-server@sha256:791051177a6676c0913a49cbf21a921ff18e9c125bc80843437f00e7bc716ddd
+ExecStop=/usr/bin/docker stop --time=30 crisp-signal-server
+
+[Install]
+WantedBy=multi-user.target

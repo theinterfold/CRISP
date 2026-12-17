@@ -1,0 +1,20 @@
+# CRISP Signal API, in front of the server on 127.0.0.1:4400. Staged: /etc/caddy/Caddyfile does not import it. To publish, add the
+# line `import /etc/caddy/crisp-signal-api.caddy` to the Caddyfile (back it up first), `caddy validate`, then `systemctl reload
+# caddy`. The DNS record must exist first, or the certificate request fails.
+#
+# - CORS: the server answers it (any origin, as the web app on poll.theinterfold.com needs), so the proxy adds nothing and
+#   passes the headers through untouched, preflights included.
+# - Access log: discarded, so no address, path or header of a voter's request is written.
+# - Error log: Caddy writes `http.log.error` entries, with the client address and request headers, to its default log (the
+#   journal) when the proxy itself fails, for example while the upstream is down. A site cannot silence them. To strip the fields
+#   for every site, put this in the Caddyfile's global options (it also changes the governance site's error entries):
+#       log { format filter { wrap console; fields { request>remote_ip delete; request>client_ip delete; request>remote_port delete; request>headers delete } } }
+# - TRUST_PROXY_HEADERS=true in the server env makes the first X-Forwarded-For entry the rate-limit identity. Caddy replaces what
+#   the client sent with the client's address as long as no `trusted_proxies` is configured, which is the case here: keep it so.
+signal-api.theinterfold.com {
+	log {
+		output discard
+	}
+
+	reverse_proxy 127.0.0.1:4400
+}

@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-3.0-only
+#
+# This file is provided WITHOUT ANY WARRANTY;
+# without even the implied warranty of MERCHANTABILITY
+# or FITNESS FOR A PARTICULAR PURPOSE.
+"""Health and balance checks of a CRISP Signal host, one line per check on stdout (journald).
+
+Exit status: 0 all OK, 1 a WARN, 2 a CRIT. With ALERT_WEBHOOK_URL set, a change of level (and a level that stays bad
+for ALERT_REPEAT_SECONDS) is POSTed as {"text": ..., "content": ...} (Slack and Discord both accept it). Nothing
+about a voter is read: the checks look at unit state, one public route, balances and disk.
+
+Configuration is the environment (see env/monitor.env.example); thresholds are in whole units of each asset.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+OK, WARN, CRIT = "OK", "WARN", "CRIT"
+RANK = {OK: 0, WARN: 1, CRIT: 2}
+WEI = 10**18
+
+BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+# twox128("System") ++ twox128("Account"): the storage prefix of frame_system's account map.
+SYSTEM_ACCOUNT = "26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9"
+
+
+def env(name, default=None):
+    value = os.environ.get(name, default)
+    return value.strip() if isinstance(value, str) else value
+
+
+def number(name, default):
+    return float(env(name, str(default)))
+
+
+def configured(value):
+    return bool(value) and "PLACEHOLDER" not in value
+
+
+def rpc(url, method, params, timeout=15):
+    request = urllib.request.Request(
+        url,
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
+        headers={"content-type": "application/json", "user-agent": "crisp-signal-monitor"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        answer = json.load(response)
+    if "error" in answer:
+        raise RuntimeError(f"{method}: {answer['error'].get('message', answer['error'])}")
+    return answer["result"]
+
+
+def ss58_public_key(address):
+    """The 32-byte public key of an SS58 address with a one-byte network prefix (Avail uses 42)."""
+    number_ = 0
+    for char in address:
+        number_ = number_ * 58 + BASE58.index(char)
+    raw = number_.to_bytes(35, "big")
+    if raw[0] >= 64:
+        raise ValueError("an SS58 prefix of two bytes is not supported")
+    return raw[1:33]
+
+
+def avail_free_balance(url, address):
+    """`free` of frame_system's AccountInfo, in AVAIL (18 decimals)."""
+    import hashlib
+
+    public_key = ss58_public_key(address)
+    key = "0x" + SYSTEM_ACCOUNT + hashlib.blake2b(public_key, digest_size=16).hexdigest() + public_key.hex()
+    value = rpc(url, "state_getStorage", [key])
+    if value is None:
+        return 0.0
+    data = bytes.fromhex(value[2:])
+    # AccountInfo: nonce, consumers, providers, sufficients (u32 each), then AccountData { free: u128, ... }.
+    return int.from_bytes(data[16:32], "little") / WEI
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=15).stdout.strip()
+
+
+class Report:
+    def __init__(self):
+        self.results = []
+
+    def add(self, level, name, detail):
+        self.results.append((level, name, detail))
+        print(f"{level} {name} {detail}", flush=True)
+
+    def below(self, name, value, unit, warn, crit):
+        level = CRIT if value < crit else WARN if value < warn else OK
+        self.add(level, name, f"{value:.4f} {unit} (warn < {warn}, crit < {crit})")
+
+    def guarded(self, name, check):
+        """Run one check; a failure to measure is itself a WARN, never a silent pass."""
+        try:
+            check()
+        except Exception as error:  # noqa: BLE001 - the failure is the finding
+            self.add(WARN, name, f"could not be read: {type(error).__name__}: {error}"[:300])
+
+
+def check_units(report):
+    for unit in ("crisp-signal-server", "crisp-signal-keeper"):
+        state = systemctl("is-active", f"{unit}.service")
+        if state != "active":
+            report.add(CRIT, unit, f"is {state or 'unknown'}")
+            continue
+        restarts = int(systemctl("show", f"{unit}.service", "-p", "NRestarts", "--value") or 0)
+        report.add(WARN if restarts >= number("MAX_UNIT_RESTARTS", 3) else OK, unit, f"active, restarted {restarts} times")
+
+
+def check_server(report):
+    url = env("SERVER_URL", "http://127.0.0.1:4400") + "/voting/remote-input/config"
+    started = time.monotonic()
+    with urllib.request.urlopen(url, timeout=10) as response:
+        body = json.load(response)
+    report.add(OK, "server-http", f"{url.split('/', 3)[3]} answered {response.status} in {time.monotonic() - started:.2f}s, kind {body.get('kind')}")
+
+
+def check_avail(report):
+    address = env("AVAIL_ADDRESS", "5Ct54unTL91dx2d8SVsrZX87wvps17H59aYYr5isW42s3QEj")
+    balance = avail_free_balance(env("AVAIL_RPC_URL", "https://avail-rpc.publicnode.com"), address)
+    report.below("avail-balance", balance, "AVAIL", number("AVAIL_WARN", 20), number("AVAIL_CRIT", 5))
+
+
+def check_relayer(report):
+    url, address = env("L1_RPC_URL", "https://ethereum-rpc.publicnode.com"), env("RELAYER_ADDRESS", "0x1b97236cd22a6004e16FF0cCc345D531afb2B8b2")
+    eth = int(rpc(url, "eth_getBalance", [address, "latest"]), 16) / WEI
+    report.below("relayer-eth", eth, "ETH", number("RELAYER_ETH_WARN", 0.05), number("RELAYER_ETH_CRIT", 0.02))
+    token = env("AZTEC_TOKEN", "0xa27ec0006e59f245217ff08cd52a7e8b169e62d2")
+    call = {"to": token, "data": "0x70a08231" + address[2:].lower().rjust(64, "0")}
+    aztec = int(rpc(url, "eth_call", [call, "latest"]), 16) / WEI
+    report.below("relayer-aztec", aztec, "AZTEC", number("RELAYER_AZTEC_WARN", 2000), number("RELAYER_AZTEC_CRIT", 500))
+
+
+def check_fee_juice(report):
+    named = {"keeper-fee-juice": env("KEEPER_AZTEC_ADDRESS"), "fpc-fee-juice": env("FPC_ADDRESS")}
+    live = {name: address for name, address in named.items() if configured(address)}
+    for name in named.keys() - live.keys():
+        report.add(WARN, name, "address not configured yet")
+    if not live:
+        return
+    script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fee-juice-balance.mjs")
+    result = subprocess.run(
+        [env("NODE_BIN", "/opt/crisp-signal/node/bin/node"), script, *live.values()],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        env={**os.environ, "NODE_NO_WARNINGS": "1"},
+    )
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr.strip().splitlines() or ["node failed"])[-1])
+    balances = json.loads(result.stdout.strip().splitlines()[-1])
+    limits = {
+        "keeper-fee-juice": (number("KEEPER_FJ_WARN", 60), number("KEEPER_FJ_CRIT", 25)),
+        "fpc-fee-juice": (number("FPC_FJ_WARN", 1000), number("FPC_FJ_CRIT", 100)),
+    }
+    for name, address in live.items():
+        report.below(name, int(balances[address]) / WEI, "FJ", *limits[name])
+
+
+def tree_bytes(path):
+    total = 0
+    for directory, _, files in os.walk(path):
+        for file in files:
+            try:
+                total += os.lstat(os.path.join(directory, file)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def check_disk(report):
+    data = env("DATA_DIR", "/var/lib/crisp-signal/server")
+    usage = shutil.disk_usage(data)
+    used_percent = 100 * (usage.total - usage.free) / usage.total
+    level = CRIT if used_percent >= number("DISK_CRIT_PERCENT", 90) else WARN if used_percent >= number("DISK_WARN_PERCENT", 75) else OK
+    report.add(level, "disk", f"{used_percent:.1f}% used, {usage.free / 2**30:.1f} GiB free, data dir {tree_bytes(data) / 2**30:.2f} GiB")
+
+
+def notify(results):
+    """Send a webhook when a check changes level, or stays bad for ALERT_REPEAT_SECONDS."""
+    url = env("ALERT_WEBHOOK_URL")
+    if not url:
+        return
+    path = env("STATE_FILE", "/var/lib/crisp-signal-monitor/state.json")
+    try:
+        with open(path) as file:
+            state = json.load(file)
+    except (OSError, ValueError):
+        state = {}
+    now, repeat, lines = time.time(), number("ALERT_REPEAT_SECONDS", 6 * 3600), []
+    for level, name, detail in results:
+        previous = state.get(name, {"level": OK, "sent": 0})
+        changed = level != previous["level"]
+        if changed or (level != OK and now - previous["sent"] >= repeat):
+            lines.append(f"[{level}] {name}: {detail}")
+            state[name] = {"level": level, "sent": now}
+    if lines:
+        text = "CRISP Signal host: " + "; ".join(lines)
+        request = urllib.request.Request(
+            url, data=json.dumps({"text": text, "content": text}).encode(), headers={"content-type": "application/json"}
+        )
+        try:
+            urllib.request.urlopen(request, timeout=15).close()
+        except Exception as error:  # noqa: BLE001 - a dead webhook must not hide the checks themselves
+            print(f"WARN alert-webhook could not be sent: {type(error).__name__}", flush=True)
+            return
+    with open(path, "w") as file:
+        json.dump(state, file)
+
+
+def main():
+    report = Report()
+    report.guarded("units", lambda: check_units(report))
+    report.guarded("server-http", lambda: check_server(report))
+    report.guarded("avail-balance", lambda: check_avail(report))
+    report.guarded("relayer", lambda: check_relayer(report))
+    report.guarded("fee-juice", lambda: check_fee_juice(report))
+    report.guarded("disk", lambda: check_disk(report))
+    notify(report.results)
+    return max(RANK[level] for level, _, _ in report.results)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

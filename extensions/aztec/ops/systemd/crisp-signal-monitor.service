@@ -1,0 +1,25 @@
+# Health and balance checks of the Signal host (bin/crisp-signal-monitor): unit state, the server's route, Avail, the relayer,
+# Fee Juice of the keeper and the FPC, disk. One line per check in the journal; the unit fails on a WARN (1) or a CRIT (2), so
+# `systemctl --failed` and an OnFailure= hook see it. With ALERT_WEBHOOK_URL in SSM it also posts level changes.
+[Unit]
+Description=CRISP Signal host checks
+Documentation=https://github.com/theinterfold/crisp/tree/main/extensions/aztec/ops
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=180
+RuntimeDirectory=crisp-signal-monitor
+RuntimeDirectoryMode=0700
+StateDirectory=crisp-signal-monitor
+StateDirectoryMode=0700
+ExecStartPre=+/opt/crisp-signal/bin/crisp-signal-secrets monitor /run/crisp-signal-monitor/monitor.env --static /etc/crisp-signal/monitor.env
+EnvironmentFile=/etc/crisp-signal/monitor.env
+EnvironmentFile=/run/crisp-signal-monitor/monitor.env
+ExecStart=/opt/crisp-signal/bin/crisp-signal-monitor
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/crisp-signal-monitor

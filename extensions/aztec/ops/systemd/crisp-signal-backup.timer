@@ -1,0 +1,11 @@
+# Hourly once enabled; not enabled until the server is.
+[Unit]
+Description=CRISP Signal database backup, hourly
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

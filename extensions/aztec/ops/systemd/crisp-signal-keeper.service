@@ -1,0 +1,43 @@
+# CRISP Signal keeper (extensions/aztec/keeper), Ethereum and Aztec mainnet. Install as /etc/systemd/system/crisp-signal-keeper.service.
+#
+# Built on the host from the release checkout in /opt/crisp-signal/src (see the README) and run with the Node in
+# /opt/crisp-signal/node, as the unprivileged crisp-signal user. Secrets are fetched from SSM at every start into a 0600 file on
+# tmpfs in its own runtime directory (removed when it stops); systemd reads it as root after ExecStartPre and before the keeper starts.
+# The directory belongs to the keeper alone, so it cannot reach the server's secrets. The keeper keeps no state: every pass re-reads
+# L1 and Aztec, so a restart or a second keeper repeats nothing. It refuses to start with an empty Fee Juice balance.
+[Unit]
+Description=CRISP Signal keeper (Aztec rounds, mainnet)
+Documentation=https://github.com/theinterfold/crisp/tree/main/extensions/aztec/ops
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=crisp-signal
+Group=crisp-signal
+WorkingDirectory=/opt/crisp-signal/src/extensions/aztec/keeper
+Restart=always
+RestartSec=15
+TimeoutStopSec=30
+RuntimeDirectory=crisp-signal-keeper
+RuntimeDirectoryMode=0700
+
+ExecStartPre=+/opt/crisp-signal/bin/crisp-signal-secrets keeper /run/crisp-signal-keeper/keeper.env --static /etc/crisp-signal/keeper.env
+EnvironmentFile=/etc/crisp-signal/keeper.env
+EnvironmentFile=/run/crisp-signal-keeper/keeper.env
+ExecStart=/opt/crisp-signal/node/bin/node dist/main.js
+
+# The embedded Aztec wallet keeps its stores in /tmp; a private /tmp removes them with the process.
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=6G
+
+[Install]
+WantedBy=multi-user.target
