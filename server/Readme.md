@@ -100,6 +100,14 @@ The server exposes several RESTful API endpoints:
   `{tx_hash, enrolled, skipped: [{slot, reason}]}` with `reason` one of `enrolled`, `no_weight`, `in_flight`. At most 32 slots; 429
   past 6 requests a minute per caller or 60 per round; 503 when L1 cannot be read or the send fails (the voter then calls `enroll`
   from their wallet).
+- `GET /availability/coordinates/{e3_id}?from=&limit=`: only with a remote program. Where each input of a round sits on Avail
+  (`index`, `ct_hash`, Avail block hash and number, extrinsic index) and, once the post is proven, its ABI-encoded bridge proof; a
+  page of 1,000 (at most 5,000) from input `from`, `next` when there is more. Public data only: a voter or a replacement operator
+  can post a missing ciphertext, or rebuild the availability cover, without this database.
+- `GET /availability/cover/{e3_id}`: only when the program enforces an availability cover (see below; 404 otherwise). The state of
+  the round's cover (`tracking`, `proving`, `ready`, `halted`, `not_required`) and, once the cover and the compute guest's output
+  both exist, `output.proof` (the compute proof with the cover appended), `ciphertext_hash` and `ciphertext_commitment`: what
+  `publishCiphertextOutput` takes, so anyone can publish the round if this server does not.
 - `POST /voting/remote-input/fee-ticket`, `GET /voting/remote-input/fee-ticket/config`: only with `FEE_TICKET_KEY` (503 without it).
   They issue the fee tickets that `CrispFpc` sponsors, against a staging pass tag (cast) or a ZKPassport proof (register). See
   "Fee tickets" below.
@@ -332,6 +340,30 @@ bodies that fit it.
 Tests: `cargo test -p crisp fee_ticket`; the checks that need `bb` 6.0.0 or the Aztec testnet are `#[ignore]`d
 (`cargo test -p crisp -- --ignored bb_verifies_the_fixture`, and `AZTEC_NODE_URL=… FEE_FPC_ADDRESS=…
 AZTEC_CONTRACT_ADDRESS=… cargo test -p crisp -- --ignored registry_reads_the_testnet chain_reads_the_testnet`).
+
+## Availability cover (programs that enforce Avail availability on L1)
+
+A remote program whose `availImageId()` is not zero accepts a compute proof only with a second proof appended: the availability
+guest ("guest B", `crates/avail-cover`) proves that every one of the round's `n` leaves has its ciphertext hash under a VectorX
+data-root commitment. The server builds that guest's input from the durable posts and bridge proofs, predicts the guest's journal
+with the same crate, proves it with the OpenVM worker, and publishes `A || B`:
+
+- A round is **Tracking** from the moment L1 holds its root, until every leaf has a bridge proof. The compute guest's output
+  (`/state/add-result`) is checked by the program and kept durably (`avail-cover-pending-output`, answer 202) until the cover is
+  **Ready** (`avail-cover`), then staged. A leaf that was never posted or proven keeps the round from publishing; there is no
+  fallback, and `AVAIL_GATE_RELEASE_AT_DEADLINE=true` is refused at startup for such a program.
+- The start also needs `COVER_PROVER_BIN`, `COVER_PROVER_CONFIG` and `COVER_EXE_COMMIT` (see `.env.example`): the worker
+  configuration and the program's receipt verifier must both carry the commitment this release pins. The worker is a separate
+  process, one proof at a time; a failed proof is retried with a backoff and alerts from the third failure.
+- A cover is refused (state **Halted**, a `FATAL` log, retried every ten minutes) when the inputs are not a tree of the L1 root,
+  VectorX does not hold a proof's commitment, or the round names more than 1,024 VectorX ranges, which L1 does not accept. The
+  range count warns at 50%, turns critical at 80% and pages at 100% of that cap (`AVAIL_RANGE_ALERT_PERCENT`). With
+  `AVAIL_CONSOLIDATE_RANGES=true` the server then re-posts the leaves of the sparsest ranges in one burst (each re-post pays an
+  Avail fee again) and uses, per leaf, the inclusion that keeps the distinct ranges fewest.
+- An output that is not staged yet is alerted against the compute deadline: a warning inside 48 hours, an error once the time left
+  no longer covers `AVAIL_PROOF_LEAD_SECONDS` and `AVAIL_GATE_COMPUTE_MARGIN_SECONDS`.
+- Guest B's proving key material is large (about 14 GB of setup) and a CUDA proof needs about 25 GB of GPU memory; production proving
+  times are not measured. Tests use a stub worker, so they do not show that the real guest accepts these inputs.
 
 ## Sharing aggregate ciphertexts between servers (mock data availability)
 

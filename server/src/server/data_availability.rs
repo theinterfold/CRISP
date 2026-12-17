@@ -42,10 +42,13 @@ use std::{
 use tokio::{sync::Semaphore, task::JoinSet};
 use tracing::{info, warn};
 
+mod cover;
 mod output_upload;
 mod remote_input;
 mod remote_posting;
 mod staging_pass;
+use cover::CoverPipeline;
+pub use cover::OutputAcceptance;
 use output_upload::{OutputUploader, UploadRetries};
 pub use remote_input::RemoteInputRequest;
 use remote_input::RemoteInputs;
@@ -799,6 +802,8 @@ pub struct AvailabilityService {
     remote: Option<RemoteInputs>,
     /// Avail posting of a remote program's inputs (`remote_posting`).
     remote_posting: Option<Arc<RemotePosting>>,
+    /// The availability cover, for a program that enforces one on L1 (`cover`).
+    cover: Option<Arc<CoverPipeline>>,
     input_duration_seconds: u64,
     proof_lead_seconds: u64,
     max_pending_bytes: u64,
@@ -922,6 +927,7 @@ impl AvailabilityService {
                 fee_ledger: FeeLedger::open(db)?,
                 remote: RemoteInputs::from_config(config)?,
                 remote_posting,
+                cover: None,
                 input_duration_seconds: config.e3_duration,
                 proof_lead_seconds: config.avail_proof_lead(),
                 max_pending_bytes: config.data_availability_max_pending_bytes,
@@ -1296,18 +1302,16 @@ impl AvailabilityService {
         // The endpoint is reachable over HTTP. Do not let an arbitrary caller spend the Avail
         // signer balance: first execute the exact CRISP proof check that Interfold will use once
         // the VectorX receipt exists. Invalid output never becomes durable work.
-        self.crisp()
-            .await?
-            .validate_compute_output(
-                e3_id_value,
-                hash,
-                B256::from(ciphertext_commitment),
-                Bytes::copy_from_slice(&compute_proof),
-            )
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!("the aggregate ciphertext proof is not acceptable: {error}")
-            })?;
+        self.validate_output(
+            e3_id_value,
+            hash,
+            B256::from(ciphertext_commitment),
+            Bytes::copy_from_slice(&compute_proof),
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("the aggregate ciphertext proof is not acceptable: {error}")
+        })?;
 
         let job = AvailabilityJob::new(
             id.clone(),
@@ -1743,7 +1747,12 @@ impl AvailabilityService {
                 self.run_remote_posting().await;
             }
         };
-        tokio::join!(jobs, uploads, remote_posting);
+        let cover = async {
+            if self.cover.is_some() {
+                self.run_cover().await;
+            }
+        };
+        tokio::join!(jobs, uploads, remote_posting, cover);
         Ok(())
     }
 
@@ -2870,6 +2879,7 @@ mod tests {
             fee_ledger: FeeLedger::open(db).unwrap(),
             remote: None,
             remote_posting: None,
+            cover: None,
             input_duration_seconds: 0,
             proof_lead_seconds: 0,
             max_pending_bytes,

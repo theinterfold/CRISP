@@ -216,7 +216,40 @@ pub(super) async fn handle_input_root_submitted<S: DataStore>(
         },
     )
     .await?;
+    note_cover_root(
+        &availability,
+        &e3_id,
+        &SubmittedRoot {
+            input_root: event.inputRoot.to_string(),
+            num_inputs,
+        },
+    )?;
     compute_if_ready(&e3_id, store, &availability).await
+}
+
+/// Tell the availability cover which root and count L1 holds for a round. Idempotent: a different
+/// pair replaces the cover, which is never kept for another root.
+fn note_cover_root(
+    availability: &AvailabilityService,
+    e3_id: &str,
+    root: &SubmittedRoot,
+) -> eyre::Result<()> {
+    if !availability.covers_rounds() {
+        return Ok(());
+    }
+    let input_root = U256::from_str(&root.input_root).map_err(|error| {
+        eyre!(
+            "the stored input root {} is invalid: {error}",
+            root.input_root
+        )
+    })?;
+    availability
+        .note_input_root(
+            e3_id_to_u256(e3_id).map_err(report)?,
+            input_root.to_be_bytes(),
+            root.num_inputs,
+        )
+        .map_err(report)
 }
 
 async fn record_input_root<S: DataStore>(
@@ -359,6 +392,10 @@ async fn compute_if_ready<S: DataStore>(
     availability: &AvailabilityService,
 ) -> eyre::Result<()> {
     let root = submitted_root(&store, e3_id).await?;
+    if let Some(root) = &root {
+        // A root recorded before the cover existed (or before a restart) reaches it here.
+        note_cover_root(availability, e3_id, root)?;
+    }
     let mut repo = CrispE3Repository::new(store, e3_id);
     let Some(round) = repo.try_get_crisp().await? else {
         return Ok(());
@@ -810,7 +847,10 @@ async fn watch_posting_gate<S: DataStore>(
     let unposted = availability
         .unposted_inputs(e3_value, root.num_inputs)
         .map_err(report)?;
-    if unposted == 0 {
+    // An output that is not staged yet is as late as a missing post: both need time before the
+    // compute deadline.
+    let output_owed = availability.cover_outstanding(e3_value);
+    if unposted == 0 && !output_owed {
         return Ok(());
     }
     let deadlines = within(READ_TIMEOUT, interfold.get_deadlines(e3_value)).await?;
@@ -819,7 +859,13 @@ async fn watch_posting_gate<S: DataStore>(
         return Ok(());
     }
     let now = rpc::latest_timestamp(rpc::provider().await?).await?;
-    availability.assess_gate(e3_value, unposted, compute_deadline.saturating_sub(now));
+    let seconds_left = compute_deadline.saturating_sub(now);
+    if unposted > 0 {
+        availability.assess_gate(e3_value, unposted, seconds_left);
+    }
+    if output_owed {
+        availability.assess_cover_timing(e3_value, seconds_left);
+    }
     Ok(())
 }
 
@@ -830,6 +876,7 @@ fn release_staged(e3_id: &str, availability: &AvailabilityService) {
     };
     // The round has its output or can no longer get one, so nothing is left to post.
     availability.untrack_remote_round(e3_value);
+    availability.finish_cover_round(e3_value);
     match availability.release_remote_objects(e3_value) {
         Ok(0) => {}
         Ok(released) => info!("[e3_id={e3_id}] Released {released} staged input(s)"),
