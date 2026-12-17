@@ -41,7 +41,7 @@ mod tree;
 mod accelerated;
 #[cfg(feature = "std")]
 mod host;
-#[cfg(feature = "std")]
+#[cfg(feature = "test-support")]
 pub mod synthetic;
 #[cfg(feature = "std")]
 mod tail;

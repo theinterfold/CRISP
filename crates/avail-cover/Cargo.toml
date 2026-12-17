@@ -19,6 +19,8 @@ std = [
   "sha2/std",
   "sha3/std",
 ]
+# Rounds that are valid by construction (`synthetic`), for the crate's own tests and fixtures.
+test-support = ["std"]
 openvm = [
   "dep:num-bigint",
   "dep:openvm",
@@ -43,6 +45,7 @@ openvm-sha2 = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2"
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
 
 [dev-dependencies]
+avail-cover = { path = ".", features = ["test-support"] }
 alloy-sol-types = { workspace = true }
 e3-compute-provider = { workspace = true }
 e3-fhe-params = { workspace = true }

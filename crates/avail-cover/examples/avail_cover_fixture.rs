@@ -14,6 +14,8 @@
 //! `expected.txt` (the bytes the guest reveals, as the run prints them). `refused/*` inputs hold
 //! no `expected.txt`: the availability guest must not complete on them. `cover-1024` also holds
 //! `journal.bin`, the nine-word journal the host predicts, for the instruction budget run.
+//! `guest-avail/` holds the same for the availability guest itself (`guest-avail/`, whose input has
+//! no mode item): rounds it must complete, each with `journal.bin`, and `refused/`.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -39,6 +41,7 @@ fn main() {
     outcomes(&output);
     covers(&output);
     refused(&output);
+    guest_avail(&output);
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -279,6 +282,55 @@ fn refused(output: &Path) {
         std::fs::write(dir.join("name.txt"), format!("{}\n", case.name)).unwrap();
         // What the guest prints when it stops: its own panic message, or, when the input holds no
         // further item for it to read, the VM's error.
+        let message = match case.error {
+            avail_cover::Error::HeaderLength => "Invalid header: HeaderLength".to_string(),
+            avail_cover::Error::MissingLeaf { .. } => "EndOfInputStream".to_string(),
+            error => format!("No availability cover: {error:?}"),
+        };
+        std::fs::write(dir.join("error.txt"), message).unwrap();
+    }
+}
+
+/// The inputs of `guest-avail/`: the items of a round without the mode item, the digest of the
+/// journal the host predicts, and that journal, for the rounds it must complete; the corruptions
+/// it must stop on, as under `refused/`.
+fn guest_avail(output: &Path) {
+    let root = output.join("guest-avail");
+    // Three real Turing proofs of one block (two blobs share its commitment, `leafProof` has
+    // length 2), the ten real proofs, and synthetic rounds of several ranges.
+    let mut rounds: Vec<(String, Vec<Vec<u8>>)> = vec![
+        ("real-3".into(), common::round_over(&[2, 3, 4]).1),
+        ("real-all".into(), common::round_over(&real_selection()).1),
+    ];
+    for n in [1u64, 2, 20, 129] {
+        rounds.push((
+            format!("synthetic-{n}"),
+            round(&Spec {
+                leaves_per_block: 3,
+                blocks_per_range: 2,
+                seed: n,
+                ..Spec::new(n)
+            })
+            .items(),
+        ));
+    }
+    rounds.push(("synthetic-1024".into(), round(&Spec::new(1024)).items()));
+    for (name, items) in rounds {
+        let (header, cover) = cover_items(Host::new(), &items).unwrap();
+        let bytes = journal::<Host>(&header, &cover);
+        let dir = root.join(&name);
+        write_input(&dir, &items);
+        write_expected(&dir, sha256(&bytes));
+        std::fs::write(dir.join("journal.bin"), bytes).unwrap();
+    }
+    let subject: Round = negative_subject();
+    for (index, case) in negative_cases(&subject).into_iter().enumerate() {
+        if !case.guest {
+            continue;
+        }
+        let dir = root.join("refused").join(format!("{index:02}"));
+        write_input(&dir, &case.items);
+        std::fs::write(dir.join("name.txt"), format!("{}\n", case.name)).unwrap();
         let message = match case.error {
             avail_cover::Error::HeaderLength => "Invalid header: HeaderLength".to_string(),
             avail_cover::Error::MissingLeaf { .. } => "EndOfInputStream".to_string(),

@@ -150,6 +150,8 @@ jobs:
             crisp_extensions:
               - 'extensions/core/contracts/**'
               - 'extensions/aztec/l1/**'
+              # tests/availability-cover.test.ts reads the journal vectors that avail-cover owns.
+              - 'crates/avail-cover/tests/data/journal-vectors.json'
               - '!**/*.md'
               - '!**/*.mdx'
             # The Aztec SDK imports `@crisp-e3/sdk`, which build_crisp_sdk produces.
@@ -169,6 +171,7 @@ jobs:
               - 'guest/**'
               - 'program/**'
               - 'crates/avail-cover/**'
+              - 'guest-avail/**'
               - 'scripts/openvm.sh'
               - '!**/*.md'
               - '!**/*.mdx'
@@ -468,6 +471,12 @@ jobs:
         run: |
           cargo run --locked --release -p avail-cover --example avail_cover_fixture -- "$RUNNER_TEMP/avail-cover-fixture"
           bash scripts/openvm.sh avail-cover-guest-check "$RUNNER_TEMP/avail-cover-fixture"
+      # The availability guest itself ("guest B"): the digest it reveals for each round equals the
+      # host's journal, it stops on every refused input, its openvm.toml equals the compute guest's
+      # and it stays within the instruction budget. Its VM commitment is asserted by the same script
+      # wherever the aggregation keys of `cargo openvm setup` exist (this runner has none).
+      - name: Run the availability guest against the native journal
+        run: bash scripts/openvm.sh guest-avail-parity "$RUNNER_TEMP/avail-cover-fixture"
 
   # Builds CRISP's program runner image (e3-support) and smoke-tests it. Pushes on main.
   build_runner_image:
