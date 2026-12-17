@@ -39,6 +39,11 @@ async function main() {
   const receiptVerifier = await ethers.deployContract('MockOpenVmReceiptVerifier')
   const dataAvailability = await ethers.deployContract('MockDataAvailabilityVerifier')
   const interfold = await ethers.deployContract('MockInterfold')
+  const ciphertextVerifier = await ethers.deployContract('MockCiphertextVerifier', [
+    await receiptVerifier.getAddress(),
+    await receiptVerifier.imageId(),
+  ])
+  await (await interfold.setCiphertextVerifier(await ciphertextVerifier.getAddress())).wait()
   const availVerifier = await ethers.deployContract('StrictOpenVmReceiptVerifier', [ethers.id('CRISP_AVAIL_COVER_LOCAL_CHECK')])
   const vectorx = await ethers.deployContract('MockVectorx')
   const availBridge = await ethers.deployContract('MockAvailBridge', [await vectorx.getAddress()])
