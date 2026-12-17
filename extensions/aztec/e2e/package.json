@@ -11,7 +11,9 @@
     "typecheck": "tsc --noEmit",
     "fpc": "tsx src/fpc.ts",
     "fpc:local": "tsx src/fpc-local.ts",
-    "deploy:aztec-mainnet": "tsx src/deploy-mainnet.ts"
+    "deploy:aztec-mainnet": "tsx src/deploy-mainnet.ts",
+    "sign-admin-hash": "tsx src/sign-admin-hash.ts",
+    "test": "node --import tsx --test src/*.test.ts"
   },
   "dependencies": {
     "@aztec-labs/accounts": "6.0.0",
