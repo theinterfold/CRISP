@@ -52,7 +52,7 @@ describe('message vectors', function () {
     expect(await program.scopeHashOf(9)).to.equal(BigInt(ethers.sha256(ethers.toUtf8Bytes(expected))) >> 8n)
   })
 
-  it('derives the round id from an e3Id that does not fit a field element', async function () {
+  it("derives the round id from the vectors' e3Id, a word above the field modulus", async function () {
     const { ids } = vectors
     expect(BigInt(ids.e3Id) >> 96n).to.equal(BigInt(ids.interfold))
     expect(BigInt.asUintN(96, BigInt(ids.e3Id))).to.equal(BigInt(ids.roundId))

@@ -8,45 +8,157 @@
 
     REDACT_ENV=NAME,NAME,... crisp-signal-redact COMMAND [ARGS...]
 
-Provider URLs carry the API key in their path, and libraries put the URL into error text (reqwest's `error sending request for
-url (...)`, viem's `URL: ...`, aztec.js's retry log). The journal is not the place for them. Each variable named in REDACT_ENV is
-looked up in the environment; its value, and for a URL its key (the last path segment, a password, a query), is replaced by
-`<NAME>` in every line the command writes. stdout stays stdout and stderr stderr, so the journal keeps its streams.
+Provider URLs carry the API key in their path, query or host name, and libraries put the URL, or a part of it, into error text
+(reqwest's `error sending request for url (...)`, viem's `URL: ...`, aztec.js's retry log). The journal is not the place for them. Each
+variable named in REDACT_ENV is looked up in the environment, and every value in it (comma separated) is turned into needles that
+are replaced by `<NAME>` in every line the command writes:
 
-The command is a child, not an `exec`, so the wrapper forwards SIGTERM, SIGINT and SIGHUP and exits with the child's status. Run it
-with `KillMode=mixed`: systemd signals the wrapper, which stops the child and flushes what is left.
+- the value, and each form a library may print it in: percent-encoded (`%2F`, and `+` for a space), with `/` escaped as JSON does;
+- a URL's parts: user and password, each host label and inner path segment that looks random (16 or more characters, a digit, 3 bits of
+  entropy per character: a key can be a host name, `us-east-1` or `eth-mainnet` is not one), the last path segment and the query as a
+  whole, each `name=value` pair and each value that looks random;
+- a private key as bare hex, whatever the case and with or without `0x`;
+- a seed phrase whole, and any run of three or more of its words in order, whatever separates them (`legal winner thank` of a longer
+  phrase, a JSON array of words).
+
+stdout stays stdout and stderr stderr, so the journal keeps its streams. The command is a child, not an `exec`, so the wrapper forwards
+SIGTERM, SIGINT and SIGHUP and exits with the child's status. Run it with `KillMode=mixed`: systemd signals the wrapper, which stops
+the child and flushes what is left.
 """
 
+import json
+import math
 import os
+import re
 import signal
 import subprocess
 import sys
 import threading
 import urllib.parse
 
-MIN_LENGTH = 12  # a shorter fragment would also match ordinary words
+MIN_LENGTH = 12  # a shorter whole value or last path segment would also match ordinary words
+MIN_PART = 16  # the shortest part of a URL (query value, host label, inner path segment) taken as a key, and only if it is random-looking
+MIN_ENTROPY = 3.0  # bits per character: a key is, `us-east-1` or `aztec-mainnet` is not
+MIN_SEED_RUN = 3  # words of a seed phrase, in order, that are redacted together
+
+
+def encodings(needle):
+    """The forms `needle` may be printed in: itself, percent-encoded, JSON-escaped, and decoded."""
+    forms = {
+        needle,
+        urllib.parse.quote(needle, safe=""),
+        urllib.parse.quote_plus(needle),
+        urllib.parse.quote(needle, safe="/"),
+        needle.replace("/", "\\/"),
+        urllib.parse.unquote(needle),
+    }
+    return {form for form in forms if form}
+
+
+def url_parts(value):
+    """(part, unconditional) of a URL: the last path segment is a key by position, every other part only if it looks like one."""
+    parts = urllib.parse.urlsplit(value)
+    segments = [segment for segment in parts.path.split("/") if segment]
+    found = [(segments[-1], True)] if segments else []
+    found += [(segment, False) for segment in segments[:-1]]
+    found += [(parts.username or "", False), (parts.password or "", False), (parts.fragment, False)]
+    keyed_query = False
+    for pair in filter(None, parts.query.split("&")):
+        raw = pair.split("=", 1)[1] if "=" in pair else ""
+        for decoded in {raw, urllib.parse.unquote_plus(raw)}:
+            if looks_like_a_key(decoded):  # `network=mainnet` stays readable; `apikey=<random>` does not
+                found += [(pair, True), (decoded, True)]
+                keyed_query = True
+    if keyed_query:
+        found.append((parts.query, True))
+    found += [(label, False) for label in (parts.hostname or "").split(".")]
+    return found
+
+
+def entropy(text):
+    return -sum(text.count(c) / len(text) * math.log2(text.count(c) / len(text)) for c in set(text))
+
+
+def looks_like_a_key(part):
+    """A host label or inner path segment is a secret only if it looks random: long, with a digit, and varied. A region or network name
+    (`us-east-1`, `eth-mainnet`) must stay readable in the logs."""
+    return len(part) >= MIN_PART and any(character.isdigit() for character in part) and entropy(part) >= MIN_ENTROPY
+
+
+class Redactor:
+    def __init__(self):
+        self.exact = {}  # needle -> (label, ignore case)
+        self.seeds = []  # (words, label)
+
+    def add(self, needle, label, ignore_case=False):
+        if needle:
+            self.exact.setdefault((needle.lower() if ignore_case else needle, ignore_case), label)
+
+    def add_value(self, value, label):
+        hex_key = re.fullmatch(r"(?:0[xX])?([0-9a-fA-F]{32,})", value)
+        if hex_key:  # the bare digits catch every case and prefix; the prefix stays in the output as a harmless `0x`
+            self.add(hex_key.group(1), label, ignore_case=True)
+        if re.fullmatch(r"[A-Za-z]+(?:\s+[A-Za-z]+){%d,}" % (MIN_SEED_RUN - 1), value):
+            self.seeds.append(([word.lower() for word in value.split()], label))
+        if len(value) >= MIN_LENGTH:
+            for form in encodings(value) | encodings(value.rstrip("/")):
+                self.add(form, label)
+        if "://" in value:
+            for part, unconditional in url_parts(value):
+                if len(part) >= (MIN_LENGTH if unconditional else MIN_PART) and (unconditional or looks_like_a_key(part)):
+                    for form in encodings(part):
+                        self.add(form, label)
+
+    def scrub(self, line):
+        line = redact_seed_runs(line, self.seeds)
+        for (needle, ignore_case), label in sorted(self.exact.items(), key=lambda item: -len(item[0][0])):
+            if ignore_case:
+                line = re.sub(re.escape(needle), label, line, flags=re.IGNORECASE)
+            else:
+                line = line.replace(needle, label)
+        return line
+
+
+def redact_seed_runs(line, seeds):
+    """Replace each run of MIN_SEED_RUN or more consecutive words of a seed phrase, however they are separated."""
+    if not seeds:
+        return line
+    tokens = list(re.finditer(r"[A-Za-z]+", line))
+    spans = []
+    for words, label in seeds:
+        index = 0
+        while index < len(tokens):
+            best = 0
+            for start in (k for k, word in enumerate(words) if word == tokens[index].group().lower()):
+                run = 1
+                while (
+                    index + run < len(tokens)
+                    and start + run < len(words)
+                    and tokens[index + run].group().lower() == words[start + run]
+                    and tokens[index + run].start() - tokens[index + run - 1].end() <= 4
+                ):
+                    run += 1
+                best = max(best, run)
+            if best >= MIN_SEED_RUN:
+                spans.append((tokens[index].start(), tokens[index + best - 1].end(), label))
+                index += best
+            else:
+                index += 1
+    for start, end, label in sorted(spans, reverse=True):
+        line = line[:start] + label + line[end:]
+    return line
 
 
 def secrets_of(environment):
-    """(needle, label) pairs, longest needle first so that a value is replaced whole before its parts."""
-    found = {}
+    redactor = Redactor()
     for name in filter(None, (part.strip() for part in environment.get("REDACT_ENV", "").split(","))):
         for value in filter(None, (part.strip() for part in environment.get(name, "").split(","))):
-            needles = {value, value.rstrip("/")}
-            if "://" in value:
-                parts = urllib.parse.urlsplit(value)
-                tail = parts.path.rstrip("/").rsplit("/", 1)[-1]
-                needles |= {tail, parts.query, parts.password or ""}
-            for needle in needles:
-                if len(needle) >= MIN_LENGTH:
-                    found.setdefault(needle, f"<{name}>")
-    return sorted(found.items(), key=lambda pair: -len(pair[0]))
+            redactor.add_value(value, f"<{name}>")
+    return redactor
 
 
-def scrub(line, secrets):
-    for needle, label in secrets:
-        line = line.replace(needle, label)
-    return line
+def scrub(line, redactor):
+    return redactor.scrub(line)
 
 
 def pump(source, sink, secrets):
