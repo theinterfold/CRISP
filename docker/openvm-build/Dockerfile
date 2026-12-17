@@ -29,9 +29,8 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors \
  && rm /tmp/cargo-openvm.tar.gz
 COPY build.sh /usr/local/bin/openvm-build
 ARG RUST_TOOLCHAIN=1.91.1
-# The toolchain that `cargo openvm build` compiles the guest with. cargo-openvm v2.0.2 hardcodes
-# this very version, so changing it alone breaks the build instead of changing the guest; `build.sh`
-# reads it from here to report it.
+# The toolchain that `cargo openvm build` compiles the guest with: cargo-openvm reads
+# OPENVM_RUST_TOOLCHAIN (default nightly-2026-01-18), and `build.sh` reports the same variable.
 ARG OPENVM_RUST_TOOLCHAIN=nightly-2026-01-18
 ENV OPENVM_RUST_TOOLCHAIN=${OPENVM_RUST_TOOLCHAIN}
 
