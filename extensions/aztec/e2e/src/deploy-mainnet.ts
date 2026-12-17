@@ -14,6 +14,7 @@
 //   pnpm deploy:aztec-mainnet claim             claim a bridge made to another address (e.g. the FPC), paid by the deployer's Fee Juice
 //   pnpm deploy:aztec-mainnet crisp             deploy CrispAztec
 //   pnpm deploy:aztec-mainnet fpc               deploy CrispFpc
+//   pnpm deploy:aztec-mainnet deploy-admin      deploy the FPC admin's ECDSA-K account (class and instance published; the deployer pays; only the signer's PUBLIC key is needed)
 //
 // Every command that sends (`bridge`, `crisp`, `fpc`) is a dry run unless `--send` is given: it checks, computes the class id and the
 // address, simulates, and prints what a send would cost. On an Aztec mainnet node (L1 chain 1) `--send` also needs a typed confirmation of the network:
@@ -51,10 +52,12 @@ import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
 import { AztecAddress } from '@aztec-labs/aztec.js/addresses'
+import { EcdsaKAccountContractArtifact } from '@aztec-labs/accounts/ecdsa'
 import { getContractClassFromArtifact } from '@aztec-labs/aztec.js/contracts'
 import { FeeJuicePaymentMethodWithClaim } from '@aztec-labs/aztec.js/fee'
 import { waitForL1ToL2MessageReady } from '@aztec-labs/aztec.js/messaging'
 import { createAztecNodeClient } from '@aztec-labs/aztec.js/node'
+import { AccountManager } from '@aztec-labs/aztec.js/wallet'
 import { FeeJuiceContract } from '@aztec-labs/aztec.js/protocol'
 import { getFeeJuiceBalance } from '@aztec-labs/aztec.js/utils'
 import { Fq, Fr } from '@aztec-labs/foundation/curves/bn254'
@@ -93,6 +96,7 @@ import { sharedDeployArguments } from '../../sdk/src/roundClient'
 import { getRemoteInputConfig } from '../../sdk/src/server'
 import { type AztecSession, accountKeysFromHex, connectAztec } from '../../sdk/src/session'
 import { packCircuitVersion } from '../../sdk/src/zkpassport'
+import { ExternalEcdsaKAccountContract, readAdminAccountFile, signingKeyXY } from './fpc-admin-account'
 import { E2E_DIR, REPO, ZKPASSPORT_DOMAIN, ZKPASSPORT_VALIDITY_SECONDS, paths } from './config'
 import { LOCAL_NETWORK_REGISTRY_ADDRESS, domainHash } from '../zkpassport/src/index'
 
@@ -154,6 +158,10 @@ type MainnetInputs = {
     maxFeePerDaGas: string
     maxPriorityFeePerL2Gas: string
     maxPriorityFeePerDaGas: string
+    /** The admin is an ECDSA-K account whose signing key is held outside: its class, and the signer's address and public key. */
+    adminAccountClassId: string
+    adminSignerAddress: string
+    adminSigningPublicKey: string
   }
 }
 const INPUTS = JSON.parse(readFileSync(join(E2E_DIR, 'mainnet-inputs.json'), 'utf8')) as MainnetInputs
@@ -198,6 +206,10 @@ const OPTIONS = {
   'expect-class-id': {
     env: 'EXPECT_CLASS_ID',
     help: 'refuse unless the artifact has this class id (crisp: default the vendored class 0x167b5397…, the override for a deliberate new class; fpc: no default)',
+  },
+  'admin-account-file': {
+    env: 'FPC_ADMIN_ACCOUNT_FILE',
+    help: 'deploy-admin: the admin account env file (AZTEC_ACCOUNT_SECRET, _SALT, _SIGNING_PUBKEY, _TYPE): its secret and salt fix the address; keep it private',
   },
   'claim-file': {
     env: 'CLAIM_FILE',
@@ -343,7 +355,7 @@ type Claim = {
 }
 type DepositedClaim = Claim & { messageLeafIndex: string; messageHash: string }
 type Deployed = { address: string; classId: string; salt: string; txHash?: string; deployedAt: string }
-type DeployState = { account: Keys; claims?: Claim[]; crisp?: Deployed; fpc?: Deployed }
+type DeployState = { account: Keys; claims?: Claim[]; crisp?: Deployed; fpc?: Deployed; fpcAdmin?: Deployed }
 
 const statePath = (network: Network) =>
   option('state') ?? join(E2E_DIR, '.work', `deploy-${network.l1ChainId}-${network.rollupVersion}.json`)
@@ -694,6 +706,7 @@ type Simulated = { gas: { daGas: number; l2Gas: number } } | { error: string }
 const simulate = async (
   deploy: { simulate: (options: never) => Promise<{ gasUsed?: { totalGas: { daGas: number; l2Gas: number } } }> },
   from: AztecAddress,
+  extra: Record<string, unknown> = {},
 ): Promise<Simulated> => {
   try {
     const result = await deploy.simulate({
@@ -702,6 +715,7 @@ const simulate = async (
       skipFeeEnforcement: true,
       skipTxValidation: true,
       includeMetadata: true,
+      ...extra,
     } as never)
     if (!result.gasUsed) return { error: 'the simulation returned no gas figure' }
     return { gas: { daGas: Number(result.gasUsed.totalGas.daGas), l2Gas: Number(result.gasUsed.totalGas.l2Gas) } }
@@ -1070,6 +1084,11 @@ const checkInputsFile = () => {
     f.ticketSignerAddress,
   )
   check(
+    getAddress(signerAddress(f.adminSigningPublicKey)) === getAddress(f.adminSignerAddress),
+    'mainnet-inputs.json: the admin signer address is that of its public key',
+    f.adminSignerAddress,
+  )
+  check(
     c.availabilitySignerPublicKey.toLowerCase() !== f.ticketSignerPublicKey.toLowerCase(),
     'the availability signer and the fee ticket signer are different keys',
   )
@@ -1216,6 +1235,7 @@ const commands: Record<string, () => Promise<void>> = {
       for (const [name, deployed] of [
         ['CrispAztec', state.crisp],
         ['CrispFpc', state.fpc],
+        ['FPC admin account', state.fpcAdmin],
       ] as const)
         note(name, deployed ? `${deployed.address} (class ${deployed.classId})` : 'not deployed by this state')
     } finally {
@@ -1515,6 +1535,96 @@ const commands: Record<string, () => Promise<void>> = {
     }
   },
 
+  async 'deploy-admin'() {
+    const network = await connectNetwork()
+    if (send) lockState(network)
+    const state = loadState(network)
+    const fp = INPUTS.crispFpc
+    if (network.mainnet) checkInputsFile()
+    note(
+      'network',
+      `L1 chain ${network.l1ChainId}, rollup version ${network.rollupVersion}, node ${network.nodeVersion}${network.mainnet ? ' (Aztec mainnet)' : ''}`,
+    )
+    const file = readAdminAccountFile(required('admin-account-file'))
+    const signerAddress = publicKeyToAddress(`0x04${file.signingPublicKey.slice(2)}`)
+    check(file.type === 'ecdsasecp256k1', 'the admin account is an ECDSA secp256k1 (EcdsaK) account', file.type)
+    note('the admin signer (key held outside)', `${signerAddress}, public key ${file.signingPublicKey}`)
+    if (network.mainnet) {
+      check(
+        getAddress(signerAddress) === getAddress(fp.adminSignerAddress),
+        'the signer is the reviewed one (mainnet-inputs.json)',
+        fp.adminSignerAddress,
+      )
+      check(
+        file.signingPublicKey.toLowerCase() === bytesToHex(signingKeyXY(fp.adminSigningPublicKey)).toLowerCase(),
+        'the signer public key is the reviewed one',
+      )
+    }
+
+    const session = await connect(network, state, send)
+    try {
+      if (network.mainnet) checkDeployer(session.address)
+      const contract = new ExternalEcdsaKAccountContract(file.signingPublicKey)
+      const manager = await AccountManager.create(session.wallet, file.secret, contract, { salt: file.salt })
+      const address = manager.address
+      const classId = (await getContractClassFromArtifact(EcdsaKAccountContractArtifact)).id.toString()
+      note('the admin account address (from the secret, the salt and the signer public key)', address.toString())
+      if (network.mainnet) {
+        check(
+          address.toString().toLowerCase() === fp.admin.toLowerCase(),
+          'the derived address is the FPC admin of mainnet-inputs.json',
+          fp.admin,
+        )
+        check(
+          classId.toLowerCase() === fp.adminAccountClassId.toLowerCase(),
+          'the account class is the reviewed one (mainnet-inputs.json)',
+          classId,
+        )
+      } else note('account class', classId)
+      const wanted = option('admin')
+      if (wanted) check(address.toString().toLowerCase() === wanted.toLowerCase(), 'the derived address is --admin', wanted)
+      check(manager.getInstance().currentContractClassId.toString() === classId, 'the instance is of that class')
+      note(
+        'class already published',
+        (await network.node.getContractClass(Fr.fromHexString(classId)))
+          ? 'yes (the class publication is skipped)'
+          : 'no (this transaction publishes it)',
+      )
+      const existing = await network.node.getContract(address)
+      check(existing === undefined, 'the account is not deployed yet', existing ? 'already deployed' : '')
+
+      // The deployer's session sends it: the account's own entrypoint, and so its signature, is not involved. The PXE only needs the account's secret to
+      // read what the constructor writes for it.
+      await session.wallet.registerContract(manager.getInstance(), EcdsaKAccountContractArtifact, file.secret)
+      const deploy = await manager.getDeployMethod()
+      const publish = { skipClassPublication: false, skipInstancePublication: false }
+      const simulated = await simulate(deploy as never, session.address, publish)
+      if ('error' in simulated) note('simulation', `did not run: ${simulated.error}`)
+      else note('simulation', 'ok (no signature of the admin signer was asked for)')
+      const { fee, claim } = await planFee(network, session, state, simulated)
+      requireChecks()
+      if (!send) return dryRunNote()
+      if (network.mainnet && 'error' in simulated)
+        throw new Error(`The simulation did not run (${simulated.error}): not sending to the mainnet unsimulated`)
+
+      await confirmSend(confirmation('deploy the FPC admin account to', network, address.toString()), network)
+      if (claim) await waitForClaimMessage(network, claim)
+      await retryUntilMessageSeen(() => deploy.send({ from: session.address, fee, ...publish } as never))
+      const deployed = await network.node.getContract(address)
+      if (!deployed || deployed.currentContractClassId.toString() !== classId)
+        throw new Error(`The admin account is not on the node at ${address.toString()} with class ${classId} after the send`)
+      updateState(network, state, (fresh) => {
+        fresh.fpcAdmin = { address: address.toString(), classId, salt: file.salt.toString(), deployedAt: new Date().toISOString() }
+      })
+      if (claim) spendClaim(network, state, claim)
+      console.log(
+        `FPC admin account deployed at ${address.toString()} (class ${classId}); its signer is ${signerAddress}, whose key signs nothing in this tool`,
+      )
+    } finally {
+      await session.stop()
+    }
+  },
+
   async fpc() {
     const network = await connectNetwork()
     if (send) lockState(network)
@@ -1583,6 +1693,11 @@ const commands: Record<string, () => Promise<void>> = {
       )
 
       if (network.mainnet) checkDeployer(session.address)
+      if (!state.fpcAdmin || state.fpcAdmin.address.toLowerCase() !== admin.toString().toLowerCase())
+        note(
+          'the admin account is not deployed by this state',
+          '`deploy-admin` does it: without it nobody can call set_policy or propose_admin',
+        )
       const salt = reviewed(network.mainnet, 'salt', fp.salt, sameNumber)
       const deploy = CrispFpcContract.deploy(session.wallet, admin, policy, {
         deployer: session.address,

@@ -188,7 +188,7 @@ one against an independent source before deploying; `CrispAztec` cannot be chang
 
 ### The deployment driver
 
-`pnpm -C e2e deploy:aztec-mainnet <init|status|bridge|claim|crisp|fpc>` (`e2e/src/deploy-mainnet.ts`; needs the workspace built: `pnpm build:sdk`, `pnpm -C sdk build`) is the one
+`pnpm -C e2e deploy:aztec-mainnet <init|status|bridge|claim|crisp|fpc|deploy-admin|forget>` (`e2e/src/deploy-mainnet.ts`; needs the workspace built: `pnpm build:sdk`, `pnpm -C sdk build`) is the one
 tool that sends to the Aztec mainnet. Everything that sends is a dry run unless `--send` is given, and a mainnet `--send` also needs the typed
 confirmation it prints (`--confirm "<phrase>"` when there is no terminal). On a node of L1 chain 1 `crisp` asserts the checklist above before it
 sends anything: mock documents off, the registry, circuits 0.23.0, the secure-8192 hashes (derived with `pnpm base-vk-hashes secure-8192` and compared with the table
@@ -215,6 +215,15 @@ from `--l1-program` and prints the address to pin, and a send refuses until all 
 4. `fpc` deploys `CrispFpc` with the documented policy (6.5M L2 gas, 2,560 DA gas, fee caps about 3x the price; off the mainnet `--admin <address> --ticket-signer-public-key <x‖y>`);
    the ticket key is the CRISP server's **public** key. The fee caps are constructor arguments, so they are pinned in the file (a price outside 1.5x to 10x of the cap fails the check: pin new ones in a reviewed change); off the mainnet they default to the current price and the dry run prints what to pass. `pnpm fpc policy|balance <address>` read it back (they only read, and run on the mainnet).
 5. Fund the FPC in steps once its policy is in effect (one hour): `bridge <amount> --to <FPC address> --send`, then `claim --send` (the deployer pays for the claim).
+6. `deploy-admin --admin-account-file <env file> --send` deploys the FPC admin: an ECDSA-K account (`EcdsaKAccount`) whose secp256k1 signing key is held outside. The env file (`AZTEC_ACCOUNT_SECRET`,
+   `_SALT`, `_SIGNING_PUBKEY`, `_TYPE=ecdsasecp256k1`; keep it private: the secret and salt are the account's) fixes the address together with the signer's **public** key. The driver checks that the
+   derived address is the FPC admin of `mainnet-inputs.json`, that the signer is the reviewed one and that the class is the reviewed class, publishes the class and the instance, and the **deployer**
+   sends and pays (its first transaction can spend a claim): the account's own entrypoint is not used, so nothing is signed with the admin's signing key (the dry run's simulation never asks for it).
+
+   Calling the admin (`set_policy`, `propose_admin`) needs a signature from that outside key: the account checks a secp256k1 ECDSA signature `r ‖ s` (64 bytes, low-s) over `sha256(outer hash)`, a raw
+   digest with no Ethereum message prefix (checked with bb.js's verifier, the primitive the account uses), and the transaction is paid by the admin's own Fee Juice (`bridge --to <admin address>`, then `claim`).
+   **The driver does not build or send such transactions yet** (`pnpm fpc set-policy` refuses the mainnet): until a session that prints the hash and reads the signature exists, a policy change on mainnet is
+   not possible with this repo's tools.
 
 ### Order and recomputing the address
 

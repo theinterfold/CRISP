@@ -30,6 +30,9 @@
     "maxFeePerL2Gas": "10300000000000",
     "maxFeePerDaGas": "1000000000",
     "maxPriorityFeePerL2Gas": "0",
-    "maxPriorityFeePerDaGas": "0"
+    "maxPriorityFeePerDaGas": "0",
+    "adminAccountClassId": "0x0befb87c9a492438440d2e9f749e7f9e23e4c2616a4a7ff7d710fd47b0c52d55",
+    "adminSignerAddress": "0x34655732dB9BBfA627021D18d786EfF7Bde211F7",
+    "adminSigningPublicKey": "0xf62cf7bf75522383c62510485da247ba465829979cade40299b2355ba6f56b155e8a67e51ee793fadf2c97b7f49e0faa8098e09444dedbde489b80438c7e78de"
   }
 }
