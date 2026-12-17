@@ -79,3 +79,13 @@ winner thank yellow` (override with `CRISP_E2E_MNEMONIC`), funded through `anvil
 `CRISP_E2E_VOTING_SECONDS` (3600), `CRISP_E2E_PUMP_MS` (8000), `CRISP_E2E_KEEPER_POLL_MS` (5000), `CRISP_E2E_DKG_TIMEOUT_S` (1200),
 `CRISP_E2E_MEMBERS_TIMEOUT_S` (1200, registration), `CRISP_E2E_ROOT_TIMEOUT_S` (1500), `CRISP_E2E_COMPUTE_TIMEOUT_S` (1800),
 `AZTEC_NODE_URL`, `L1_RPC_URL`, `CRISP_E2E_WORK`, `RUST_LOG`.
+
+## Token-weighted round on Sepolia + the Aztec testnet (`testnet:votes`)
+
+`src/testnet-votes.ts` drives a `CRISPAztecVotesProgram` round on public networks, one step per command (each can be rerun): `prep` (mint votes to
+the voters, self-delegate), `request <label>` (the creator's `Interfold.request`), `vote <e3Id>` (enroll, bind staging keys, build and cast every
+ballot; `ONLY_VOTERS=3` casts one voter, `VOTER_SERVER_URLS='{"3":"http://…"}'` stages a voter with another server of the same signer: the
+voter's leaf is then accepted on Aztec but never posted to Avail by the main server, which is how the withheld-ballot negative of the availability
+cover is run) and `status <e3Id>`. It reads a state file (`STATE`, addresses and the voters' throwaway keys) and `DEPLOYER_KEY` / `CREATOR_KEY`
+from the environment; Sepolia sends use a fixed 0.05 gwei price. The L1 side of the cover test (a real Halo2 verifier and the guest-avail receipt
+verifier on Sepolia) is `pnpm -C ../l1 deploy:testnet-avail-verifier`; The voting token is any ERC20Votes with an open mint: deploy `MockVotesToken` (`../l1/contracts/test`).

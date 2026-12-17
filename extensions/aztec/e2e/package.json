@@ -8,6 +8,7 @@
   "scripts": {
     "e2e": "tsx src/run.ts",
     "deploy:votes": "tsx src/deploy-votes.ts",
+    "testnet:votes": "tsx src/testnet-votes.ts",
     "typecheck": "tsc --noEmit",
     "fpc": "tsx src/fpc.ts",
     "fpc:local": "tsx src/fpc-local.ts",
