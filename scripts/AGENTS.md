@@ -28,6 +28,12 @@ the proof-aggregation modes that `lib/dev_config.sh` turns into environment.
   bumped files from an in-memory snapshot, not from git. Keep that restore, the registry wait, and
   the rule that `--resume` skips only versions npm already serves; do not add a second sequence
   beside [RELEASING.md](../RELEASING.md).
+- `repro-build.sh` is the only way to produce a guest executable that anyone may pin: its exe commit
+  hashes the absolute paths of the build, so `docker/openvm-build` fixes them. The compute guest's
+  path (`/home/ace/agent/v020-openvm/crisp`, user `ace`) is the one the live mainnet image was built at;
+  changing it changes the commit and breaks image `0xf810…`. A change to either guest's source, to
+  the root `Cargo.toml`, or to a pinned toolchain must leave `openvm-images.json` true; update a pin
+  only from the CI `openvm_repro` job's output, never from a local build.
 - `setup_testnet.sh` sources a root `.env` and sends real Sepolia transactions, so local runs and
   mock deploys say nothing about it.
 

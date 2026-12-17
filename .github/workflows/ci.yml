@@ -64,6 +64,7 @@ jobs:
       crisp_unit_extensions: ${{ steps.jobs.outputs.crisp_unit_extensions }}
       crisp_unit_aztec_sdk: ${{ steps.jobs.outputs.crisp_unit_aztec_sdk }}
       crisp_openvm_guest: ${{ steps.jobs.outputs.crisp_openvm_guest }}
+      openvm_repro: ${{ steps.jobs.outputs.openvm_repro }}
       build_runner_image: ${{ steps.jobs.outputs.build_runner_image }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -175,6 +176,20 @@ jobs:
               - 'scripts/openvm.sh'
               - '!**/*.md'
               - '!**/*.mdx'
+            # What the reproducible guest builds read: the sources of both guests and the container.
+            openvm_repro:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'guest/**'
+              - 'guest-avail/**'
+              - 'program/**'
+              - 'crates/avail-cover/**'
+              - 'docker/openvm-build/**'
+              - 'scripts/repro-build.sh'
+              - 'openvm-images.json'
+              - '!**/*.md'
+              - '!**/*.mdx'
             # The image build reads the CRISP Cargo workspace (crisp_rust) and these files.
             runner_image:
               - 'runner/Dockerfile'
@@ -207,6 +222,7 @@ jobs:
           CRISP_SDK_TESTS="${{ steps.filter.outputs.crisp_sdk_tests }}"
           CRISP_CONTRACTS="${{ steps.filter.outputs.crisp_contracts }}"
           CRISP_OPENVM="${{ steps.filter.outputs.crisp_openvm }}"
+          OPENVM_REPRO="${{ steps.filter.outputs.openvm_repro }}"
           INTERFOLD="${{ steps.filter.outputs.interfold }}"
           RUNNER_IMAGE="${{ steps.filter.outputs.runner_image }}"
           CI="${{ steps.filter.outputs.ci }}"
@@ -221,6 +237,7 @@ jobs:
           echo "crisp_unit_rust=$(any $FORCE $CRISP_RUST $INTERFOLD $CI)" >> $GITHUB_OUTPUT
           echo "crisp_unit_circuits=$(any $FORCE $CRISP_CIRCUITS $INTERFOLD $CI)" >> $GITHUB_OUTPUT
           echo "crisp_openvm_guest=$(any $FORCE $CRISP_OPENVM $INTERFOLD $CI)" >> $GITHUB_OUTPUT
+          echo "openvm_repro=$(any $FORCE $OPENVM_REPRO $INTERFOLD $CI)" >> $GITHUB_OUTPUT
           echo "build_runner_image=$(any $FORCE $CRISP_RUST $RUNNER_IMAGE $CI)" >> $GITHUB_OUTPUT
           # The SDK proves with the circuits, and the contract tests use the built SDK.
           CRISP_UNIT_SDK=$(any $FORCE $CRISP_SDK $CRISP_SDK_TESTS $CRISP_CIRCUITS $INTERFOLD $CI $TOOLING)
@@ -477,6 +494,51 @@ jobs:
       # wherever the aggregation keys of `cargo openvm setup` exist (this runner has none).
       - name: Run the availability guest against the native journal
         run: bash scripts/openvm.sh guest-avail-parity "$RUNNER_TEMP/avail-cover-fixture"
+
+  # Builds each guest twice, on two runners from cold caches, in the pinned container of
+  # docker/openvm-build, and asserts that the builds are byte-identical and equal the pins of
+  # openvm-images.json (the live image for the compute guest). The artifacts carry the
+  # provenance manifests.
+  openvm_repro_build:
+    needs: [detect_changes]
+    if: needs.detect_changes.outputs.openvm_repro == 'true'
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: [guest, guest-avail]
+        build: [1, 2]
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Build the guest in the container
+        run: bash scripts/repro-build.sh build ${{ matrix.guest }} "$RUNNER_TEMP/repro"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: repro-${{ matrix.guest }}-${{ matrix.build }}
+          path: ${{ runner.temp }}/repro
+          if-no-files-found: error
+
+  openvm_repro:
+    needs: [openvm_repro_build]
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: [guest, guest-avail]
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: repro-${{ matrix.guest }}-*
+          path: ${{ runner.temp }}/repro
+      - name: Compare the two builds and the pin
+        run: |
+          bash scripts/repro-build.sh compare "$RUNNER_TEMP/repro/repro-${{ matrix.guest }}-1" "$RUNNER_TEMP/repro/repro-${{ matrix.guest }}-2" ${{ matrix.guest }}
+          bash scripts/repro-build.sh pin "$RUNNER_TEMP/repro/repro-${{ matrix.guest }}-1" ${{ matrix.guest }}
+          bash scripts/repro-build.sh check "$RUNNER_TEMP/repro/repro-${{ matrix.guest }}-1" ${{ matrix.guest }}
 
   # Builds CRISP's program runner image (e3-support) and smoke-tests it. Pushes on main.
   build_runner_image:
