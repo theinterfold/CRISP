@@ -75,6 +75,23 @@ pub struct Config {
     /// Avail signer URI.
     #[serde(default)]
     pub avail_seed: Option<String>,
+    /// Further Avail signer URIs, comma-separated. Each is its own funded account, so inputs are
+    /// posted in parallel instead of one at a time through finality. `AVAIL_SEED` stays valid and
+    /// is the first signer when both are set.
+    #[serde(default)]
+    pub avail_seeds: Option<String>,
+    /// With a remote program, the server holds the computation of a round until every accepted
+    /// input is posted to Avail. When the time left to the compute deadline no longer covers
+    /// `AVAIL_PROOF_LEAD_SECONDS` plus `AVAIL_GATE_COMPUTE_MARGIN_SECONDS`, it raises an error
+    /// alert and, with this set, stops holding. Off by default: a program that refuses a tally
+    /// without every post (the L1 check) loses the round either way, and releasing only makes sense
+    /// for one that does not.
+    #[serde(default)]
+    pub avail_gate_release_at_deadline: bool,
+    /// What the computation needs after the posts, on top of `AVAIL_PROOF_LEAD_SECONDS`: the FHE
+    /// sum and the proof. Default 7200.
+    #[serde(default)]
+    pub avail_gate_compute_margin_seconds: Option<u64>,
     /// Maximum bytes the service accepts for unfinished availability jobs.
     #[serde(default = "default_da_pending_bytes")]
     pub data_availability_max_pending_bytes: u64,
@@ -410,6 +427,28 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    /// The Avail signer URIs: `AVAIL_SEED` first, then each of `AVAIL_SEEDS` that differs.
+    pub fn avail_signer_seeds(&self) -> Vec<String> {
+        let mut seeds: Vec<String> = Vec::new();
+        for seed in self
+            .avail_seed
+            .iter()
+            .map(String::as_str)
+            .chain(self.avail_seeds.iter().flat_map(|list| list.split(',')))
+        {
+            let seed = seed.trim();
+            if !seed.is_empty() && !seeds.iter().any(|held| held == seed) {
+                seeds.push(seed.to_owned());
+            }
+        }
+        seeds
+    }
+
+    /// `AVAIL_GATE_COMPUTE_MARGIN_SECONDS`, or two hours.
+    pub fn avail_gate_compute_margin(&self) -> u64 {
+        self.avail_gate_compute_margin_seconds.unwrap_or(7_200)
     }
 
     /// `AVAIL_PROOF_LEAD_SECONDS`, or the Avail finalization window when it is unset.
@@ -959,6 +998,17 @@ mod tests {
         assert_eq!(config.cron_api_key, None);
         assert_eq!(config.voting_start_buffer_seconds, 120);
         assert_eq!(config.relay_max_inputs_per_slot, 3);
+    }
+
+    #[test]
+    fn avail_signers_keep_the_single_seed_first_and_skip_repeats() {
+        let seeds = |value: serde_json::Value| config_with(value).avail_signer_seeds();
+        assert_eq!(seeds(serde_json::json!({})), Vec::<String>::new());
+        assert_eq!(seeds(serde_json::json!({"avail_seed": "//A"})), ["//A"]);
+        assert_eq!(
+            seeds(serde_json::json!({"avail_seed": "//A", "avail_seeds": " //B, //A,,//C "})),
+            ["//A", "//B", "//C"]
+        );
     }
 
     fn config_with(program: serde_json::Value) -> Config {

@@ -9,7 +9,9 @@
 
 use super::*;
 use alloy_primitives::B256;
-use crisp_remote_input::{readiness, Readiness, RemoteInput, RemoteInputSource};
+use crisp_remote_input::{
+    readiness, CensusRootPage, InputPage, Readiness, RemoteInput, RemoteInputSource,
+};
 use e3_compute_provider::{ComputeInput, FHEInputs, PublishedData};
 use e3_user_program::policy::crisp;
 use fhe::bfv::BfvParameters;
@@ -20,6 +22,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// A failed computation is retried no sooner than this. The L1 path retries at fixed offsets from
 /// its deadline, and a remote round has none.
 const COMPUTE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A recovery of an accepted input's bytes from Avail is tried no sooner than this after the last.
+const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 
 /// How often the Interfold stage of a round is read.
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(60);
@@ -188,6 +193,7 @@ pub(super) async fn handle_e3_requested<S: DataStore>(
 pub(super) async fn handle_input_root_submitted<S: DataStore>(
     event: InputRootSubmitted,
     ctx: Arc<IndexerContext<S, ReadWrite>>,
+    availability: Arc<AvailabilityService>,
 ) -> eyre::Result<()> {
     let e3_id = event.e3Id.to_string();
     let num_inputs = u64::try_from(event.numInputs).map_err(|_| {
@@ -210,7 +216,7 @@ pub(super) async fn handle_input_root_submitted<S: DataStore>(
         },
     )
     .await?;
-    compute_if_ready(&e3_id, store).await
+    compute_if_ready(&e3_id, store, &availability).await
 }
 
 async fn record_input_root<S: DataStore>(
@@ -344,7 +350,14 @@ async fn verify_input_root(
 ///
 /// The L1 contract is the authority on the count, as in the deadline pass: starting short would
 /// tally a subset and derive a root the contract rejects.
-async fn compute_if_ready<S: DataStore>(e3_id: &str, store: SharedStore<S>) -> eyre::Result<()> {
+///
+/// A round is also held until every accepted input is posted to Avail: the result of a tally over
+/// a ciphertext that Avail does not hold cannot be checked by anyone else. The poll retries it.
+async fn compute_if_ready<S: DataStore>(
+    e3_id: &str,
+    store: SharedStore<S>,
+    availability: &AvailabilityService,
+) -> eyre::Result<()> {
     let root = submitted_root(&store, e3_id).await?;
     let mut repo = CrispE3Repository::new(store, e3_id);
     let Some(round) = repo.try_get_crisp().await? else {
@@ -356,8 +369,16 @@ async fn compute_if_ready<S: DataStore>(e3_id: &str, store: SharedStore<S>) -> e
     {
         return Ok(());
     }
-    let snapshot = repo.get_input_snapshot().await?;
     let root = root.expect("a gate that passes has a root");
+    let unposted = availability
+        .unposted_inputs(e3_id_to_u256(e3_id).map_err(report)?, root.num_inputs)
+        .map_err(report)?;
+    let e3_value = e3_id_to_u256(e3_id).map_err(report)?;
+    if unposted > 0 && !availability.gate_released(e3_value) {
+        info!("[e3_id={e3_id}] Holding the computation: {unposted} accepted input(s) are not on Avail yet");
+        return Ok(());
+    }
+    let snapshot = repo.get_input_snapshot().await?;
     if compute_gate(Some(&root), &round.status, snapshot.ciphertexts.len())? == ComputeGate::NotYet
     {
         return Ok(());
@@ -465,12 +486,95 @@ where
     }
 }
 
+/// A source that keeps the leaf preimage of every proven input it returns, so that the posting and
+/// the availability proof know the round's inputs whatever the ingest could store.
+struct RecordingSource<'a> {
+    inner: &'a dyn RemoteInputSource,
+    availability: &'a AvailabilityService,
+}
+
+#[async_trait::async_trait]
+impl RemoteInputSource for RecordingSource<'_> {
+    async fn fetch_inputs(&self, e3_id: U256, after: Option<&str>) -> eyre::Result<InputPage> {
+        let page = self.inner.fetch_inputs(e3_id, after).await?;
+        for input in &page.inputs {
+            self.availability
+                .record_remote_leaf(input)
+                .map_err(report)?;
+        }
+        // Every proven log before this position is a leaf record now.
+        // An empty page scanned nothing new, so the position it resumed from still holds.
+        if let Some(scanned_to) = page.scanned_to.as_deref().or(after) {
+            self.availability.note_proven_scan(e3_id, scanned_to);
+        }
+        Ok(page)
+    }
+
+    async fn fetch_unproven_inputs(
+        &self,
+        e3_id: U256,
+        after: Option<&str>,
+    ) -> eyre::Result<InputPage> {
+        self.inner.fetch_unproven_inputs(e3_id, after).await
+    }
+
+    async fn census_roots(
+        &self,
+        e3_id: U256,
+        after: Option<&str>,
+        proven_only: bool,
+    ) -> eyre::Result<CensusRootPage> {
+        self.inner.census_roots(e3_id, after, proven_only).await
+    }
+
+    async fn latest_timestamp(&self) -> eyre::Result<u64> {
+        self.inner.latest_timestamp().await
+    }
+}
+
+/// Record the leaves of inputs this server ingested before it recorded them. The ingest does not
+/// read an input again once it stored it, so a round that was in flight at the upgrade would
+/// otherwise have fewer leaf records than inputs and be held by the posting gate for good.
+async fn backfill_leaves<S: DataStore>(
+    e3_id: &str,
+    store: SharedStore<S>,
+    availability: &AvailabilityService,
+) -> eyre::Result<()> {
+    // Only a backend that posts has a gate to feed: read nothing for the others.
+    if !availability.posts_inputs_to_avail() {
+        return Ok(());
+    }
+    let e3_value = e3_id_to_u256(e3_id).map_err(report)?;
+    let repo = CrispE3Repository::new(store, e3_id);
+    let Some(round) = repo.try_get_crisp().await? else {
+        return Ok(());
+    };
+    if !availability
+        .leaves_lag(e3_value, round.input_commitments.len())
+        .map_err(report)?
+    {
+        return Ok(());
+    }
+    let snapshot = repo.get_input_snapshot().await?;
+    let added = availability
+        .backfill_remote_leaves(e3_value, &snapshot)
+        .map_err(report)?;
+    info!("[e3_id={e3_id}] Recorded {added} input leaf(s) ingested before the posting records existed");
+    Ok(())
+}
+
 async fn ingest_round<S: DataStore>(
     e3_id: &str,
     store: SharedStore<S>,
     availability: &AvailabilityService,
     source: &dyn RemoteInputSource,
 ) -> eyre::Result<Ingested> {
+    let source = RecordingSource {
+        inner: source,
+        availability,
+    };
+    let source = &source;
+    backfill_leaves(e3_id, store.clone(), availability).await?;
     let e3_value = e3_id_to_u256(e3_id).map_err(report)?;
     let e3 = CrispE3Repository::new(store.clone(), e3_id)
         .get_e3()
@@ -534,6 +638,7 @@ pub(super) async fn run_ingest<S: DataStore>(
     let mut last_compute = HashMap::<String, Instant>::new();
     let mut reported_missing = HashMap::<String, (u64, B256)>::new();
     let mut last_liveness = HashMap::<String, Instant>::new();
+    let mut recovery_tried = HashMap::<String, Instant>::new();
     let mut release_clock = ReleaseClock::default();
     let interfold =
         InterfoldContractFactory::create_read(&CONFIG.http_rpc_url, &CONFIG.interfold_address)
@@ -578,7 +683,13 @@ pub(super) async fn run_ingest<S: DataStore>(
                         done.insert(e3_id);
                         continue;
                     }
-                    Ok(false) => {}
+                    Ok(false) => {
+                        if let Err(error) =
+                            watch_posting_gate(&interfold, &store, &availability, &e3_id).await
+                        {
+                            warn!("[e3_id={e3_id}] Could not judge the posting gate: {error:#}");
+                        }
+                    }
                     Err(error) => {
                         warn!("[e3_id={e3_id}] Could not read the round stage: {error:#}")
                     }
@@ -588,6 +699,17 @@ pub(super) async fn run_ingest<S: DataStore>(
                 continue;
             }
 
+            let Ok(e3_value) = e3_id_to_u256(&e3_id) else {
+                continue;
+            };
+            if !availability.is_remote_round_tracked(e3_value) {
+                // Rounds are posted for in order of their input deadline.
+                let deadline = match CrispE3Repository::new(store.clone(), &e3_id).get_e3().await {
+                    Ok(e3) => e3.input_window[1],
+                    Err(_) => u64::MAX,
+                };
+                availability.track_remote_round(e3_value, deadline);
+            }
             match ingest_round(&e3_id, store.clone(), &availability, source.as_ref()).await {
                 Ok(Ingested {
                     stored,
@@ -613,16 +735,40 @@ pub(super) async fn run_ingest<S: DataStore>(
                         release_expired(&e3_id, clock, &availability);
                     }
                     match missing {
-                        Some(missing) if reported_missing.get(&e3_id) != Some(&missing) => {
-                            warn!(
-                                "[e3_id={e3_id}] Remote input {} (ciphertext {}) was accepted \
-                                 without bytes staged on this server; the round cannot be \
-                                 computed until they are staged",
-                                missing.0, missing.1
-                            );
-                            reported_missing.insert(e3_id.clone(), missing);
+                        Some(missing) => {
+                            // A post this server paid for can bring the bytes back from Avail. The
+                            // read is bounded and tried every few minutes, not on every poll.
+                            let mut recovered = false;
+                            if recovery_tried
+                                .get(&e3_id)
+                                .is_none_or(|at| at.elapsed() >= RECOVERY_RETRY_INTERVAL)
+                            {
+                                recovery_tried.insert(e3_id.clone(), Instant::now());
+                                match availability.recover_staged_input(e3_value, missing.1).await {
+                                    Ok(true) => {
+                                        recovered = true;
+                                        info!(
+                                            "[e3_id={e3_id}] Recovered input {} (ciphertext {}) from Avail",
+                                            missing.0, missing.1
+                                        );
+                                    }
+                                    Ok(false) => {}
+                                    Err(error) => warn!(
+                                        "[e3_id={e3_id}] Could not recover input {} (ciphertext {}) from Avail: {error:#}",
+                                        missing.0, missing.1
+                                    ),
+                                }
+                            }
+                            if !recovered && reported_missing.get(&e3_id) != Some(&missing) {
+                                warn!(
+                                    "[e3_id={e3_id}] Remote input {} (ciphertext {}) was accepted \
+                                     without bytes staged on this server; the round cannot be \
+                                     computed until they are staged",
+                                    missing.0, missing.1
+                                );
+                                reported_missing.insert(e3_id.clone(), missing);
+                            }
                         }
-                        Some(_) => {}
                         None => {
                             reported_missing.remove(&e3_id);
                         }
@@ -640,7 +786,7 @@ pub(super) async fn run_ingest<S: DataStore>(
             {
                 continue;
             }
-            if let Err(error) = compute_if_ready(&e3_id, store.clone()).await {
+            if let Err(error) = compute_if_ready(&e3_id, store.clone(), &availability).await {
                 error!("[e3_id={e3_id}] Could not compute the round: {error:#}");
                 last_compute.insert(e3_id, Instant::now());
             }
@@ -649,11 +795,41 @@ pub(super) async fn run_ingest<S: DataStore>(
     }
 }
 
+/// Raise the alert of a round that the posting gate holds too long: read how much time is left to
+/// its compute deadline and let the gate judge it (`assess_gate`).
+async fn watch_posting_gate<S: DataStore>(
+    interfold: &InterfoldContract<ReadOnly>,
+    store: &SharedStore<S>,
+    availability: &AvailabilityService,
+    e3_id: &str,
+) -> eyre::Result<()> {
+    let Some(root) = submitted_root(store, e3_id).await? else {
+        return Ok(());
+    };
+    let e3_value = e3_id_to_u256(e3_id).map_err(report)?;
+    let unposted = availability
+        .unposted_inputs(e3_value, root.num_inputs)
+        .map_err(report)?;
+    if unposted == 0 {
+        return Ok(());
+    }
+    let deadlines = within(READ_TIMEOUT, interfold.get_deadlines(e3_value)).await?;
+    let compute_deadline = deadlines.computeDeadline.saturating_to::<u64>();
+    if compute_deadline == 0 {
+        return Ok(());
+    }
+    let now = rpc::latest_timestamp(rpc::provider().await?).await?;
+    availability.assess_gate(e3_value, unposted, compute_deadline.saturating_sub(now));
+    Ok(())
+}
+
 /// The staged bytes of a finished round are no longer needed.
 fn release_staged(e3_id: &str, availability: &AvailabilityService) {
     let Ok(e3_value) = e3_id_to_u256(e3_id) else {
         return;
     };
+    // The round has its output or can no longer get one, so nothing is left to post.
+    availability.untrack_remote_round(e3_value);
     match availability.release_remote_objects(e3_value) {
         Ok(0) => {}
         Ok(released) => info!("[e3_id={e3_id}] Released {released} staged input(s)"),

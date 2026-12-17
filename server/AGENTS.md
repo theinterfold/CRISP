@@ -20,7 +20,7 @@ procedure, and `.env.example` is the configuration reference that CI copies for 
   `packages/crisp-contracts/deployed_contracts.json`.
 - `PRIVATE_KEY` signs every server transaction (`setMerkleRoot`, relayed inputs, finalization, and
   the fee-token `approve` before each round request) and must be the `INPUT_AVAILABILITY_SIGNER`
-  stored in `CRISPProgram`. `AVAIL_SEED`, `CRON_API_KEY`, and `ETHERSCAN_API_KEY` are secrets; the
+  stored in `CRISPProgram`. `AVAIL_SEED`, `AVAIL_SEEDS`, `CRON_API_KEY`, and `ETHERSCAN_API_KEY` are secrets; the
   key in `.env.example` is only the local Anvil account. Keep secrets out of logs, the browser, and
   committed files. The cron client and `POST /rounds/request` fail closed without a key, and an
   empty `INDEX_CONTRACTS` denies every `/chain/*` read on purpose.
