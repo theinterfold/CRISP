@@ -12,7 +12,7 @@ governance host (`ubuntu@34.192.43.255`) beside CRISP governance, under separate
 | Log filter | `bin/crisp-signal-redact` | Wraps both services: replaces provider URLs and keys in their output. |
 | Firewall | `systemd/crisp-signal-firewall.service`, `firewall.nft` | Keeps the service uids away from the instance metadata service. |
 | Env | `env/*.env.example` | Non-secret settings for `/etc/crisp-signal/{server,keeper,monitor}.env`, with `PLACEHOLDER_*` for what a deployment fills. |
-| Proxy | `caddy/crisp-signal-api.caddy` | `poll-api.theinterfold.com` to the server; CORS is the server's; no access log. |
+| Proxy | `caddy/crisp-signal-api.caddy` | `poll-api.theinterfold.com` to the server, public routes only (`/chain/*`, `/voting/remote-input*`, `/availability/*`; everything else 404, `/state/add-result` included); 2 MB body cap; CORS is the server's; no access log. |
 | Tunnel | `ssh/crisp-signal-tunnel.authorized_keys.example` | The prover machine's restricted SSH key. |
 | Checks | `bin/crisp-signal-monitor`, `systemd/crisp-signal-monitor.*` | Every five minutes. |
 
@@ -55,8 +55,7 @@ prints names, never values, and refuses to run a unit whose static env file stil
 **Where a secret can be read.** In the unit's tmpfs file (root, 0600) and in the environment of the process that uses it, which only
 its own uid and root can read. The server is not a container, so nothing is written under `/var/lib/docker` (a container would keep every
 `--env-file` value in `config.v2.json`, readable by the docker group and copied into volume snapshots). The loader runs as root in
-`ExecStartPre` and is the only user of the IMDS; the firewall unit closes it to the uids of the server and monitor (10420), the keeper
-(10421) and the tunnel (10422), so a compromised service cannot ask SSM for the other services' parameters. Limits of that
+`ExecStartPre` and is the only user of the IMDS; the firewall unit closes it to every uid but root and ubuntu, so a compromised service cannot ask SSM for the other services' parameters. Limits of that
 separation: the wallet is one key, so the **keeper's uid holds the key that signs input attestations** (and pays the server's L1 transactions
 too), and the **monitor shares uid 10420 with the server**, so it could read the server's environment (it is our code and reads nothing
 but public data; it gets only the Aztec node URL and the webhook from SSM). Output of the services and of the monitor passes through
@@ -120,12 +119,15 @@ The compiled Aztec contracts that the SDK inlines (`extensions/aztec/contracts/t
 
 ## Firewall
 
-`firewall.nft` is its own table (`inet crisp_signal`) with one chain that rejects traffic from uids 10420 and 10421 to
-`169.254.169.254` (and the IPv6 address of the IMDS). It never touches Docker's or any other table, so it is safe beside governance.
-`crisp-signal-firewall.service` loads it at boot, before the network is up and before the services, and the services `Require=` it: they do not start
-without it. Check with `sudo nft list table inet crisp_signal` and `sudo -u crisp-signal curl -m3 http://169.254.169.254/` (must fail).
-Add a service uid to the set if one is added; the monitor probes the address as uid 10420 and goes CRIT if the connection succeeds, which
-catches a flushed ruleset (the unit would still read active).
+`firewall.nft` is its own table (`inet crisp_signal`) with one chain that rejects traffic to `169.254.169.254` (and the IPv6 address of the
+IMDS) from **every uid except root and ubuntu (1000)**: default deny, so the Signal services, the tunnel user, `caddy` and any service
+added later cannot ask the instance profile for the parameters of the others. Root is the secrets loader, cloud-init and the SSM agent;
+ubuntu is the operator and governance. It never touches Docker's or any other table, so it is safe beside governance. Traffic that
+no local socket owns (a container's, forwarded by the host) is not matched: lower the instance's metadata hop limit to 1 to close that
+path. `crisp-signal-firewall.service` loads it at boot, before the network is up and before the services, and the services `Require=` it:
+they do not start without it. Check with `sudo nft list table inet crisp_signal` and `sudo -u crisp-signal curl -m3
+http://169.254.169.254/` (must fail). A service that must use the IMDS is added to the set in `firewall.nft`. The monitor probes the address
+as uid 10420 and goes CRIT if the connection succeeds, which catches a flushed ruleset (the unit would still read active).
 
 ## Program server
 
@@ -143,10 +145,13 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -i <key> \
   -R 127.0.0.1:13251:127.0.0.1:13151 -L 127.0.0.1:4400:127.0.0.1:4400 crisp-signal-tunnel@<host>
 ```
 
-Keep it up with `autossh` or a systemd unit on the prover machine. If the program server has a stable HTTPS address instead, set
-`PROGRAM_SERVER_URL` to it and `INTERFOLD_SERVER_URL` to `https://poll-api.theinterfold.com` (the callback URL the server sends is
-`INTERFOLD_SERVER_URL/state/add-result`; the handler verifies the proof on L1, so it needs no other caller identity). The availability
-cover is proved on the same machine (`scripts/prove-cover.sh <server URL> <e3-id>`); the server proves nothing itself (no `COVER_PROVER_*`).
+Keep it up with `autossh` or a systemd unit on the prover machine. The public site does not proxy `/state/add-result`: the callback URL the
+server sends is `INTERFOLD_SERVER_URL/state/add-result`, so it must reach the server by the tunnel (`INTERFOLD_SERVER_URL` stays
+`http://127.0.0.1:4400`). A program server on a stable HTTPS address instead would need the route opened again, with a reason: the
+handler verifies the proof on L1 and needs no caller identity, but from the internet it is also a way to write 4 MiB of text into the
+server's log. The availability cover is proved on the prover machine (`scripts/prove-cover.sh <server URL> <e3-id>`, with the public
+`https://poll-api.theinterfold.com` or the tunnel's `http://127.0.0.1:4400`; `/availability/*` is public); the server proves nothing itself
+(no `COVER_PROVER_*`).
 
 ## Sizing
 
@@ -181,17 +186,29 @@ cover is proved on the same machine (`scripts/prove-cover.sh <server URL> <e3-id
 
 ## Checks and alerts
 
-`crisp-signal-monitor` prints one line per check (`OK|WARN|CRIT name detail`) to the journal and exits 0, 1 or 2. It covers both units
-(active; a restart since the last run is a WARN), `GET /voting/remote-input/config` (CRIT when the unit is active and the route does
-not answer), the Avail posting account, the ETH and AZTEC of the L1 wallet, the Fee Juice of the
-keeper's account and of `CrispFpc`, and the disk. Thresholds are in `env/monitor.env.example`. Fee Juice is read from the Aztec node
-with the SDK's own `getFeeJuiceBalance` (`bin/fee-juice-balance.mjs`). The monitor runs as `crisp-signal` and starts working while
-`FPC_ADDRESS` is still a placeholder (reported as a WARN).
+`crisp-signal-monitor` prints one line per check (`OK|WARN|CRIT name detail`) to the journal and exits 0, 1 or 2. It covers:
+
+- both units (active; a restart since the last run is a WARN), `GET /voting/remote-input/config` (CRIT when the unit is active and the
+  route does not answer), the Avail posting account, the ETH and AZTEC of the L1 wallet, the Fee Juice of the keeper's account and of
+  `CrispFpc` (`bin/fee-juice-balance.mjs`), the disk, and that the metadata service is closed to its own uid;
+- **the server's alert lines**, forwarded from its journal: a line whose message starts `ALERT` or `PAGE`, or holds `FATAL` or a spent fee
+  budget (the server marks no log level, so the format is a pattern, `ALERT_LINE_PATTERN`). `PAGE` and `FATAL` are CRIT, the rest WARN; a line
+  repeats at most every six hours; a line the webhook did not take is found again on the next run;
+- **the Avail bridge**: `bridge.vectorx()` is the pinned address, VectorX is not frozen, neither proxy's EIP-1967 implementation changed from
+  its pin (a new one can change the proof format), and VectorX is not far behind Avail's finalized head (warn past 540 blocks, 3 h, the
+  `AVAIL_PROOF_LEAD_SECONDS`);
+- **Aztec proving**: the blocks between the proposed and the proven tip (`node_getChainTips`), because unproven epochs are pruned and the
+  server reads proven blocks only;
+- **the cover of each recent round**, from the server's own routes (`POST /state/all`, `GET /availability/cover/<id>`): `halted` is CRIT, and
+  `awaiting_seal` escalates with the time it has waited (6 h WARN, 24 h CRIT: the prover machine must run `scripts/prove-cover.sh`).
+
+Thresholds and pins are in `env/monitor.env.example`. Not covered: the format canary, the cover's range count and the posting queue depth (the
+server logs the range count as `PAGE`/alert lines, which are forwarded), the VRF subscription, the ciphernodes, snapshot age. The monitor runs as
+`crisp-signal`, in the `systemd-journal` group, and starts working while `FPC_ADDRESS` is still a placeholder (reported as a WARN).
 
 Alerts: with a webhook in SSM (`alert-webhook-url`, Slack or Discord incoming webhook; the body carries both `text` and `content`) the
 monitor posts every change of level and repeats a standing alert every six hours. The host cannot report its own death: add an external
-probe on `https://poll-api.theinterfold.com/voting/remote-input/config`. Not covered: Aztec proven-block lag, VRF subscription,
-ciphernodes, snapshot age; the server logs its own alerts (`ALERT`, `FATAL`, `Fee ticket budget spent`) to the journal.
+probe on `https://poll-api.theinterfold.com/voting/remote-input/config`.
 
 ## Backup
 

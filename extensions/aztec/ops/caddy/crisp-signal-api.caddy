@@ -2,6 +2,13 @@
 # line `import /etc/caddy/crisp-signal-api.caddy` to the Caddyfile (back it up first), `caddy validate`, then `systemctl reload
 # caddy`. The DNS record must exist first, or the certificate request fails.
 #
+# - Public routes are an allow-list: what the web app and the prover machine use (`/chain/*` read-only RPC, `/voting/remote-input*`
+#   staging and fee tickets, `/availability/*` cover input and seal, objects, coordinates). Everything else answers 404 here, whether or
+#   not the server has it: `/state/add-result` (the prover reaches it through the SSH tunnel on loopback; from the internet it is only a
+#   way to write 4 MiB of caller text into the server's log), `/rounds/*`, `/voting/broadcast` and the other CRISP-on-L1 routes, which an
+#   Aztec instance refuses or has no use for. To open a route, add its prefix to `@public` and say why in the README.
+# - Bodies over 2 MB are refused before the server buffers them: the largest honest request is a secure-8192 staging submission of
+#   about 0.76 MiB (the server's own cap is 4 MiB), a cover seal is at most 16 KiB.
 # - CORS: the server answers it (any origin, as the web app on poll.theinterfold.com needs), so the proxy adds nothing and
 #   passes the headers through untouched, preflights included.
 # - Access log: discarded, so no address, path or header of a voter's request is written.
@@ -18,8 +25,20 @@ poll-api.theinterfold.com {
 		output discard
 	}
 
-	reverse_proxy 127.0.0.1:4400 {
-		header_up -Forwarded
-		header_up -X-Real-IP
+	request_body {
+		max_size 2MB
+	}
+
+	@public path /chain/* /voting/remote-input /voting/remote-input/* /availability/*
+
+	handle @public {
+		reverse_proxy 127.0.0.1:4400 {
+			header_up -Forwarded
+			header_up -X-Real-IP
+		}
+	}
+
+	handle {
+		respond "Not found" 404
 	}
 }

@@ -1,15 +1,22 @@
-# The uids of crisp-signal (server, monitor), crisp-signal-keeper and crisp-signal-tunnel (a forward is already limited by
-# permitopen; this makes the metadata service unreachable for it regardless). The server runs as a plain process under systemd,
-# so its sockets carry its uid; so does anything it spawns (bb). The monitor probes the address as uid 10420 and goes CRIT if it
-# connects.
+# Default deny: only root (uid 0) and the operator account (ubuntu, uid 1000, which also runs CRISP governance) may reach the EC2
+# metadata service (IMDS). It serves the instance profile, which reads every /crisp-signal/mainnet/* parameter, so any other uid
+# (the Signal services, the tunnel, caddy, a service installed next year) is refused. root is the secrets loader, cloud-init and the
+# SSM agent. Raise the allowance deliberately: a service that must use the IMDS (ec2-instance-connect's AuthorizedKeysCommand runs as
+# uid 109 when EC2 Instance Connect is configured) is added to the set, not exempted by name here.
+#
+# `meta skuid` is the owner of the socket, so the rule covers the server (a plain process under systemd) and anything it spawns (bb).
+# A packet with no owning socket (kernel replies, forwarded container traffic) never matches: containers on this host are not covered
+# here; lowering the instance's metadata hop limit to 1 (`aws ec2 modify-instance-metadata-options --http-put-response-hop-limit 1`)
+# closes that path for them. The monitor probes the address as uid 10420 and goes CRIT if it connects.
+#
 # Re-loading replaces the table: `table` creates it if absent so that `delete table` always has something to delete.
 table inet crisp_signal
 delete table inet crisp_signal
 table inet crisp_signal {
 	chain output {
 		type filter hook output priority filter; policy accept;
-		meta skuid { 10420, 10421, 10422 } ip daddr 169.254.169.254 meta l4proto tcp reject with tcp reset
-		meta skuid { 10420, 10421, 10422 } ip daddr 169.254.169.254 drop
-		meta skuid { 10420, 10421, 10422 } ip6 daddr fd00:ec2::254 drop
+		meta skuid != { 0, 1000 } ip daddr 169.254.169.254 meta l4proto tcp reject with tcp reset
+		meta skuid != { 0, 1000 } ip daddr 169.254.169.254 drop
+		meta skuid != { 0, 1000 } ip6 daddr fd00:ec2::254 drop
 	}
 }

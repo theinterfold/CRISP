@@ -59,9 +59,9 @@ class EnvTemplates(unittest.TestCase):
 
     def test_the_unit_redacts_every_variable_the_loader_renders(self):
         secrets = load("crisp-signal-secrets")
-        for profile in ("server", "keeper"):
+        for profile in ("server", "keeper", "monitor"):
             redacted = re.search(r"REDACT_ENV=(\S+)", (OPS / f"systemd/crisp-signal-{profile}.service").read_text()).group(1).split(",")
-            self.assertEqual(set(secrets.PROFILES[profile].values()) - set(redacted), set(), profile)
+            self.assertEqual(set(secrets.PROFILES[profile].values()), set(redacted), profile)
 
 
 class Units(unittest.TestCase):
@@ -79,19 +79,29 @@ class Units(unittest.TestCase):
             self.assertIn("Requires=crisp-signal-firewall.service", text, name)
             self.assertIn("After=network-online.target crisp-signal-firewall.service", text, name)
 
-    def test_the_firewall_covers_the_uids_that_the_install_steps_create(self):
-        rules, readme = (OPS / "firewall.nft").read_text(), (OPS / "README.md").read_text()
-        self.assertIn("crisp-signal:10420 crisp-signal-keeper:10421 crisp-signal-tunnel:10422", readme)
-        # The service uids, and the tunnel's: it reaches the metadata service otherwise.
-        self.assertRegex(rules, r"skuid \{ 10420, 10421, 10422 \} ip daddr 169\.254\.169\.254")
+    def test_the_firewall_denies_the_metadata_service_to_every_uid_but_root_and_the_operator(self):
+        rules = (OPS / "firewall.nft").read_text()
+        for family in ("ip daddr 169.254.169.254 meta l4proto tcp reject", "ip daddr 169.254.169.254 drop", "ip6 daddr fd00:ec2::254 drop"):
+            self.assertRegex(rules, rf"meta skuid != \{{ 0, 1000 \}} {re.escape(family)}")
+        self.assertNotRegex(rules, r"skuid \{ 10")  # an allow-list of service uids would leave the next uid open
 
     def test_the_readme_pins_the_image_by_digest(self):
         self.assertRegex((OPS / "README.md").read_text(), r"crisp-server@sha256:[0-9a-f]{64}")
+
+    def test_the_caddy_site_is_an_allow_list_without_the_internal_routes(self):
+        site = (OPS / "caddy/crisp-signal-api.caddy").read_text()
+        public = re.search(r"@public path ([^\n]+)", site).group(1).split()
+        self.assertEqual(public, ["/chain/*", "/voting/remote-input", "/voting/remote-input/*", "/availability/*"])
+        self.assertRegex(site, r"handle \{\s+respond \"Not found\" 404")
+        # The proxy block sits inside the allow-list match, so no other path reaches the server.
+        self.assertLess(site.index("handle @public"), site.index("reverse_proxy"))
+        self.assertLess(site.index("reverse_proxy"), site.index('respond "Not found"'))
 
     def test_the_caddy_site_removes_the_headers_the_server_trusts_over_x_forwarded_for(self):
         site = (OPS / "caddy/crisp-signal-api.caddy").read_text()
         self.assertIn("header_up -Forwarded", site)
         self.assertIn("output discard", site)
+        self.assertIn("max_size 2MB", site)
 
 
 class SecretsLoader(unittest.TestCase):
@@ -180,28 +190,189 @@ class Monitor(unittest.TestCase):
         self.assertEqual([level for level, _, _ in report.results], ["OK", "WARN", "CRIT"])
 
 
+class MonitorChecks(unittest.TestCase):
+    monitor = load("crisp-signal-monitor")
+
+    def patched(self, **replacements):
+        originals = {name: getattr(self.monitor, name) for name in replacements}
+        for name, value in replacements.items():
+            setattr(self.monitor, name, value)
+        self.addCleanup(lambda: [setattr(self.monitor, name, value) for name, value in originals.items()])
+
+    def fake_journalctl(self, output, status=0):
+        directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(directory))
+        script = directory / "journalctl"
+        script.write_text("#!/bin/sh\ncat <<'EOF'\n" + output + "\nEOF\nexit " + str(status) + "\n")
+        script.chmod(0o755)
+        original = self.monitor.os.environ.get("PATH", "")
+        self.monitor.os.environ["PATH"] = f"{directory}:{original}"
+        self.addCleanup(lambda: self.monitor.os.environ.__setitem__("PATH", original))
+
+    LOG = "\n".join(
+        [
+            "[2026-12-17 15:56:12] [indexer.rs:862] - ON BLOCK: 26651097:1797522971",
+            "[2026-12-17 15:56:13] [mod.rs:1089] - ALERT fee tickets: round 7, Census: counts differ; check FEE_CENSUS_COUNT_SLOT",
+            "[2026-12-17 15:56:14] [cover.rs:1205] - PAGE the cover names 1,024 VectorX ranges",
+            "[2026-12-17 15:56:15] [cover.rs:1380] - [e3_id=7] FATAL: no availability cover will be proved now: ranges",
+            "[2026-12-17 15:56:16] [mod.rs:900] - Fee ticket budget spent: round 7",
+            "[2026-12-17 15:56:17] [x.rs:1] - a user note mentioning nothing special",
+            "-- cursor: s=abc;i=1",
+        ]
+    )
+
+    def test_the_servers_alert_lines_are_forwarded_once_and_the_rest_is_ignored(self):
+        self.fake_journalctl(self.LOG)
+        report = self.monitor.Report({})
+        self.monitor.check_server_alerts(report)
+        (level, name, detail), = report.results
+        self.assertEqual((level, name), ("CRIT", "server-alerts"))  # a PAGE or FATAL line is critical
+        for expected in ("ALERT fee tickets: round 7", "PAGE the cover names", "FATAL: no availability cover", "Fee ticket budget spent"):
+            self.assertIn(expected, detail)
+        self.assertNotIn("ON BLOCK", detail)
+        self.assertNotIn("a user note", detail)
+        self.assertEqual(report.state["journal_cursor"], "s=abc;i=1")
+        # the same alert again (the digits differ) is not news inside the repeat window
+        again = self.monitor.Report(report.state)
+        self.monitor.check_server_alerts(again)
+        self.assertEqual(again.results[0][0], "OK")
+
+    def test_an_alert_the_webhook_did_not_take_is_found_again_next_run(self):
+        self.fake_journalctl(self.LOG)
+        state = {"journal_cursor": "s=old"}
+        report = self.monitor.Report(state)
+        self.monitor.check_server_alerts(report)
+        self.monitor.os.environ["ALERT_WEBHOOK_URL"] = "http://127.0.0.1:1/hook"
+        self.addCleanup(lambda: self.monitor.os.environ.pop("ALERT_WEBHOOK_URL", None))
+        self.monitor.notify(report.results, state)
+        self.assertEqual(state["journal_cursor"], "s=old")
+        self.assertEqual(state.get("alerts_seen"), {})
+
+    def test_vectorx_is_critical_when_frozen_changed_or_far_behind(self):
+        answers = {"vectorx": "0x" + "0" * 24 + "02993cdc11213985b9b13224f3af289f03bf298d", "frozen": "0x" + "0" * 64, "latest": hex(3_867_520)}
+
+        def call(to, selector):
+            return {self.monitor.SELECTOR_VECTORX: answers["vectorx"], self.monitor.SELECTOR_FROZEN: answers["frozen"], self.monitor.SELECTOR_LATEST_BLOCK: answers["latest"]}[selector]
+
+        def rpc(url, method, params, timeout=15):
+            return {"chain_getFinalizedHead": "0xhead", "chain_getHeader": {"number": hex(3_867_680)}}[method]
+
+        implementation = {"0x02993cdc11213985b9b13224f3af289f03bf298d": "0xc6217f1549cab6f22ac4ac56d42e6c248731a33d", "0x054fd961708d8e2b9c10a63f6157c74458889f0a": "0x737539737b44493f65c17eafe165197b6410d254"}
+        self.patched(l1_call=call, rpc=rpc, l1_implementation=lambda proxy: implementation[proxy.lower()])
+        self.monitor.os.environ.update(VECTORX_IMPL="0xc6217f1549cab6f22ac4ac56d42e6c248731a33d", BRIDGE_IMPL="0x737539737b44493f65c17eafe165197b6410d254")
+        self.addCleanup(lambda: [self.monitor.os.environ.pop(name, None) for name in ("VECTORX_IMPL", "BRIDGE_IMPL")])
+
+        def run():
+            report = self.monitor.Report()
+            self.monitor.check_vectorx(report)
+            return {name: level for level, name, _ in report.results}
+
+        self.assertEqual(set(run().values()), {"OK"})
+        answers["frozen"] = "0x" + "0" * 63 + "1"
+        self.assertEqual(run()["vectorx-frozen"], "CRIT")
+        answers["frozen"] = "0x" + "0" * 64
+        implementation["0x02993cdc11213985b9b13224f3af289f03bf298d"] = "0x" + "1" * 40
+        self.assertEqual(run()["vectorx-implementation"], "CRIT")
+        implementation["0x02993cdc11213985b9b13224f3af289f03bf298d"] = "0xc6217f1549cab6f22ac4ac56d42e6c248731a33d"
+        answers["latest"] = hex(3_867_680 - 2_000)
+        self.assertEqual(run()["vectorx-lag"], "CRIT")
+
+    def test_a_cover_that_waits_for_its_seal_escalates_and_a_halted_one_is_critical(self):
+        now = __import__("time").time()
+        views = {"1": {"cover": "awaiting_seal"}, "2": {"cover": "halted", "detail": "the inputs are not a tree of the root"}, "3": {"cover": "ready"}}
+        self.patched(server_json=lambda path, body=None: [{"round_id": r, "end_time": now - 3600} for r in views] if path == "/state/all" else views[path.rsplit("/", 1)[1]])
+
+        def run(waited_hours):
+            report = self.monitor.Report({"seal_since": {"1": now - waited_hours * 3600}})
+            self.monitor.check_covers(report)
+            return {name: level for level, name, _ in report.results}
+
+        self.assertEqual(run(1), {"cover-1": "OK", "cover-2": "CRIT", "cover-3": "OK"})
+        self.assertEqual(run(7)["cover-1"], "WARN")
+        self.assertEqual(run(25)["cover-1"], "CRIT")
+
+    def test_the_aztec_proven_lag_is_read_from_the_chain_tips(self):
+        tips = {"proposed": {"number": 95_019}, "proven": {"block": {"number": 94_993}}}
+        self.patched(rpc=lambda url, method, params, timeout=15: tips)
+        self.monitor.os.environ["AZTEC_NODE_URL"] = "http://node"
+        self.addCleanup(lambda: self.monitor.os.environ.pop("AZTEC_NODE_URL", None))
+        report = self.monitor.Report()
+        self.monitor.check_aztec_proof_lag(report)
+        tips["proven"]["block"]["number"] = 95_019 - 400
+        self.monitor.check_aztec_proof_lag(report)
+        self.assertEqual([level for level, _, _ in report.results], ["OK", "CRIT"])
+
+
 class Redact(unittest.TestCase):
     redact = load("crisp-signal-redact")
 
+    KEY = "Q1w2E3r4T5y6U7i8O9p0aSdFgHjK"
+    HOST_KEY = "k9f3a7c1e5b2d8046a1f"
+    HEX = "ab12" * 16
+    SEED = "legal winner thank year wave sausage worth useful legal winner thank yellow"
+    URLS = {
+        "path": f"https://lb.example.org/aztec-mainnet/{KEY}",
+        "query": f"https://rpc.example.org/v2?apikey={KEY}&network=mainnet",
+        "host": f"https://{HOST_KEY}.rpc.example.org/v1",
+    }
+
     def environment(self, **extra):
-        return {"REDACT_ENV": "AZTEC_NODE_URL,AVAIL_SEED", **extra}
+        return {
+            "REDACT_ENV": "PATH_URL,QUERY_URL,HOST_URL,PRIVATE_KEY,AVAIL_SEED",
+            "PATH_URL": self.URLS["path"],
+            "QUERY_URL": self.URLS["query"],
+            "HOST_URL": self.URLS["host"],
+            "PRIVATE_KEY": "0x" + self.HEX,
+            "AVAIL_SEED": self.SEED,
+            **extra,
+        }
+
+    def leaks(self, line):
+        secrets = self.redact.secrets_of(self.environment())
+        cleaned = self.redact.scrub(line, secrets)
+        marks = (self.KEY, self.HOST_KEY, self.HEX, self.HEX.upper(), "sausage", "worth useful", "wave sausage")
+        return cleaned, [mark for mark in marks if mark.lower() in cleaned.lower()]
+
+    def test_every_form_of_a_secret_that_the_auditor_found_leaking_is_redacted(self):
+        quote = __import__("urllib.parse", fromlist=["quote"]).quote
+        lines = [
+            f"error sending request for url ({self.URLS['path']})",  # 1 path key, caught before
+            f"error sending request for url ({self.URLS['query']})",  # 2 key in a query
+            f"apikey={self.KEY}",  # 3 the pair printed alone
+            f"rejected key {self.KEY}",  # 4 the key value alone
+            f"https://rpc.example.org/v2?network=mainnet&apikey={self.KEY}",  # 5 query reordered
+            f"GET {quote(self.URLS['query'], safe='')} failed",  # 6 percent-encoded URL
+            f"apikey%3D{quote(self.KEY, safe='')}",  # 7 percent-encoded pair
+            f"connect ECONNREFUSED {self.HOST_KEY}.rpc.example.org:443",  # 8 key in a host name
+            f"signer 0x{self.HEX} ready",  # 9 private key
+            f"signer {self.HEX} ready",  # 10 without 0x
+            f"signer 0X{self.HEX.upper()[:64]} ready",  # 11 upper case, upper prefix
+            f"mnemonic {self.SEED}",  # 12 seed
+            "seed words: wave sausage worth useful legal",  # 13 part of a seed
+            '["thank","year","wave","sausage"]',  # 14 words as a JSON array
+            '{"url":"https:\\/\\/lb.example.org\\/aztec-mainnet\\/' + self.KEY + '"}',  # 15 JSON-escaped
+        ]
+        for line in lines:
+            cleaned, leaked = self.leaks(line)
+            self.assertEqual(leaked, [], f"{line!r} -> {cleaned!r}")
+
+    def test_public_parts_of_a_provider_url_stay_readable(self):
+        cleaned, _ = self.leaks("calling rpc.example.org network=mainnet on aztec-mainnet then eth-mainnet")
+        self.assertEqual(cleaned, "calling rpc.example.org network=mainnet on aztec-mainnet then eth-mainnet")
+
+    def test_a_seed_word_alone_or_two_in_a_row_is_ordinary_text(self):
+        self.assertEqual(self.leaks("the legal winner of the poll")[0], "the legal winner of the poll")
 
     def test_a_provider_url_and_its_key_are_replaced_wherever_they_appear(self):
-        url = "https://lb.example.org/aztec-mainnet/0123456789abcdef0123456789abcdef"
-        secrets = self.redact.secrets_of(self.environment(AZTEC_NODE_URL=url))
-        for line in (f"error sending request for url ({url})", "path /aztec-mainnet/0123456789abcdef0123456789abcdef failed", f"{url}/"):
+        secrets = self.redact.secrets_of(self.environment())
+        for line in (f"url ({self.URLS['path']})", f"path /aztec-mainnet/{self.KEY} failed", f"{self.URLS['path']}/"):
             cleaned = self.redact.scrub(line, secrets)
-            self.assertNotIn("0123456789abcdef", cleaned)
-            self.assertIn("<AZTEC_NODE_URL>", cleaned)
-
-    def test_a_seed_phrase_is_replaced_whole_and_ordinary_words_are_not(self):
-        seed = "legal winner thank year wave sausage worth useful legal winner thank yellow"
-        secrets = self.redact.secrets_of(self.environment(AVAIL_SEED=seed))
-        self.assertEqual(self.redact.scrub(f"signer {seed} ready", secrets), "signer <AVAIL_SEED> ready")
-        self.assertEqual(self.redact.scrub("legal winner", secrets), "legal winner")
+            self.assertNotIn(self.KEY, cleaned)
+            self.assertIn("<PATH_URL>", cleaned)
 
     def test_a_short_value_is_left_alone_so_that_it_cannot_mangle_the_log(self):
-        self.assertEqual(self.redact.secrets_of(self.environment(AZTEC_NODE_URL="http://x")), [])
+        secrets = self.redact.secrets_of({"REDACT_ENV": "AZTEC_NODE_URL", "AZTEC_NODE_URL": "http://x"})
+        self.assertEqual(self.redact.scrub("calling http://x now", secrets), "calling http://x now")
 
     def test_a_dead_sink_does_not_block_the_child(self):
         # A child that writes more than a pipe holds must still finish when the wrapper's own output goes nowhere.
@@ -248,7 +419,7 @@ class Redact(unittest.TestCase):
         url = "https://lb.example.org/key/0123456789abcdef0123456789abcdef"
         done = subprocess.run(
             [sys.executable, "-B", str(OPS / "bin/crisp-signal-redact"), sys.executable, "-c", script],
-            env={**self.environment(AZTEC_NODE_URL=url), "PATH": "/usr/bin:/bin"},
+            env={"REDACT_ENV": "AZTEC_NODE_URL", "AZTEC_NODE_URL": url, "PATH": "/usr/bin:/bin"},
             capture_output=True,
             text=True,
         )

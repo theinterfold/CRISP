@@ -16,6 +16,8 @@ Wants=network-online.target
 Type=oneshot
 User=crisp-signal
 Group=crisp-signal
+# Reads the server's journal for its alert lines.
+SupplementaryGroups=systemd-journal
 TimeoutStartSec=180
 RuntimeDirectory=crisp-signal-monitor
 RuntimeDirectoryMode=0700
