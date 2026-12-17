@@ -94,6 +94,8 @@ export interface Fixture {
   inbox: any
   outbox: any
   interfold: any
+  /** What `interfold.getCiphertextVerifier` returns: checks `receiptVerifier` and its image. */
+  ciphertextVerifier: any
   receiptVerifier: any
   /** The availability guest's receipt verifier, VectorX and bridge (`StrictOpenVmReceiptVerifier`, `MockVectorx`, `MockAvailBridge`). */
   availVerifier: any
@@ -148,6 +150,12 @@ export async function deployFixture(
   const dataAvailability = await ethers.deployContract('MockDataAvailabilityVerifier')
   const { availVerifier, vectorx, availBridge } = await deployAvailMocks()
   const interfold = await ethers.deployContract('MockInterfold')
+  // Interfold's protocol verifier for the scheme: it checks the same receipt verifier and image as the program.
+  const ciphertextVerifier = await ethers.deployContract('MockCiphertextVerifier', [
+    await receiptVerifier.getAddress(),
+    await receiptVerifier.imageId(),
+  ])
+  await (await interfold.setCiphertextVerifier(await ciphertextVerifier.getAddress())).wait()
   const settings: ProgramSettings = {
     initialOwner: await owner.getAddress(),
     openVmVerifier: await receiptVerifier.getAddress(),
@@ -179,6 +187,7 @@ export async function deployFixture(
     inbox,
     outbox,
     interfold,
+    ciphertextVerifier,
     receiptVerifier,
     availVerifier,
     vectorx,
