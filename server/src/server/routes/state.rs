@@ -8,7 +8,7 @@ use std::{fmt::Debug, future::Future, str::FromStr};
 
 use crate::server::{
     app_data::AppData,
-    data_availability::{AvailabilityJobView, AvailabilityService},
+    data_availability::{AvailabilityJobView, AvailabilityService, OutputAcceptance},
     models::{
         canonical_e3_id, GetRoundRequest, PreviousCiphertextRequest, PreviousCiphertextResponse,
         RoundRequestWithRequester, WebhookPayload,
@@ -201,10 +201,15 @@ async fn handle_program_server_result(
             }
 
             match availability
-                .stage_output(&e3_id, ciphertext, commitment, proof)
+                .accept_output(&e3_id, ciphertext, commitment, proof)
                 .await
             {
-                Ok(job) => job_response(job),
+                Ok(OutputAcceptance::Staged(job)) => job_response(job),
+                // The compute proof is valid and kept: the output is staged once the availability
+                // cover is ready, so the callback is not repeated.
+                Ok(OutputAcceptance::Held) => HttpResponse::Accepted().json(serde_json::json!({
+                    "status": "awaiting_availability_cover",
+                })),
                 Err(error) => {
                     error!("Failed to stage aggregate ciphertext: {error}");
                     HttpResponse::ServiceUnavailable()

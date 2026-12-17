@@ -46,6 +46,11 @@ pub fn setup_routes(config: &mut web::ServiceConfig) {
             .route(web::get().to(get_available_object))
             .route(web::put().to(put_external_output)),
     );
+    config.route("/availability/cover/{e3_id}", web::get().to(get_cover));
+    config.route(
+        "/availability/coordinates/{e3_id}",
+        web::get().to(get_coordinates),
+    );
     config.service(
         web::scope("/voting")
             .service(
@@ -125,6 +130,82 @@ async fn get_available_object(
         Err(error) => {
             error!("Failed to read an availability object: {error}");
             HttpResponse::InternalServerError().body("Availability storage is unavailable")
+        }
+    }
+}
+
+/// The state of a round's availability cover and, once the cover and the compute guest's output
+/// exist, the complete proof for `publishCiphertextOutput`: anyone can publish the round with it.
+/// 404 when this server proves no cover for the round.
+async fn get_cover(
+    request: HttpRequest,
+    e3_id: web::Path<String>,
+    availability: web::Data<AvailabilityService>,
+    limiter: web::Data<ChainRateLimiter>,
+) -> impl Responder {
+    let Ok(e3_id) = canonical_e3_id(&e3_id).and_then(|id| e3_id_to_u256(&id)) else {
+        return HttpResponse::BadRequest().body("Invalid round id");
+    };
+    if let Err(refusal) = charge(
+        &request,
+        &limiter,
+        SELECTION_READ_COST,
+        "/availability/cover",
+    ) {
+        return refusal;
+    }
+    match availability.cover_view(e3_id) {
+        Ok(Some(view)) => HttpResponse::Ok().json(view),
+        Ok(None) => HttpResponse::NotFound().finish(),
+        Err(error) => {
+            error!("[e3_id={e3_id}] Could not read the availability cover: {error:#}");
+            HttpResponse::ServiceUnavailable().body("The availability cover is unavailable")
+        }
+    }
+}
+
+/// Inputs per page of `GET /availability/coordinates/{e3_id}`.
+const COORDINATES_DEFAULT_LIMIT: usize = 1_000;
+const COORDINATES_MAX_LIMIT: usize = 5_000;
+
+#[derive(Deserialize)]
+struct CoordinatesQuery {
+    #[serde(default)]
+    from: u64,
+    limit: Option<usize>,
+}
+
+/// Where each input of a round sits on Avail, with its bridge proof once proven, from input
+/// `from`, a page at a time. Independent of the cover, so a voter or a replacement operator can post
+/// a missing ciphertext, or rebuild the cover, without this server's database.
+async fn get_coordinates(
+    request: HttpRequest,
+    e3_id: web::Path<String>,
+    query: web::Query<CoordinatesQuery>,
+    availability: web::Data<AvailabilityService>,
+    limiter: web::Data<ChainRateLimiter>,
+) -> impl Responder {
+    let Ok(e3_id) = canonical_e3_id(&e3_id).and_then(|id| e3_id_to_u256(&id)) else {
+        return HttpResponse::BadRequest().body("Invalid round id");
+    };
+    if let Err(refusal) = charge(
+        &request,
+        &limiter,
+        SELECTION_READ_COST,
+        "/availability/coordinates",
+    ) {
+        return refusal;
+    }
+    let limit = query
+        .limit
+        .unwrap_or(COORDINATES_DEFAULT_LIMIT)
+        .clamp(1, COORDINATES_MAX_LIMIT);
+    match availability.leaf_coordinates(e3_id, query.from, limit) {
+        Ok(Some(page)) => HttpResponse::Ok().json(page),
+        Ok(None) => HttpResponse::NotFound().finish(),
+        Err(error) => {
+            error!("[e3_id={e3_id}] Could not read the Avail coordinates: {error:#}");
+            HttpResponse::ServiceUnavailable().body("The Avail coordinates are unavailable")
         }
     }
 }

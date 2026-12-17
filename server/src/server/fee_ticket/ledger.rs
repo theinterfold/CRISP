@@ -472,7 +472,17 @@ mod tests {
             let ledger = FeeLedger::open(&sled::open(&dir).unwrap()).unwrap();
             assert_eq!(ledger.take(claim(pass(1))).unwrap(), Ok(()));
         }
-        let ledger = FeeLedger::open(&sled::open(&dir).unwrap()).unwrap();
+        // Sled releases its file lock on a background thread after the last handle drops, so the
+        // reopening waits for it.
+        let reopened = (0..100)
+            .find_map(|_| {
+                sled::open(&dir).ok().or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    None
+                })
+            })
+            .expect("the database reopens once the lock is released");
+        let ledger = FeeLedger::open(&reopened).unwrap();
         assert_eq!(
             ledger.last(ROUND, pass(1)).unwrap(),
             Some(Last {
