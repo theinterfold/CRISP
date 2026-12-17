@@ -58,7 +58,7 @@ const upperPath = (n: number, start: number, length: number) => vector(n).siblin
 let epoch = 1n
 
 /** A round in `KeyPublished` whose input root (the fixture tree of `n` inputs) the L2 delivered. */
-async function round(f: F, n: number, deliverRoot = true) {
+async function round(f: F, n: number, deliverRoot = true, rootOverride?: string) {
   const inputWindow = await defaultWindow()
   const programAddress = await f.program.getAddress()
   const e3Id = BigInt(await f.interfold.request.staticCall(programAddress, inputWindow, customParams()))
@@ -67,7 +67,7 @@ async function round(f: F, n: number, deliverRoot = true) {
   await (await f.interfold.setStage(e3Id, STAGE.KeyPublished)).wait()
   if (!deliverRoot) return e3Id
 
-  const root = vector(n).root
+  const root = rootOverride ?? vector(n).root
   const chainId = (await ethers.provider.getNetwork()).chainId
   const content = sha256ToField(abiCoder.encode(['uint256', 'uint256', 'uint256', 'uint256'], [3, BigInt.asUintN(96, e3Id), root, n]))
   const leaf = l2ToL1Leaf(f.l2Program, ROLLUP_VERSION, programAddress, chainId, content)
@@ -235,6 +235,37 @@ describe('per-input availability (finalizeInputs)', function () {
       expect(await f.program.finalizedBitmapWord(e3Id, 0)).to.equal(((1n << 128n) - 1n) << 128n)
       expect(await f.program.finalizedBitmapWord(e3Id, 1)).to.equal((1n << 44n) - 1n)
     })
+  })
+
+  describe('server finalization vectors (Rust tree of the CRISP server)', function () {
+    const server = JSON.parse(readFileSync(new URL('./fixtures/server-finalization-vectors.json', import.meta.url), 'utf8')) as {
+      cases: {
+        numInputs: number
+        chunkSize: number
+        inputRoot: string
+        inputs: { ctHash: string; commitment: string; slot: string; parentIndexPlusOne: number; leaf: string }[]
+        chunks: { startIndex: number; length: number; upperPath: string[] }[]
+      }[]
+    }
+    for (const c of server.cases) {
+      it(`n=${c.numInputs}, k=${c.chunkSize}: leaves match and every chunk reaches the root`, async function () {
+        for (const i of c.inputs) {
+          expect(await f.program.inputLeaf(i.ctHash, i.commitment, i.slot, i.parentIndexPlusOne)).to.equal(BigInt(i.leaf))
+        }
+        const e3Id = await round(f, c.numInputs, true, c.inputRoot)
+        for (const chunk of c.chunks) {
+          const list = c.inputs.slice(chunk.startIndex, chunk.startIndex + chunk.length).map((i, j) => ({
+            ctHash: i.ctHash,
+            commitment: i.commitment,
+            slotAddress: i.slot,
+            parentIndexPlusOne: i.parentIndexPlusOne,
+            availabilityProof: receipt(i.ctHash, 1, chunk.startIndex + j),
+          }))
+          await (await f.program.finalizeInputs(e3Id, chunk.startIndex, list, chunk.upperPath)).wait()
+        }
+        expect(await f.program.pendingInputCount(e3Id)).to.equal(0n)
+      })
+    }
   })
 
   describe('refuses', function () {
