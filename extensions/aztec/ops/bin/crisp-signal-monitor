@@ -16,6 +16,7 @@ Configuration is the environment (see env/monitor.env.example); thresholds are i
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -28,6 +29,11 @@ WEI = 10**18
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 # twox128("System") ++ twox128("Account"): the storage prefix of frame_system's account map.
 SYSTEM_ACCOUNT = "26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9"
+
+
+class CheckError(Exception):
+    """A failed check whose message is ours and safe to send to the alert webhook. Anything else that raises is reported by its
+    type alone: libraries put provider URLs, and with them API keys, into their error text, and that text must not leave the host."""
 
 
 def env(name, default=None):
@@ -52,7 +58,8 @@ def rpc(url, method, params, timeout=15):
     with urllib.request.urlopen(request, timeout=timeout) as response:
         answer = json.load(response)
     if "error" in answer:
-        raise RuntimeError(f"{method}: {answer['error'].get('message', answer['error'])}")
+        print(f"{method} answered an error: {answer['error'].get('message', answer['error'])}", file=sys.stderr, flush=True)
+        raise CheckError(f"{method} answered an error")
     return answer["result"]
 
 
@@ -104,7 +111,8 @@ class Report:
         try:
             check()
         except Exception as error:  # noqa: BLE001 - the failure is the finding
-            self.add(WARN, name, f"could not be read: {type(error).__name__}: {error}"[:300])
+            print(f"{name}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)  # the journal, through the redacting wrapper
+            self.add(WARN, name, f"could not be read: {error if isinstance(error, CheckError) else type(error).__name__}")
 
 
 def check_units(report):
@@ -167,15 +175,14 @@ def check_fee_juice(report):
     script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fee-juice-balance.mjs")
     result = subprocess.run(
         [env("NODE_BIN", "/opt/crisp-signal/node/bin/node"), script, *live.values()],
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=None,  # Node's errors name the node URL, key included: they go to this process's stderr, which the wrapper redacts
         text=True,
         timeout=90,
         env={**os.environ, "NODE_NO_WARNINGS": "1"},
     )
     if result.returncode != 0:
-        lines = result.stderr.strip().splitlines()
-        # The last line of a Node crash is its version; the error is the first line that says so.
-        raise RuntimeError(next((line for line in lines if "Error" in line), " | ".join(lines[-3:]) or "node failed")[:200])
+        raise CheckError(f"node exited {result.returncode}")
     balances = json.loads(result.stdout.strip().splitlines()[-1])
     limits = {
         "keeper-fee-juice": (number("KEEPER_FJ_WARN", 60), number("KEEPER_FJ_CRIT", 25)),
@@ -194,6 +201,16 @@ def tree_bytes(path):
             except OSError:
                 pass
     return total
+
+
+def check_metadata_service(report):
+    """The firewall rule keeps this uid (and the server's, the same) from the instance metadata service. Fail loudly if it does not."""
+    try:
+        socket.create_connection(("169.254.169.254", 80), timeout=3).close()
+    except OSError:
+        report.add(OK, "imds-blocked", f"uid {os.getuid()} cannot reach 169.254.169.254")
+        return
+    report.add(CRIT, "imds-blocked", f"uid {os.getuid()} CAN reach 169.254.169.254: crisp-signal-firewall is not loaded")
 
 
 def check_disk(report):
@@ -255,6 +272,7 @@ def main():
     report.guarded("avail-balance", lambda: check_avail(report))
     report.guarded("relayer", lambda: check_relayer(report))
     report.guarded("fee-juice", lambda: check_fee_juice(report))
+    report.guarded("imds-blocked", lambda: check_metadata_service(report))
     report.guarded("disk", lambda: check_disk(report))
     notify(report.results, state)
     save_state(state)

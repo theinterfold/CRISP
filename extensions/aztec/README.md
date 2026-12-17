@@ -11,7 +11,7 @@ step is permissionless (`keeper/`). See `../README.md` for the cross-chain flow.
 | `sdk/` | `@crisp-e3/aztec`: voter client, deploy, L1 helpers, round rules and nationality commitments, log readers, generated bindings. |
 | `keeper/` | Relay service: open round, relay and publish key, close round, submit root. |
 | `ingest/` | Rust crate the CRISP server uses to read `INPUT_COMMITTED` logs. |
-| `ops/` | Host setup of the mainnet server and keeper: systemd units, SSM secrets loader, env templates, Caddy site, checks, backup. |
+| `ops/` | Host setup of the mainnet server and keeper: systemd units, SSM secrets loader, env templates, Caddy site, checks. |
 | `e2e/` | Full-round harness on the Aztec local network (`pnpm test:e2e:aztec`) and mock-document ZKPassport proof tooling. |
 
 ## Registration and nationality

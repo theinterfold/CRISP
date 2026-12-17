@@ -21,9 +21,9 @@ governance host (`ubuntu@34.192.43.255`) beside CRISP governance, under separate
 ```
 /opt/crisp-signal/bin                          root: the scripts above
 /opt/crisp-signal/node                         root: Node 22.23.1 (nodejs.org tarball, checksum-verified)
-/opt/crisp-signal/server/<digest>, current     root: the unpacked image
+/opt/crisp-signal/server/<digest12>, current    root: the unpacked image
 /opt/crisp-signal/src, .pnpm-store             root: the release checkout the keeper is built from
-/etc/crisp-signal/{server,keeper,monitor}.env, firewall.nft    root, 0644 (no secrets)
+/etc/crisp-signal                              root, 0750; {server,keeper,monitor}.env and firewall.nft inside, 0644 (no secrets)
 /run/crisp-signal-{server,keeper,monitor}/     tmpfs, 0700 per unit: the rendered secrets, gone when the unit stops
 /var/cache/crisp-signal-keeper                 the keeper's Barretenberg reference string
 /var/lib/crisp-signal/database/server          the server's sled database (the server's working directory is /var/lib/crisp-signal)
@@ -52,26 +52,34 @@ prints names, never values, and refuses to run a unit whose static env file stil
 
 `crisp-signal-secrets <server|keeper|monitor> --check` reports which parameters are missing.
 
-**Where a secret can be read.** In the unit's tmpfs file (root, 0600) and in the environment of the one process that uses it, which
-only its own uid and root can read. The server is not a container, so nothing is written under `/var/lib/docker` (a container
-would keep every `--env-file` value in `config.v2.json`, readable by the docker group and copied into volume snapshots). The
-IMDS is closed to the service uids by the firewall unit, so a compromised service cannot ask for the other services' parameters.
-The loader runs as root in `ExecStartPre` and is the only user of the IMDS. Output of both services passes through
-`crisp-signal-redact` (`REDACT_ENV` names the variables), which replaces a secret, and for a URL its key, with `<NAME>`: provider
-URLs end up in error text (reqwest, viem and aztec.js all print them).
+**Where a secret can be read.** In the unit's tmpfs file (root, 0600) and in the environment of the process that uses it, which only
+its own uid and root can read. The server is not a container, so nothing is written under `/var/lib/docker` (a container would keep every
+`--env-file` value in `config.v2.json`, readable by the docker group and copied into volume snapshots). The loader runs as root in
+`ExecStartPre` and is the only user of the IMDS; the firewall unit closes it to the uids of the server and monitor (10420), the keeper
+(10421) and the tunnel (10422), so a compromised service cannot ask SSM for the other services' parameters. Limits of that
+separation: the wallet is one key, so the **keeper's uid holds the key that signs input attestations** (and pays the server's L1 transactions
+too), and the **monitor shares uid 10420 with the server**, so it could read the server's environment (it is our code and reads nothing
+but public data; it gets only the Aztec node URL and the webhook from SSM). Output of the services and of the monitor passes through
+`crisp-signal-redact` (`REDACT_ENV` names the variables), which replaces a secret, and for a URL its key, with `<NAME>`: provider URLs end up
+in error text (reqwest, viem and aztec.js all print them). The alert webhook only ever receives our own messages (`CheckError`) or an
+exception's type name, never a library's error text.
 
 ## Install
+
+The server release pinned here is CRISP `5f7f01c`, image tag `20261217-5f7f01c8`, digest
+`ghcr.io/theinterfold/crisp-server@sha256:791051177a6676c0913a49cbf21a921ff18e9c125bc80843437f00e7bc716ddd`. A new release changes this line
+and the keeper checkout together.
 
 ```sh
 for u in crisp-signal:10420 crisp-signal-keeper:10421 crisp-signal-tunnel:10422; do
   sudo useradd --system --uid "${u#*:}" --user-group --no-create-home --shell /usr/sbin/nologin "${u%:*}"
 done
-sudo install -d -m 0755 /opt/crisp-signal /opt/crisp-signal/bin /opt/crisp-signal/server && sudo install -d -m 0755 /etc/crisp-signal
+sudo install -d -m 0755 /opt/crisp-signal /opt/crisp-signal/bin /opt/crisp-signal/server && sudo install -d -m 0750 /etc/crisp-signal
 sudo install -d -m 0750 -o crisp-signal -g crisp-signal /var/lib/crisp-signal && sudo install -d -m 0700 -o crisp-signal -g crisp-signal /var/lib/crisp-signal/database
 sudo install -m 0755 bin/crisp-signal-{secrets,redact,monitor,install-server} /opt/crisp-signal/bin/ && sudo install -m 0644 bin/fee-juice-balance.mjs /opt/crisp-signal/bin/
 for f in server keeper monitor; do sudo install -m 0644 env/$f.env.example /etc/crisp-signal/$f.env; done
 sudo install -m 0644 firewall.nft /etc/crisp-signal/ && sudo install -m 0644 systemd/* /etc/systemd/system/ && sudo systemctl daemon-reload
-sudo /opt/crisp-signal/bin/crisp-signal-install-server ghcr.io/theinterfold/crisp-server@sha256:<digest>
+sudo /opt/crisp-signal/bin/crisp-signal-install-server ghcr.io/theinterfold/crisp-server@sha256:791051177a6676c0913a49cbf21a921ff18e9c125bc80843437f00e7bc716ddd
 sudo systemctl enable --now crisp-signal-firewall    # a rule, not a service: see "Firewall"
 ```
 
@@ -116,7 +124,8 @@ The compiled Aztec contracts that the SDK inlines (`extensions/aztec/contracts/t
 `169.254.169.254` (and the IPv6 address of the IMDS). It never touches Docker's or any other table, so it is safe beside governance.
 `crisp-signal-firewall.service` loads it at boot, before the network is up and before the services, and the services `Require=` it: they do not start
 without it. Check with `sudo nft list table inet crisp_signal` and `sudo -u crisp-signal curl -m3 http://169.254.169.254/` (must fail).
-Add a service uid to the sets if one is added.
+Add a service uid to the set if one is added; the monitor probes the address as uid 10420 and goes CRIT if the connection succeeds, which
+catches a flushed ruleset (the unit would still read active).
 
 ## Program server
 
@@ -200,7 +209,7 @@ governance). Not done: it is an AWS change.
 To restore: stop the server, create a volume from the snapshot, mount it elsewhere, move `/var/lib/crisp-signal/database` aside and
 copy `<mount>/database` (the directory that holds `server/`) to `/var/lib/crisp-signal/database`, `chown -R crisp-signal:crisp-signal`,
 start the server. A cold copy for an upgrade (server stopped, no poll open): `crisp-signal-install-server` keeps the old release in
-`/opt/crisp-signal/server/<digest>`, so rolling back is moving `current`; for the data, stop the server, `cp -a` the database directory,
+`/opt/crisp-signal/server/<first 12 digits of the digest>`, so rolling back is moving `current`; for the data, stop the server, `cp -a` the database directory,
 start.
 
 ## Start
