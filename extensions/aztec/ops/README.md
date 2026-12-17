@@ -66,8 +66,8 @@ alert lines from its journal (already redacted by the wrapper) and the cover's `
 
 ## Install
 
-The server release pinned here is CRISP `5f7f01c`, image tag `20261217-5f7f01c8`, digest
-`ghcr.io/theinterfold/crisp-server@sha256:791051177a6676c0913a49cbf21a921ff18e9c125bc80843437f00e7bc716ddd`. A new release changes this line
+The server release pinned here is CRISP `4e299f6` (release 0.31.0; the server code is the same at `b6ea70e`), image tag `20261217-4e299f6f`, digest
+`ghcr.io/theinterfold/crisp-server@sha256:184041084540380a3331b5ef6ad7e7eaa7d49bf6abc189d4ca2f8dbb3b85182e`. A new release changes this line
 and the keeper checkout together.
 
 ```sh
@@ -79,7 +79,7 @@ sudo install -d -m 0750 -o crisp-signal -g crisp-signal /var/lib/crisp-signal &&
 sudo install -m 0755 bin/crisp-signal-{secrets,redact,monitor,install-server} /opt/crisp-signal/bin/ && sudo install -m 0644 bin/fee-juice-balance.mjs /opt/crisp-signal/bin/
 for f in server keeper monitor; do sudo install -m 0644 env/$f.env.example /etc/crisp-signal/$f.env; done
 sudo install -m 0644 firewall.nft /etc/crisp-signal/ && sudo install -m 0644 systemd/* /etc/systemd/system/ && sudo systemctl daemon-reload
-sudo /opt/crisp-signal/bin/crisp-signal-install-server ghcr.io/theinterfold/crisp-server@sha256:791051177a6676c0913a49cbf21a921ff18e9c125bc80843437f00e7bc716ddd
+sudo /opt/crisp-signal/bin/crisp-signal-install-server ghcr.io/theinterfold/crisp-server@sha256:184041084540380a3331b5ef6ad7e7eaa7d49bf6abc189d4ca2f8dbb3b85182e
 sudo systemctl enable --now crisp-signal-firewall    # a rule, not a service: see "Firewall"
 ```
 
@@ -106,27 +106,30 @@ them for production, built from a clean tree of the release commit (the checkout
 `build:prod` script stages both presets itself and leaves the tree as it found it):
 
 ```sh
-git worktree add --detach <dir> 5f7f01c && cd <dir> && pnpm install --frozen-lockfile    # wasm-pack and nargo 1.0.0-rc.3 on PATH
+git worktree add --detach <dir> b6ea70e && cd <dir> && pnpm install --frozen-lockfile    # wasm-pack and nargo 1.0.0-rc.3 on PATH
 pnpm -C packages/crisp-sdk build:prod
 ```
 
-The 2026-12-17 build (`git status` clean afterwards) gives these file lists, `sha256sum` of each file under the directory, sorted by
-path, hashed again as one manifest: `crisp-sdk/dist` `0d7f3ddc40f806050b2796330a4a806e96e21e84e25bd817dec3f75aae44eeb8` (17 files;
-`index.js` `f1c7de21…`, `presets/secure-8192.js` `5d7909c9…`) and `crisp-zk-inputs/dist`
-`82181e2646572cb81004b9759319e320d092dcd5d3fe82a31541a08ef2eb8833` (3 files). The wasm package is the same bytes with either preset.
-The compiled Aztec contracts that the SDK inlines (`extensions/aztec/contracts/target`, built with aztec 6.0.0): `crisp_aztec-CrispAztec.json`
-`e65a7ace…`, `crisp_aztec_votes-CrispAztecVotes.json` `788ba240…`, `crisp_fpc-CrispFpc.json` `766dbfb0…`,
-`zkpassport_registry_contract-ZKPassportRegistry.json` `18f292ad…`. Replace them with the deployed artifact if its class differs.
+The checkout on the host is the bundle `crisp-keeper-b6ea70e41ba7.tgz` (sha256 `c0254c33a574b6e6c9bbe725cc1c68198c1dfed35d26282e4f2162f480753180`),
+built from CRISP `b6ea70e` on 2026-12-17 (`git status` clean afterwards). Its file lists, `sha256sum` of each file under the directory, sorted by
+path, hashed again as one manifest: `crisp-sdk/dist` `cab4617172f86f1f0abdf95d7472497ff9b9dc3b7f7a356dabc388c5d2563d76` (17 files) and
+`crisp-zk-inputs/dist` `82181e2646572cb81004b9759319e320d092dcd5d3fe82a31541a08ef2eb8833` (3 files; the wasm package is the same bytes with
+either preset, and the same bytes as in the first build). The compiled Aztec contracts that the SDK inlines
+(`extensions/aztec/contracts/target`, built with aztec 6.0.0 at a neutral path by the 0.31.0 release build, whose artifact has the deployed class
+`0x18936246…`): `crisp_aztec-CrispAztec.json` `c3e93aa7…`, `crisp_aztec_votes-CrispAztecVotes.json` `6bb3db4c…`, `crisp_fpc-CrispFpc.json`
+`4ced5efd…`, `zkpassport_registry_contract-ZKPassportRegistry.json` `0efe6963…`. Replace them with the deployed artifact if its class differs
+(`bin/crisp-signal-install-keeper` refuses a checkout whose class differs).
 
 ### Updating the keeper checkout (a new release, a new `CrispAztec` class)
 
 The keeper can use only the `CrispAztec` class the SDK inlines. The deployment is made from class `0x18936246e58e0ac4a650fe817eb35f3e481deed84782697bf29ebffe397385fc`
-(`crispAztec.classId` in `extensions/aztec/e2e/mainnet-inputs.json`); the checkout staged first holds `0x167b…7d3d`, which the host's keeper
-would refuse every round of. To replace it, in two steps, the first on a machine with the toolchain (pnpm, nargo 1.0.0-rc.3, bb 6.0.0,
+(`crispAztec.classId` in `extensions/aztec/e2e/mainnet-inputs.json`); the checkout the host started with held `0x167b…7d3d`, which the keeper would
+have refused every round of; the bundle above holds the deployed class. To replace it again, in two steps, the first on a machine with the toolchain (pnpm, nargo 1.0.0-rc.3, bb 6.0.0,
 wasm-pack, Aztec CLI 6.0.0) and a clone of this repository:
 
 ```sh
 extensions/aztec/ops/bin/crisp-signal-make-keeper-bundle <release tag or commit> .       # prints the bundle's path and SHA-256
+# without the Aztec CLI: CRISP_CONTRACTS_TARGET=<dir with a release build's compiled contracts> in front of it
 scp crisp-keeper-<commit>.tgz ubuntu@<host>:/tmp/
 ```
 
