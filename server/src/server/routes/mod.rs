@@ -31,6 +31,11 @@ pub(super) fn upstream_unavailable() -> HttpResponse {
     json_message(StatusCode::SERVICE_UNAVAILABLE, "Upstream RPC unavailable")
 }
 
+/// Who may call the program server's callback (`POST /state/add-result`).
+pub struct CallbackPolicy {
+    pub loopback_only: bool,
+}
+
 pub fn setup_routes(config: &mut web::ServiceConfig) {
     state::setup_routes(config);
     voting::setup_routes(config);

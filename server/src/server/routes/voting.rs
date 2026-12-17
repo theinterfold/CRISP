@@ -23,7 +23,13 @@ use crate::server::{
     repo::parse_slot_address,
     CONFIG,
 };
-use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, Responder};
+use actix_web::{
+    body::{EitherBody, MessageBody},
+    dev::{ServiceRequest, ServiceResponse},
+    http::StatusCode,
+    middleware::{from_fn, Next},
+    web, HttpRequest, HttpResponse, Responder,
+};
 use alloy::hex::encode_prefixed;
 use alloy::primitives::{keccak256, B256, U256};
 use log::{error, info, warn};
@@ -36,6 +42,79 @@ const SELECTION_READ_COST: usize = 1;
 /// Upstream reads before an external output is stored: the E3 stage, the E3, its deadlines, and
 /// the chain time.
 const EXTERNAL_OUTPUT_READ_COST: usize = 4;
+/// A read of one stored object (up to a megabyte), of a slot's activity, and of the page of
+/// coordinates that costs one unit per this many records.
+const OBJECT_READ_COST: usize = 2;
+const STATUS_READ_COST: usize = 1;
+const COORDINATES_RECORDS_PER_UNIT: usize = 10;
+
+/// The caller's voting window, charged before the body of the request is read: the extractors run
+/// before a handler does, so a window checked in the handler is checked after the megabytes were
+/// buffered and parsed.
+async fn voting_window<B: MessageBody + 'static>(
+    request: ServiceRequest,
+    next: Next<B>,
+) -> Result<ServiceResponse<EitherBody<B>>, actix_web::Error> {
+    if let Some(limiter) = request.app_data::<web::Data<RateLimiter>>() {
+        let trust = request
+            .app_data::<web::Data<ChainRateLimiter>>()
+            .is_some_and(|chain| chain.trusts_proxy_headers());
+        let caller = identify(request.request(), trust);
+        if limiter.check_caller(&caller).is_err() {
+            warn!(
+                "Rate limit (caller) refused {} from {caller}",
+                request.path()
+            );
+            let response = HttpResponse::TooManyRequests()
+                .json(failed("Too many votes from this address, slow down"));
+            return Ok(request.into_response(response).map_into_right_body());
+        }
+    }
+    next.call(request)
+        .await
+        .map(ServiceResponse::map_into_left_body)
+}
+
+/// `/voting/broadcast`: a program whose inputs live on Aztec has none, and says so before it reads
+/// a body.
+async fn broadcast_guard<B: MessageBody + 'static>(
+    request: ServiceRequest,
+    next: Next<B>,
+) -> Result<ServiceResponse<EitherBody<B>>, actix_web::Error> {
+    // Without the voting window nothing here has a say: the handler answers (or cannot be built).
+    if request.app_data::<web::Data<RateLimiter>>().is_none() {
+        return next
+            .call(request)
+            .await
+            .map(ServiceResponse::map_into_left_body);
+    }
+    if CONFIG.is_aztec() {
+        let response = HttpResponse::BadRequest().json(failed(
+            "Inputs of this program are accepted on Aztec; stage them at /voting/remote-input",
+        ));
+        return Ok(request.into_response(response).map_into_right_body());
+    }
+    voting_window(request, next).await
+}
+
+/// `/voting/remote-input`: only a program with inputs on Aztec serves it.
+async fn remote_input_guard<B: MessageBody + 'static>(
+    request: ServiceRequest,
+    next: Next<B>,
+) -> Result<ServiceResponse<EitherBody<B>>, actix_web::Error> {
+    if request.app_data::<web::Data<RateLimiter>>().is_none() {
+        return next
+            .call(request)
+            .await
+            .map(ServiceResponse::map_into_left_body);
+    }
+    if !CONFIG.is_aztec() {
+        return Ok(request
+            .into_response(HttpResponse::NotFound().finish())
+            .map_into_right_body());
+    }
+    voting_window(request, next).await
+}
 
 pub fn setup_routes(config: &mut web::ServiceConfig) {
     config.service(
@@ -68,18 +147,28 @@ pub fn setup_routes(config: &mut web::ServiceConfig) {
         web::scope("/voting")
             .service(
                 web::resource("/broadcast")
-                    .app_data(crate::server::payloads::encrypted_json())
+                    .app_data(crate::server::payloads::staging_json())
+                    .wrap(from_fn(broadcast_guard))
                     .route(web::post().to(broadcast_encrypted_vote)),
             )
             .route(
                 "/availability/{job_id}",
                 web::get().to(get_availability_status),
             )
-            .route("/status", web::post().to(get_vote_status))
-            .route("/selection", web::post().to(get_input_selection))
+            .service(
+                web::resource("/status")
+                    .app_data(crate::server::payloads::read_json())
+                    .route(web::post().to(get_vote_status)),
+            )
+            .service(
+                web::resource("/selection")
+                    .app_data(crate::server::payloads::read_json())
+                    .route(web::post().to(get_input_selection)),
+            )
             .service(
                 web::resource("/remote-input")
-                    .app_data(crate::server::payloads::encrypted_json())
+                    .app_data(crate::server::payloads::staging_json())
+                    .wrap(from_fn(remote_input_guard))
                     .route(web::post().to(stage_remote_input)),
             )
             .route("/remote-input/config", web::get().to(remote_input_config))
@@ -127,15 +216,49 @@ fn availability_error(e3_key: &str, error: &anyhow::Error) -> HttpResponse {
     ))
 }
 
+#[derive(Deserialize)]
+struct ObjectQuery {
+    /// A round: look in the bytes staged for it too (`GET /availability/objects/{hash}?e3_id=`).
+    e3_id: Option<String>,
+}
+
+/// The bytes behind a content hash: an output this server holds, and with `?e3_id=` the ciphertext
+/// staged for that round, which is served as soon as it is attested, not once the Aztec epoch that
+/// holds its input is proven. A staged object is public in the end (it is posted to Avail), and
+/// the caller checks the bytes against the hash, so a client can tell a slot's head from one it
+/// merely cannot read yet.
 async fn get_available_object(
+    request: HttpRequest,
     content_hash: web::Path<String>,
+    query: web::Query<ObjectQuery>,
     availability: web::Data<AvailabilityService>,
+    limiter: web::Data<ChainRateLimiter>,
 ) -> impl Responder {
+    if let Err(refusal) = charge(
+        &request,
+        &limiter,
+        OBJECT_READ_COST,
+        "/availability/objects",
+    ) {
+        return refusal;
+    }
     let normalized = content_hash.strip_prefix("0x").unwrap_or(&content_hash);
     if normalized.len() != 64 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return HttpResponse::BadRequest().body("Invalid content hash");
     }
-    match availability.object(&content_hash) {
+    let found = availability
+        .object(&content_hash)
+        .and_then(|held| match (held, &query.e3_id) {
+            (Some(bytes), _) => Ok(Some(bytes)),
+            (None, Some(e3_id)) => {
+                let Ok(e3_id) = e3_id_to_u256(e3_id) else {
+                    return Ok(None);
+                };
+                availability.remote_object(e3_id, B256::from_str(&format!("0x{normalized}"))?)
+            }
+            (None, None) => Ok(None),
+        });
+    match found {
         Ok(Some(bytes)) => HttpResponse::Ok()
             .content_type("application/octet-stream")
             .body(bytes),
@@ -292,8 +415,8 @@ async fn post_cover_seal(
 }
 
 /// Inputs per page of `GET /availability/coordinates/{e3_id}`.
-const COORDINATES_DEFAULT_LIMIT: usize = 1_000;
-const COORDINATES_MAX_LIMIT: usize = 5_000;
+const COORDINATES_DEFAULT_LIMIT: usize = 200;
+const COORDINATES_MAX_LIMIT: usize = 500;
 
 #[derive(Deserialize)]
 struct CoordinatesQuery {
@@ -315,19 +438,32 @@ async fn get_coordinates(
     let Ok(e3_id) = canonical_e3_id(&e3_id).and_then(|id| e3_id_to_u256(&id)) else {
         return HttpResponse::BadRequest().body("Invalid round id");
     };
-    if let Err(refusal) = charge(
-        &request,
-        &limiter,
-        SELECTION_READ_COST,
-        "/availability/coordinates",
-    ) {
-        return refusal;
-    }
     let limit = query
         .limit
         .unwrap_or(COORDINATES_DEFAULT_LIMIT)
         .clamp(1, COORDINATES_MAX_LIMIT);
-    match availability.leaf_coordinates(e3_id, query.from, limit) {
+    // Charged for the records it reads and renders, before it reads them.
+    if let Err(refusal) = charge(
+        &request,
+        &limiter,
+        SELECTION_READ_COST + limit.div_ceil(COORDINATES_RECORDS_PER_UNIT),
+        "/availability/coordinates",
+    ) {
+        return refusal;
+    }
+    // A sled read and a JSON decode for each record: off the async workers.
+    let from = query.from;
+    let reader = availability.clone().into_inner();
+    let page = web::block(move || reader.leaf_coordinates(e3_id, from, limit)).await;
+    let page = match page {
+        Ok(page) => page,
+        Err(error) => {
+            error!("[e3_id={e3_id}] The Avail coordinates read was cancelled: {error}");
+            return HttpResponse::ServiceUnavailable()
+                .body("The Avail coordinates are unavailable");
+        }
+    };
+    match page {
         Ok(Some(page)) => HttpResponse::Ok().json(page),
         Ok(None) => HttpResponse::NotFound().finish(),
         Err(error) => {
@@ -395,9 +531,14 @@ async fn put_external_output(
 /// indistinguishable from a vote by design, and the server does not track who submitted what.
 /// A client that wants "did I vote" must remember its own submissions.
 async fn get_vote_status(
+    http_request: HttpRequest,
     data: web::Json<VoteStatusRequest>,
     store: web::Data<AppData>,
+    limiter: web::Data<ChainRateLimiter>,
 ) -> impl Responder {
+    if let Err(refusal) = charge(&http_request, &limiter, STATUS_READ_COST, "/voting/status") {
+        return refusal;
+    }
     let request = data.into_inner();
     let e3_id = match canonical_e3_id(&request.round_id) {
         Ok(e3_id) => e3_id,
@@ -508,18 +649,11 @@ async fn broadcast_encrypted_vote(
             "Inputs of this program are accepted on Aztec; stage them at /voting/remote-input",
         ));
     }
-    // Same identity rule as the read routes, and it matters more here: this window is what stops
-    // one caller spending the relay's gas. A forgeable key is no key at all — see `identify`.
+    // The caller's window was charged before the body was read (`voting_window`): it is what stops
+    // one caller spending the relay's gas, and it does not depend on a handler being reached. A
+    // later global reservation is returned if validation or infrastructure fails before a durable
+    // availability job is admitted.
     let caller = identify(&request, CONFIG.trust_proxy_headers);
-
-    // Caller admission only. A later global reservation is returned if validation or
-    // infrastructure fails before a durable availability job is admitted.
-    if limiter.check_caller(&caller).is_err() {
-        warn!("Rate limit (caller) refused a broadcast from {caller}");
-        return HttpResponse::TooManyRequests()
-            .json(failed("Too many votes from this address, slow down"));
-    }
-
     let vote = data.into_inner();
     let e3_id = match e3_id_to_u256(&vote.round_id) {
         Ok(e3_id) => e3_id,
@@ -590,18 +724,13 @@ async fn broadcast_encrypted_vote(
 async fn stage_remote_input(
     request: HttpRequest,
     data: web::Json<RemoteInputSubmission>,
-    limiter: web::Data<RateLimiter>,
     availability: web::Data<AvailabilityService>,
 ) -> impl Responder {
     if !CONFIG.is_aztec() {
         return HttpResponse::NotFound().finish();
     }
+    // The caller's window was charged before the body was read (`voting_window`).
     let caller = identify(&request, CONFIG.trust_proxy_headers);
-    if limiter.check_caller(&caller).is_err() {
-        warn!("Rate limit (caller) refused a remote input from {caller}");
-        return HttpResponse::TooManyRequests()
-            .json(failed("Too many votes from this address, slow down"));
-    }
 
     let submission = data.into_inner();
     let e3_id = match e3_id_to_u256(&submission.round_id) {
@@ -633,6 +762,7 @@ async fn stage_remote_input(
             commitment,
             parent_index_plus_one: submission.parent_index_plus_one,
             staging_pass: submission.staging_pass,
+            caller,
         })
         .await
     {
@@ -650,7 +780,7 @@ async fn stage_remote_input(
 /// Where to submit a staged input: the remote chain, its contract, and the address that signs
 /// the attestation. 404 when this server serves the L1 program.
 async fn remote_input_config(availability: web::Data<AvailabilityService>) -> impl Responder {
-    let (Some((signer, public_key)), Some(node), Ok(contract), Some(staging_max_requests)) = (
+    let (Some((signer, public_key)), Some(_), Ok(contract), Some(staging_max_requests)) = (
         availability.remote_signer(),
         CONFIG.aztec_node_url.as_deref(),
         CONFIG.aztec_contract(),
@@ -667,7 +797,13 @@ async fn remote_input_config(availability: web::Data<AvailabilityService>) -> im
         .to_string(),
         chain_id: CONFIG.chain_id,
         program: CONFIG.e3_program_address.clone(),
-        aztec_node_url: node.to_string(),
+        // The server's own node URL can carry a paid plan's key: only the one named public is served.
+        aztec_node_url: CONFIG
+            .aztec_public_node_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned),
         aztec_contract: encode_prefixed(contract),
         signer: signer.to_string(),
         signer_public_key: encode_prefixed(public_key),
@@ -702,7 +838,7 @@ mod tests {
         rate_limit::ChainRateLimiter,
     };
     use actix_web::{http::StatusCode, test, web, App};
-    use alloy_primitives::Address;
+    use alloy_primitives::{keccak256, Address, U256};
     use e3_sdk::indexer::SharedStore;
     use serde_json::json;
     use std::sync::Arc;
@@ -818,5 +954,100 @@ mod tests {
         assert_eq!(unknown_round.status(), StatusCode::NOT_FOUND);
         let malformed_hash = test::call_service(&app, request("5", "0x1234")).await;
         assert_eq!(malformed_hash.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// The caller's window is charged before the body is read: a caller over its window is refused
+    /// without its body being buffered or parsed, which is what keeps a few connections that each
+    /// send megabytes from using up the host's memory.
+    #[actix_web::test]
+    async fn the_voting_window_is_charged_before_the_body_is_read() {
+        use crate::server::rate_limit::RateLimiter;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static REACHED: AtomicUsize = AtomicUsize::new(0);
+        async fn handler(_: web::Json<serde_json::Value>) -> actix_web::HttpResponse {
+            REACHED.fetch_add(1, Ordering::SeqCst);
+            actix_web::HttpResponse::Ok().finish()
+        }
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(RateLimiter::with_limits(2, 100)))
+                .app_data(web::Data::new(ChainRateLimiter::with_trust(false)))
+                .service(
+                    web::resource("/staging")
+                        .app_data(crate::server::payloads::staging_json())
+                        .wrap(actix_web::middleware::from_fn(super::voting_window))
+                        .route(web::post().to(handler)),
+                ),
+        )
+        .await;
+        let post = |body: Vec<u8>| {
+            test::TestRequest::post()
+                .uri("/staging")
+                .peer_addr("203.0.113.9:1111".parse().unwrap())
+                .insert_header(("content-type", "application/json"))
+                .set_payload(body)
+                .to_request()
+        };
+        for _ in 0..2 {
+            let response = test::call_service(&app, post(b"{}".to_vec())).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        // Over the window, with a body that is not JSON at all: refused as a rate limit, not as a
+        // parse failure, and the handler is not reached.
+        let response = test::call_service(&app, post(vec![b'x'; 1 << 20])).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(REACHED.load(Ordering::SeqCst), 2);
+        // Another caller has its own window.
+        let other = test::TestRequest::post()
+            .uri("/staging")
+            .peer_addr("203.0.113.10:1111".parse().unwrap())
+            .insert_header(("content-type", "application/json"))
+            .set_payload(b"{}".to_vec())
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, other).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    /// A ciphertext is served by its hash and round as soon as the server attested it: the Aztec
+    /// epoch that proves the input is not waited for, so a client can tell a slot's head from one
+    /// it merely cannot read yet. Only the round that staged it, and only bytes of that hash.
+    #[actix_web::test]
+    async fn a_staged_ciphertext_is_served_by_round_and_hash_at_once() {
+        use crate::server::data_availability::tests::{default_relay, test_service_on};
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let service = test_service_on(&db, 1 << 30, default_relay());
+        let bytes = vec![0x5a; 4_000];
+        let hash = keccak256(&bytes);
+        service
+            .admit_remote_object(U256::from(5), hash, &bytes, 100)
+            .unwrap();
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(service))
+                .app_data(web::Data::new(ChainRateLimiter::with_trust(false)))
+                .configure(super::setup_routes),
+        )
+        .await;
+        let get = |uri: String| {
+            test::TestRequest::get()
+                .uri(&uri)
+                .peer_addr("203.0.113.9:1111".parse().unwrap())
+                .to_request()
+        };
+        let served =
+            test::call_service(&app, get(format!("/availability/objects/{hash}?e3_id=5"))).await;
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(test::read_body(served).await.as_ref(), bytes.as_slice());
+        // Not by hash alone, and not for another round.
+        for uri in [
+            format!("/availability/objects/{hash}"),
+            format!("/availability/objects/{hash}?e3_id=6"),
+            format!("/availability/objects/0x{}?e3_id=5", "11".repeat(32)),
+        ] {
+            let response = test::call_service(&app, get(uri.clone())).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
     }
 }

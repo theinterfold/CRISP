@@ -24,6 +24,8 @@ actix-web = "=4.11.0"
 
 # Async and networking
 reqwest.workspace = true
+futures-util = { version = "=0.3.31", default-features = false }
+bytes = "=1.11.1"
 tokio.workspace = true
 
 # Cryptography and blockchain

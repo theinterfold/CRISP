@@ -676,6 +676,8 @@ pub(super) async fn run_ingest<S: DataStore>(
     let mut reported_missing = HashMap::<String, (u64, B256)>::new();
     let mut last_liveness = HashMap::<String, Instant>::new();
     let mut recovery_tried = HashMap::<String, Instant>::new();
+    // When a round was first seen with its computation submitted and no output yet.
+    let mut submitted_since = HashMap::<String, Instant>::new();
     let mut release_clock = ReleaseClock::default();
     let interfold =
         InterfoldContractFactory::create_read(&CONFIG.http_rpc_url, &CONFIG.interfold_address)
@@ -732,6 +734,42 @@ pub(super) async fn run_ingest<S: DataStore>(
                     }
                 }
             }
+            if matches!(status.as_str(), COMPUTING | PUBLISHING_CIPHERTEXT) {
+                // The program server has the request. If it failed, or its callback was lost, nothing
+                // else asks again until a restart: after `COMPUTE_RETRY_SECONDS` without an output,
+                // the round is submitted again (a repeat can redo proof work, never publish twice).
+                let since = *submitted_since
+                    .entry(e3_id.clone())
+                    .or_insert_with(Instant::now);
+                let held = e3_id_to_u256(&e3_id)
+                    .map(|round| availability.compute_output_received(round))
+                    .unwrap_or(true);
+                if CONFIG.compute_retry_seconds > 0
+                    && !held
+                    && since.elapsed() >= Duration::from_secs(CONFIG.compute_retry_seconds)
+                {
+                    let message = format!(
+                        "the computation was submitted more than {} s ago and no output arrived; submitting it again",
+                        CONFIG.compute_retry_seconds
+                    );
+                    error!("[e3_id={e3_id}] ALERT: {message}");
+                    crate::server::alerts::raise(
+                        crate::server::alerts::Severity::Critical,
+                        "compute_retried",
+                        Some(&e3_id),
+                        &message,
+                    );
+                    submitted_since.remove(&e3_id);
+                    if let Err(error) = CrispE3Repository::new(store.clone(), &e3_id)
+                        .update_status(EXPIRED)
+                        .await
+                    {
+                        warn!("[e3_id={e3_id}] Could not reset the round for another computation: {error:#}");
+                    }
+                }
+                continue;
+            }
+            submitted_since.remove(&e3_id);
             if !matches!(status.as_str(), ACTIVE | EXPIRED) {
                 continue;
             }

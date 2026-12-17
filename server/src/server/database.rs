@@ -148,6 +148,37 @@ fn sync_directory(dir: &Path) -> Result<(), DatabaseError> {
     Ok(())
 }
 
+/// Sync the files of a directory that changed at or after `since`, then the directory, and say how
+/// many files that was. For the large values sled writes as files of their own: one that was
+/// written a moment ago is on the disk when this returns, without syncing all of them each time.
+/// A missing directory holds none.
+pub(crate) fn sync_files_since(
+    dir: &Path,
+    since: std::time::SystemTime,
+) -> Result<usize, DatabaseError> {
+    let entries = match fs::read_dir(dir) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        entries => entries?,
+    };
+    let mut synced = 0;
+    for entry in entries {
+        let result = entry.and_then(|entry| {
+            let metadata = entry.metadata()?;
+            if metadata.is_file() && metadata.modified()? >= since {
+                File::open(entry.path())?.sync_all()?;
+                return Ok(1);
+            }
+            Ok(0)
+        });
+        match result {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            result => synced += result?,
+        }
+    }
+    File::open(dir)?.sync_all()?;
+    Ok(synced)
+}
+
 /// Copy a stopped server's database into a new directory, without the old page copies that sled
 /// keeps on disk. The copy can still be up to about three times the size of the data. The copy
 /// gets the name `to` only when it is complete and on the disk, so a failed run or a crash never

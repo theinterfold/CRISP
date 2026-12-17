@@ -131,18 +131,31 @@ fn amount(value: Option<&[u8]>) -> u128 {
 }
 
 fn record(value: Option<&[u8]>) -> Option<Last> {
-    value.filter(|bytes| bytes.len() == 44).map(|bytes| Last {
+    value.filter(|bytes| bytes.len() >= 44).map(|bytes| Last {
         issued: u32::from_be_bytes(bytes[..4].try_into().expect("four bytes")),
         expires_at: u64::from_be_bytes(bytes[4..12].try_into().expect("eight bytes")),
-        nullifier: U256::from_be_slice(&bytes[12..]),
+        nullifier: U256::from_be_slice(&bytes[12..44]),
     })
 }
 
-fn encode(last: Last) -> [u8; 44] {
-    let mut value = [0u8; 44];
+/// What the last ticket was counted for, to give it back when it lapses unspent: its cost and the
+/// UTC day it was counted in. Absent in a record from before it was kept (nothing is given back).
+fn counted(value: Option<&[u8]>) -> Option<(u128, u64)> {
+    value.filter(|bytes| bytes.len() >= 68).map(|bytes| {
+        (
+            u128::from_be_bytes(bytes[44..60].try_into().expect("sixteen bytes")),
+            u64::from_be_bytes(bytes[60..68].try_into().expect("eight bytes")),
+        )
+    })
+}
+
+fn encode(last: Last, cost: u128, day: u64) -> [u8; 68] {
+    let mut value = [0u8; 68];
     value[..4].copy_from_slice(&last.issued.to_be_bytes());
     value[4..12].copy_from_slice(&last.expires_at.to_be_bytes());
-    value[12..].copy_from_slice(&last.nullifier.to_be_bytes::<32>());
+    value[12..44].copy_from_slice(&last.nullifier.to_be_bytes::<32>());
+    value[44..60].copy_from_slice(&cost.to_be_bytes());
+    value[60..68].copy_from_slice(&day.to_be_bytes());
     value
 }
 
@@ -165,12 +178,19 @@ impl FeeLedger {
     /// Whether a ticket of `cost` fits the budgets of the round and the day. A read, for refusing
     /// before work is done: `take` decides.
     pub fn has_budget(&self, claim: &Claim) -> sled::Result<Result<(), Refusal>> {
-        let round = amount(self.rounds.get(claim.e3_id.to_be_bytes::<32>())?.as_deref());
-        let day = amount(
-            self.days
-                .get((claim.now / SECONDS_PER_DAY).to_be_bytes())?
-                .as_deref(),
-        );
+        let mut round = amount(self.rounds.get(claim.e3_id.to_be_bytes::<32>())?.as_deref());
+        let today = claim.now / SECONDS_PER_DAY;
+        let mut day = amount(self.days.get(today.to_be_bytes())?.as_deref());
+        // What `take` would give back of the credential's lapsed ticket.
+        let stored = self.credentials.get(claim.credential.key(claim.e3_id))?;
+        if let (Credential::Pass(_), Some((cost, counted_day))) =
+            (claim.credential, counted(stored.as_deref()))
+        {
+            round = round.saturating_sub(cost);
+            if counted_day == today {
+                day = day.saturating_sub(cost);
+            }
+        }
         Ok(Self::budgets(claim, round, day))
     }
 
@@ -195,7 +215,8 @@ impl FeeLedger {
         let day = claim.now / SECONDS_PER_DAY;
         let outcome = (&self.credentials, &self.rounds, &self.days).transaction(
             |(credentials, rounds, days)| {
-                let held = record(credentials.get(credential_key)?.as_deref());
+                let stored = credentials.get(credential_key)?;
+                let held = record(stored.as_deref());
                 let issued = held.map_or(0, |last| last.issued);
                 if let Some(last) = held {
                     if last.issued > claim.reissues {
@@ -205,18 +226,34 @@ impl FeeLedger {
                         return Ok(Err(Refusal::Outstanding));
                     }
                 }
-                let round = amount(rounds.get(round_key)?.as_deref());
-                let today = amount(days.get(day.to_be_bytes())?.as_deref());
+                let mut round = amount(rounds.get(round_key)?.as_deref());
+                let mut today = amount(days.get(day.to_be_bytes())?.as_deref());
+                // A pass's previous ticket has lapsed, and the issuer established that it was not
+                // spent (`ensure_unused`): it can never be, so its share of the budgets is given
+                // back to be counted again by the ticket that replaces it. A registration's is not:
+                // one that was included and reverted did spend its fee.
+                if let (Credential::Pass(_), Some((cost, counted_day))) =
+                    (claim.credential, counted(stored.as_deref()))
+                {
+                    round = round.saturating_sub(cost);
+                    if counted_day == day {
+                        today = today.saturating_sub(cost);
+                    }
+                }
                 if let Err(refusal) = Self::budgets(&claim, round, today) {
                     return Ok(Err(refusal));
                 }
                 credentials.insert(
                     &credential_key[..],
-                    &encode(Last {
-                        issued: issued + 1,
-                        expires_at: claim.expires_at,
-                        nullifier: claim.nullifier,
-                    })[..],
+                    &encode(
+                        Last {
+                            issued: issued + 1,
+                            expires_at: claim.expires_at,
+                            nullifier: claim.nullifier,
+                        },
+                        claim.cost,
+                        day,
+                    )[..],
                 )?;
                 rounds.insert(
                     &round_key[..],
@@ -532,5 +569,77 @@ mod tests {
             Err(Refusal::DailyBudget)
         );
         assert_eq!(ledger.has_budget(&probe(3, old_day)).unwrap(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod lapse_tests {
+    use super::*;
+
+    const ROUND: U256 = U256::from_limbs([7, 0, 0, 0]);
+    const NOW: u64 = 1_900_000_000;
+    const LIFE: u64 = 1_200;
+
+    fn ask(credential: Credential, step: u64) -> Claim {
+        Claim {
+            e3_id: ROUND,
+            credential,
+            reissues: 2,
+            cost: 3,
+            // A round budget of exactly three tickets.
+            round_budget: 9,
+            ordinary_round_budget: 9,
+            daily_budget: 3_000,
+            priority: false,
+            now: NOW + LIFE * step,
+            chain_time: NOW + LIFE * step + u64::from(step > 0),
+            expires_at: NOW + LIFE * (step + 1),
+            nullifier: U256::from(0x99),
+        }
+    }
+
+    fn ledger() -> FeeLedger {
+        FeeLedger::open(&sled::Config::new().temporary(true).open().unwrap()).unwrap()
+    }
+
+    /// A pass whose tickets lapse unused takes the budget of one ticket, not of every ticket it was
+    /// given: the ones that lapsed can never be spent, so a voter who never sends a transaction does
+    /// not use up the round's budget.
+    #[test]
+    fn a_lapsed_unused_pass_ticket_gives_its_budget_back() {
+        let ledger = ledger();
+        let pass = Credential::Pass(B256::repeat_byte(1));
+        for step in 0..3 {
+            assert_eq!(ledger.has_budget(&ask(pass, step)).unwrap(), Ok(()));
+            assert_eq!(ledger.take(ask(pass, step)).unwrap(), Ok(()), "{step}");
+        }
+        // Three tickets issued, one of them still spendable: two more voters fit in the budget.
+        for tag in 2..4 {
+            let other = Credential::Pass(B256::repeat_byte(tag));
+            assert_eq!(ledger.take(ask(other, 3)).unwrap(), Ok(()));
+        }
+        assert_eq!(
+            ledger
+                .take(ask(Credential::Pass(B256::repeat_byte(9)), 3))
+                .unwrap(),
+            Err(Refusal::RoundBudget)
+        );
+    }
+
+    /// A registration whose ticket lapsed may have been included and reverted, which spends the
+    /// fee: nothing is given back for it.
+    #[test]
+    fn a_lapsed_registration_ticket_keeps_its_budget() {
+        let ledger = ledger();
+        let document = Credential::Identifier(B256::repeat_byte(1));
+        for step in 0..3 {
+            assert_eq!(ledger.take(ask(document, step)).unwrap(), Ok(()), "{step}");
+        }
+        assert_eq!(
+            ledger
+                .take(ask(Credential::Pass(B256::repeat_byte(2)), 3))
+                .unwrap(),
+            Err(Refusal::RoundBudget)
+        );
     }
 }

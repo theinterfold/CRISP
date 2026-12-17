@@ -150,7 +150,10 @@ static CALL_LIST_DECODERS: [CallListDecoder; 6] = [
 ///
 /// Fails closed: an unrecognised selector is refused rather than forwarded, because "we could not
 /// tell what this reaches" and "this reaches nothing" are not the same answer.
-fn multicall3_targets(calldata: &[u8], depth: usize) -> Result<Vec<Address>, &'static str> {
+pub(super) fn multicall3_targets(
+    calldata: &[u8],
+    depth: usize,
+) -> Result<Vec<Address>, &'static str> {
     if depth > MAX_MULTICALL_DEPTH {
         return Err("multicall nesting is too deep");
     }

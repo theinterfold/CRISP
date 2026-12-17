@@ -170,6 +170,8 @@ pub struct RemoteInputRequest {
     pub commitment: B256,
     pub parent_index_plus_one: u64,
     pub staging_pass: StagingPassSubmission,
+    /// Who sent it, as the rate limiter knows them: junk proofs are held against the sender.
+    pub caller: String,
 }
 
 /// Why a round does not accept a staged input, judged from the chain facts of its L1 request.
@@ -487,7 +489,7 @@ impl AvailabilityService {
     /// The staged bytes are bounded like the pending objects of the L1 path. Unlike that path they
     /// are not backed by a verified proof, so the bound, the round's share of it and the caller
     /// limits of the route are all that stop unproved bytes from filling the allowance.
-    pub(super) fn admit_remote_object(
+    pub(in crate::server) fn admit_remote_object(
         &self,
         e3_id: U256,
         content_hash: B256,
@@ -503,6 +505,7 @@ impl AvailabilityService {
             lock(&self.staged_bytes).add(e3_id, ciphertext.len() as u64);
             self.remote_objects.flush()?;
         }
+        self.make_staged_durable()?;
         // A later attestation for the same bytes extends their life; an accepted input keeps them.
         self.staging_expiry.update_and_fetch(key, |held| {
             let held = held.and_then(expiry_of).unwrap_or(0);
@@ -510,6 +513,26 @@ impl AvailabilityService {
         })?;
         self.staging_expiry.flush()?;
         Ok(())
+    }
+
+    /// Put the file sled wrote for a staged ciphertext on the disk. A secure-size ciphertext is past
+    /// sled's inline threshold, so it is a file under `blobs/`, which `Tree::flush` does not sync
+    /// (recovery skips a log entry whose file is missing). The attestation outlives a crash or a
+    /// power loss, so the bytes must too, or an input the chain accepted has no bytes anywhere.
+    /// Files already synced are not synced again.
+    fn make_staged_durable(&self) -> anyhow::Result<usize> {
+        let Some(dir) = &self.blobs_dir else {
+            return Ok(0);
+        };
+        let started = std::time::SystemTime::now();
+        let since = *lock(&self.blobs_synced_at);
+        let synced = crate::server::database::sync_files_since(dir, since)
+            .map_err(|error| anyhow::anyhow!("could not sync the staged ciphertext: {error}"))?;
+        // A margin for the file system's timestamp granularity.
+        *lock(&self.blobs_synced_at) = started
+            .checked_sub(std::time::Duration::from_secs(2))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        Ok(synced)
     }
 
     /// Whether `len` more bytes fit the staging allowance, and the share of it that the round may
@@ -1151,5 +1174,41 @@ mod tests {
             .remote_object(round, keccak256(b"legacy"))
             .unwrap()
             .is_some());
+    }
+
+    /// A staged secure-size ciphertext is a file of its own under `blobs/` (past sled's inline
+    /// threshold), which `Tree::flush` does not sync; the file is synced before the attestation is
+    /// signed, and files already synced are not synced again.
+    #[test]
+    fn a_staged_ciphertext_file_is_synced_before_the_attestation_is_signed() {
+        use crate::server::data_availability::tests::{default_relay, test_service_on};
+        let dir =
+            std::env::temp_dir().join(format!("crisp-staged-blob-{:016x}", rand::random::<u64>()));
+        let db = sled::Config::new().path(&dir).open().unwrap();
+        let service = test_service_on(&db, 1 << 30, default_relay()).with_database_dir(&dir);
+        let blobs = || {
+            std::fs::read_dir(dir.join("blobs"))
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        };
+        let before = blobs();
+        let bytes = vec![0x5a; 368_666];
+        service
+            .admit_remote_object(U256::from(1), keccak256(&bytes), &bytes, 100)
+            .unwrap();
+        assert!(blobs() > before, "the ciphertext is a file of its own");
+        assert!(
+            *lock(&service.blobs_synced_at) > std::time::UNIX_EPOCH,
+            "the files were synced when the object was admitted"
+        );
+        // A second call (a margin of a couple of seconds is re-synced) still succeeds.
+        service.make_staged_durable().unwrap();
+        // The same bytes again need no new file and no sync error.
+        service
+            .admit_remote_object(U256::from(1), keccak256(&bytes), &bytes, 200)
+            .unwrap();
+        drop(service);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

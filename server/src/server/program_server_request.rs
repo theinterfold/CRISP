@@ -7,14 +7,18 @@
 use super::{repo::InputSnapshot, rpc, CONFIG};
 
 use alloy::hex::encode_prefixed;
+use bytes::Bytes;
 use e3_sdk::indexer::models::E3;
 use eyre::{bail, Context, Result};
 use serde::{Deserialize, Serialize, Serializer};
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
-/// The program server answers as soon as it has read the request body, and it allows that body
-/// 120 s to arrive. The client deadline covers the upload too, so it matches that allowance.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// An alert about a round too large for the hand-off repeats no more often than this.
+const TOO_LARGE_ALERT_REPEAT: Duration = Duration::from_secs(900);
 
 #[derive(Serialize)]
 struct ComputeRequest {
@@ -67,6 +71,101 @@ fn serialize_hex_tuple<S: Serializer>(
     )
 }
 
+/// The JSON of a compute request, written one input at a time instead of built whole: a round of
+/// thousands of secure-size inputs is gigabytes of hex, and the server holds the inputs already.
+/// The length is known before the first byte is sent, so the request has a `Content-Length`.
+struct EncodedRequest {
+    /// The JSON up to the opening bracket of `ciphertext_inputs`.
+    head: Bytes,
+    /// The JSON from the closing bracket of `ciphertext_inputs`.
+    tail: Bytes,
+    inputs: Vec<(Vec<u8>, u64)>,
+}
+
+/// `["0x<hex>",<index>]`
+fn input_element(bytes: &[u8], index: u64) -> String {
+    format!("[\"{}\",{index}]", encode_prefixed(bytes))
+}
+
+fn input_element_len(bytes: &[u8], index: u64) -> u64 {
+    // `["`, `0x`, two characters a byte, `",`, the index and `]`.
+    7 + 2 * bytes.len() as u64 + index.to_string().len() as u64
+}
+
+impl EncodedRequest {
+    fn new(mut request: ComputeRequest) -> Result<Self> {
+        let inputs = std::mem::take(&mut request.ciphertext_inputs);
+        let json = serde_json::to_string(&request)?;
+        // The key is unique: every other value is hex, a number or the URL.
+        let marker = "\"ciphertext_inputs\":[]";
+        let Some(at) = json.find(marker) else {
+            bail!("the compute request has no ciphertext_inputs to split at");
+        };
+        let split = at + marker.len() - 1;
+        Ok(Self {
+            head: Bytes::copy_from_slice(&json.as_bytes()[..split]),
+            tail: Bytes::copy_from_slice(&json.as_bytes()[split..]),
+            inputs,
+        })
+    }
+
+    /// Bytes of the whole body.
+    fn len(&self) -> u64 {
+        let elements: u64 = self
+            .inputs
+            .iter()
+            .map(|(bytes, index)| input_element_len(bytes, *index))
+            .sum();
+        let commas = self.inputs.len().saturating_sub(1) as u64;
+        self.head.len() as u64 + elements + commas + self.tail.len() as u64
+    }
+
+    /// The body as chunks: the head, each input, the tail.
+    fn into_stream(
+        self,
+    ) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send + 'static {
+        enum Next {
+            Head,
+            Input(usize),
+            Done,
+        }
+        let parts = Arc::new(self);
+        futures_util::stream::unfold((parts, Next::Head), |(parts, next)| async move {
+            let (chunk, next) = match next {
+                Next::Head => (parts.head.clone(), Next::Input(0)),
+                Next::Input(at) if at < parts.inputs.len() => {
+                    let (bytes, index) = &parts.inputs[at];
+                    let mut element = String::new();
+                    if at > 0 {
+                        element.push(',');
+                    }
+                    element.push_str(&input_element(bytes, *index));
+                    (Bytes::from(element), Next::Input(at + 1))
+                }
+                Next::Input(_) => (parts.tail.clone(), Next::Done),
+                Next::Done => return None,
+            };
+            Some((Ok(chunk), (parts, next)))
+        })
+    }
+}
+
+/// Alerts about a round whose request does not fit, at most one per round per interval.
+fn too_large_alert_due(e3_id: &str) -> bool {
+    static LAST: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    let mut last = LAST
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match last.get(e3_id) {
+        Some(at) if at.elapsed() < TOO_LARGE_ALERT_REPEAT => false,
+        _ => {
+            last.insert(e3_id.to_owned(), Instant::now());
+            true
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ProcessingResponse {
     status: String,
@@ -93,10 +192,32 @@ pub async fn run_compute(e3_id: &str, e3: E3, inputs: InputSnapshot) -> Result<(
         )),
     };
 
+    let encoded = EncodedRequest::new(request)?;
+    let length = encoded.len();
+    if length > CONFIG.program_server_max_request_bytes {
+        let message = format!(
+            "the compute request of this round is {length} bytes ({} inputs), over PROGRAM_SERVER_MAX_REQUEST_BYTES \
+             ({}); raise it together with OPENVM_MAX_REQUEST_BYTES on the program server, or the round cannot be computed",
+            encoded.inputs.len(),
+            CONFIG.program_server_max_request_bytes
+        );
+        if too_large_alert_due(e3_id) {
+            log::error!("[e3_id={e3_id}] {message}");
+            super::alerts::raise(
+                super::alerts::Severity::Page,
+                "compute_request_too_large",
+                Some(e3_id),
+                &message,
+            );
+        }
+        bail!("{message}");
+    }
     let response = rpc::HTTP
         .post(format!("{}/run_compute", CONFIG.program_server_url))
-        .timeout(REQUEST_TIMEOUT)
-        .json(&request)
+        .timeout(Duration::from_secs(CONFIG.program_server_timeout_seconds))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::CONTENT_LENGTH, length)
+        .body(reqwest::Body::wrap_stream(encoded.into_stream()))
         .send()
         .await
         .context("Error sending run compute request")?;
@@ -172,5 +293,80 @@ mod tests {
             ])
         );
         assert_eq!(json["input_parents"], json!([0, 1]));
+    }
+
+    fn request_of(inputs: Vec<(Vec<u8>, u64)>) -> ComputeRequest {
+        let n = inputs.len();
+        ComputeRequest {
+            e3_id: Some("7".to_string()),
+            chain_id: 1,
+            interfold_address: "0x28cF63B459e6218C69EA97ea7D90541cf648c715".to_string(),
+            encryption_scheme_id: vec![0x22; 32],
+            committee_public_key_hash: vec![0x33; 32],
+            params: vec![1; 256],
+            ciphertext_inputs: inputs,
+            input_commitments: vec![[0x11; 32]; n],
+            input_slots: vec![[0x01; 20]; n],
+            input_parents: vec![0; n],
+            callback_url: Some("http://127.0.0.1:4400/state/add-result".to_string()),
+        }
+    }
+
+    async fn streamed(request: ComputeRequest) -> (Vec<u8>, u64) {
+        use futures_util::StreamExt;
+        let encoded = super::EncodedRequest::new(request).unwrap();
+        let length = encoded.len();
+        let mut body = Vec::new();
+        let mut stream = std::pin::pin!(encoded.into_stream());
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        (body, length)
+    }
+
+    /// The streamed body is the JSON the program server has always been sent, byte for byte, and
+    /// its announced length is its length: the request is written an input at a time, never built
+    /// whole, so a round of thousands of inputs does not need a second copy of itself in memory.
+    #[tokio::test]
+    async fn the_streamed_request_is_the_same_json_and_its_length_is_known() {
+        for sizes in [vec![], vec![0], vec![1], vec![5, 70_000, 3], vec![9; 12]] {
+            let inputs: Vec<(Vec<u8>, u64)> = sizes
+                .iter()
+                .enumerate()
+                .map(|(index, size)| (vec![0xab; *size], index as u64 * 7))
+                .collect();
+            let (body, length) = streamed(request_of(inputs.clone())).await;
+            assert_eq!(body, serde_json::to_vec(&request_of(inputs)).unwrap());
+            assert_eq!(body.len() as u64, length);
+        }
+    }
+
+    /// What one secure-8192 input costs in the single request, against the 128 MiB that
+    /// `program-runner openvm` accepts unless `OPENVM_MAX_REQUEST_BYTES` is raised: this is why the
+    /// size is configured, checked before the request is sent, and documented.
+    #[tokio::test]
+    async fn the_size_of_a_secure_8192_round_is_what_the_documentation_says() {
+        const CIPHERTEXT: usize = 368_666;
+        let size = |inputs: usize| {
+            super::EncodedRequest::new(request_of(
+                (0..inputs)
+                    .map(|index| (vec![0xab; CIPHERTEXT], index as u64))
+                    .collect(),
+            ))
+            .unwrap()
+            .len()
+        };
+        let per_input = (size(11) - size(1)) / 10;
+        assert_eq!(
+            per_input, 737_457,
+            "the audit measured 737,457 bytes of JSON an input"
+        );
+        let default_limit = crate::config::default_program_server_max_request_bytes();
+        let fits = default_limit / per_input;
+        assert_eq!(
+            fits, 182,
+            "the program server's default holds this many inputs"
+        );
+        assert!(size(fits as usize + 1) > default_limit);
     }
 }

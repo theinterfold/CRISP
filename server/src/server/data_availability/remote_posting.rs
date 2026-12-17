@@ -36,6 +36,9 @@ pub(super) use cover_inputs::{
     avail_proof_of, AvailabilityInputs, CoordinatesPage, CoverLeaf, RangeCounts, MAX_COVER_RANGES,
 };
 
+#[cfg(test)]
+pub(super) use cover_inputs::check_bridge_proof;
+
 const LEAF_SCHEMA_VERSION: u32 = 1;
 const POST_SCHEMA_VERSION: u32 = 1;
 pub(super) const PASS_INTERVAL: Duration = Duration::from_secs(15);
@@ -760,7 +763,9 @@ impl AvailabilityService {
                         Ok(ProofStatus::Ready { abi_proof, .. }) => {
                             // A proof that fails the check the guest would run stays unfetched
                             // (the post stays `Posted`), so the next poll asks again.
-                            match cover_inputs::check_bridge_proof(&abi_proof, &record.content_hash)
+                            match self
+                                .checked_bridge_proof(&abi_proof, &record.content_hash)
+                                .await
                             {
                                 Ok(()) => {
                                     record.state = PostState::Proven {
@@ -793,7 +798,10 @@ impl AvailabilityService {
             {
                 match bridge.proof(&alternate.publication).await {
                     Ok(ProofStatus::Ready { abi_proof, .. }) => {
-                        match cover_inputs::check_bridge_proof(&abi_proof, &record.content_hash) {
+                        match self
+                            .checked_bridge_proof(&abi_proof, &record.content_hash)
+                            .await
+                        {
                             Ok(()) => {
                                 alternate.abi_proof = Some(abi_proof);
                                 ready += 1;
@@ -816,6 +824,29 @@ impl AvailabilityService {
             remote.save_post(&record)?;
         }
         Ok(ready)
+    }
+
+    /// The check a bridge proof passes before it is stored: the guest's own path check, and, when
+    /// this server serves a cover, that VectorX holds the commitment the path leads to for the
+    /// range the proof names. A proof the bridge answered before VectorX committed the range, or a
+    /// wrong one, is refused here and asked for again later, instead of being stored for good and
+    /// halting the round's cover.
+    async fn checked_bridge_proof(
+        &self,
+        abi_proof: &[u8],
+        ct_hash: &[u8; 32],
+    ) -> anyhow::Result<()> {
+        let (range_hash, commitment) = cover_inputs::check_bridge_proof(abi_proof, ct_hash)?;
+        let Some(cover) = &self.cover else {
+            return Ok(());
+        };
+        let held = cover.chain_commitment(range_hash).await?;
+        anyhow::ensure!(
+            held == commitment && held != [0; 32],
+            "VectorX does not hold the commitment the proof leads to for its range (it holds 0x{})",
+            hex::encode(held)
+        );
+        Ok(())
     }
 
     // -- the gate ----------------------------------------------------------------------------
@@ -1014,6 +1045,35 @@ pub(super) mod tests {
 
     /// Avail block and content hash.
     type Coordinates = (u32, [u8; 32]);
+
+    /// What a test of the cover reads of a post.
+    pub(in crate::server::data_availability) enum Standing {
+        Proven,
+        Posted,
+        Other,
+    }
+
+    pub(in crate::server::data_availability) fn standing(
+        service: &AvailabilityService,
+        ct_hash: [u8; 32],
+    ) -> (Standing, bool) {
+        let posting = service.remote_posting().unwrap();
+        let record = posting.post(&ct_hash).unwrap().unwrap();
+        let standing = match record.state {
+            PostState::Proven { .. } => Standing::Proven,
+            PostState::Posted { .. } => Standing::Posted,
+            _ => Standing::Other,
+        };
+        (
+            standing,
+            posting.awaiting_proof.contains_key(ct_hash).unwrap(),
+        )
+    }
+
+    /// Let the next poll ask about every post again.
+    pub(in crate::server::data_availability) fn forget_polls(service: &AvailabilityService) {
+        lock(&service.remote_posting().unwrap().polled).clear();
+    }
 
     /// Posts to nowhere: counts what it was paid for, keeps the bodies so that they can be read
     /// back, and hands out the bridge proof (the content hash) once told to.
