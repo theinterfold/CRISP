@@ -1,0 +1,24 @@
+# Default deny: only root (uid 0), the operator account (ubuntu, uid 1000, which also runs CRISP governance) and ec2-instance-connect
+# (uid 109) may reach the EC2 metadata service (IMDS). It serves the instance profile, which reads every /crisp-signal/mainnet/* parameter, so any other uid
+# (the Signal services, the tunnel, caddy, a service installed next year) is refused. root is the secrets loader, cloud-init and the
+# SSM agent. uid 109 is ec2-instance-connect: Ubuntu's ssh.service drop-in starts sshd with `AuthorizedKeysCommand
+# /usr/share/ec2-instance-connect/eic_run_authorized_keys` as that user (`sshd -T` does not show it: the option is on the command
+# line), which fetches the keys pushed by `aws ec2-instance-connect send-ssh-public-key` from the IMDS. Blocking it would end that way
+# in. Raise the allowance deliberately: add the uid to the set.
+#
+# `meta skuid` is the owner of the socket, so the rule covers the server (a plain process under systemd) and anything it spawns (bb).
+# A packet with no owning socket (kernel replies, forwarded container traffic) never matches: containers on this host are not covered
+# here; lowering the instance's metadata hop limit to 1 (`aws ec2 modify-instance-metadata-options --http-put-response-hop-limit 1`)
+# closes that path for them. The monitor probes the address as uid 10420 and goes CRIT if it connects.
+#
+# Re-loading replaces the table: `table` creates it if absent so that `delete table` always has something to delete.
+table inet crisp_signal
+delete table inet crisp_signal
+table inet crisp_signal {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta skuid != { 0, 109, 1000 } ip daddr 169.254.169.254 meta l4proto tcp reject with tcp reset
+		meta skuid != { 0, 109, 1000 } ip daddr 169.254.169.254 drop
+		meta skuid != { 0, 109, 1000 } ip6 daddr fd00:ec2::254 drop
+	}
+}

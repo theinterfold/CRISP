@@ -99,7 +99,8 @@ pub struct Config {
     pub avail_consolidate_ranges: bool,
     /// The OpenVM worker that proves the availability guest ("guest B") of a program that enforces
     /// Avail availability on L1 (`availImageId() != 0`); the same binary and interface as the
-    /// compute guest's (`interfold-openvm-prover prove`). Required for such a program.
+    /// compute guest's (`interfold-openvm-prover prove`). Optional: without it the cover waits for a seal
+    /// submitted to `POST /availability/cover-seal/{e3_id}` (proved by `scripts/prove-cover.sh`).
     #[serde(default)]
     pub cover_prover_bin: Option<String>,
     /// A CUDA build of the worker, used when `probe` finds a working GPU. Optional.

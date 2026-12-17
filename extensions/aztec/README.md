@@ -11,6 +11,7 @@ step is permissionless (`keeper/`). See `../README.md` for the cross-chain flow.
 | `sdk/` | `@crisp-e3/aztec`: voter client, deploy, L1 helpers, round rules and nationality commitments, log readers, generated bindings. |
 | `keeper/` | Relay service: open round, relay and publish key, close round, submit root. |
 | `ingest/` | Rust crate the CRISP server uses to read `INPUT_COMMITTED` logs. |
+| `ops/` | Host setup of the mainnet server and keeper: systemd units, SSM secrets loader, env templates, Caddy site, checks. |
 | `e2e/` | Full-round harness on the Aztec local network (`pnpm test:e2e:aztec`) and mock-document ZKPassport proof tooling. |
 
 ## Registration and nationality
@@ -75,26 +76,29 @@ compute guest (a GPU box behind an ssh tunnel, or a Mac Studio) runs one script 
    output is staged. A seal for another input, round or guest, or for a root that changed, is refused (422, 409).
 
 `scripts/prove-cover.sh <server-url> <e3>` does all three, after checking that the executable in the worker configuration is the
-pinned one and that the input and journal match the digests the server announced. It exits 3 while the round is not ready, 4 when
-it cannot be covered, 6 when a pin does not match.
+pinned one and that the input and journal match the digests the server announced. It also checks the VM commitment and does nothing if the cover is already ready. It works in `${XDG_CACHE_HOME:-~/.cache}/crisp-cover/<server>/<round>` (or `WORK_DIR`), removed after a success, and keeps the seal it proved and sends it again
+when the server is busy (429), the node is unavailable (503) or the connection fails, and a plain re-run for the same journal
+submits the kept seal without proving again. Exit codes: 0 done, 2 setup, 3 round not ready (cover still tracking), 4 cannot be covered, 5 unexpected
+answer, 6 a pin does not match, 7 input/journal digest mismatch, 8 server unreachable, 9 seal refused or not submitted.
 
-**What the operator installs**
+**What the operator installs.** `scripts/setup-cover-prover.sh` does all of it and checks it against the pins; [`docs/COVER_PROVER.md`](../../docs/COVER_PROVER.md) has the details, the cost and the list of what must be kept forever.
 
 - The availability guest's executable from the release: `guest-avail.vmexe`, whose SHA-256 and execution commitment are the
   `guest-avail` entry of [`openvm-images.json`](../../openvm-images.json). Use the released file: a local rebuild has another
-  commitment (`scripts/repro-build.sh guest-avail` reproduces it in the pinned container).
+  commitment (`scripts/repro-build.sh build guest-avail <dir>` reproduces it in the pinned container).
 - `cargo-openvm` v2.0.2 and the keys of the same OpenVM setup as the compute guest's: `cargo openvm keygen` for the application key
   and `cargo openvm setup --evm` for the Halo2 proving key, KZG parameters and verifier (`~/.openvm`). Both guests share
   `openvm.toml`, so the VM commitment is the same and the compute guest's Halo2 setup is reused; only guest B's application key and
   executable differ.
 - The worker `interfold-openvm-prover` (the compute guest's, CPU or CUDA) and a worker configuration for guest B: `prepare` and
-  `write-config` with guest B's application key and `.vmexe`, as `openvm-compile.sh` does for the compute guest. Its
+  `write-config` with guest B's application key and `.vmexe`, as `crates/cli/scripts/openvm-compile.sh` of the Interfold repository does for the compute guest. Its
   `app_commit.app_exe_commit` must equal the pinned `exe_commit`. Export `OPENVM_PROVER_BIN` (or `OPENVM_PROVER_BIN_CUDA`) and
   `OPENVM_PROVER_CONFIG` for the script; it needs `curl`, `jq` and `xxd`.
 
 The compute guest's proof and guest B's must not run at once on a machine that holds one of them: give it memory for both, or run
 them one after the other. The server alerts while a held output waits for a seal, and an error inside `AVAIL_PROOF_LEAD_SECONDS`
-plus `AVAIL_GATE_COMPUTE_MARGIN_SECONDS` of the compute deadline. A server with the memory can prove it itself: set
+plus `AVAIL_GATE_COMPUTE_MARGIN_SECONDS` of the compute deadline. `scripts/cover-real-crypto.sh` runs the whole path against the real receipt verifier on a local anvil (the real worker proves a synthetic round; a tampered seal is refused with 422, a node outage is 503).
+A server with the memory can prove it itself: set
 `COVER_PROVER_BIN` and `COVER_PROVER_CONFIG` (see `server/.env.example`); the seal of that worker is checked the same way.
 
 ## Server

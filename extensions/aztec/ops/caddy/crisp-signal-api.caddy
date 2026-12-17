@@ -1,0 +1,49 @@
+# CRISP Signal API, in front of the server on 127.0.0.1:4400. Staged: /etc/caddy/Caddyfile does not import it. To publish, add the
+# line `import /etc/caddy/crisp-signal-api.caddy` to the Caddyfile (back it up first), `caddy validate`, then `systemctl reload
+# caddy`. The DNS record must exist first, or the certificate request fails.
+#
+# - Public routes are an allow-list, derived from every call the clients make (README, "Public routes": the Signal web app on main and
+#   on the mainnet-prep branch, `@crisp-e3/sdk` 0.30.0 and `@crisp-e3/aztec`, and `scripts/prove-cover.sh`):
+#     /chain/*                          read-only L1 RPC the apps use for every read
+#     /voting/remote-input[/*]          staging, config, fee tickets
+#     /availability/*                   cover input and seal (the prover machine), objects, coordinates
+#     /rounds/public-key                POST, the committee key every cast fetches
+#     /state/previous-ciphertext        POST, the slot head a re-vote or mask reads
+#   Everything else answers 404 here, whether or not the server has it. `/state/add-result` in particular: the prover reaches it through the
+#   SSH tunnel on loopback, and from the internet it is only a way to write 4 MiB of caller text into the server's log. To open a route,
+#   add its exact path to `@public` and to the README table, with the caller that needs it.
+# - Bodies over 2 MB are refused before the server buffers them: the largest honest request is a secure-8192 staging submission of
+#   about 0.76 MiB (the server's own cap is 4 MiB), a cover seal is at most 16 KiB.
+# - CORS: the server answers it (any origin, as the web app on poll.theinterfold.com needs), so the proxy adds nothing and
+#   passes the headers through untouched, preflights included.
+# - Access log: discarded, so no address, path or header of a voter's request is written.
+# - Error log: Caddy writes `http.log.error` entries, with the client address and request headers, to its default log (the
+#   journal) when the proxy itself fails, for example while the upstream is down. A site cannot silence them. To strip the fields
+#   for every site, put this in the Caddyfile's global options (it also changes the governance site's error entries):
+#       log { format filter { wrap console; fields { request>remote_ip delete; request>client_ip delete; request>remote_port delete; request>headers delete } } }
+# - Rate-limit identity: TRUST_PROXY_HEADERS=true makes the server take the caller from actix's `realip_remote_addr`, which reads the
+#   `Forwarded` header first and `X-Forwarded-For` second. Caddy replaces X-Forwarded-For with the client's address while no
+#   `trusted_proxies` is configured (keep it so) but forwards `Forwarded` untouched, so it is removed here: otherwise any caller
+#   picks its own identity per request.
+poll-api.theinterfold.com {
+	log {
+		output discard
+	}
+
+	request_body {
+		max_size 2MB
+	}
+
+	@public path /chain/* /voting/remote-input /voting/remote-input/* /availability/* /rounds/public-key /state/previous-ciphertext
+
+	handle @public {
+		reverse_proxy 127.0.0.1:4400 {
+			header_up -Forwarded
+			header_up -X-Real-IP
+		}
+	}
+
+	handle {
+		respond "Not found" 404
+	}
+}

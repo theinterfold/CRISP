@@ -1,0 +1,63 @@
+# CRISP Signal server (PROGRAM_KIND=aztec), Ethereum and Aztec mainnet. Install as /etc/systemd/system/crisp-signal-server.service.
+#
+# Runs the binary that `crisp-signal-install-server` unpacked from the published image (pinned by digest), as governance runs its
+# extracted binary. It is not run in a container: Docker would write every secret handed to it into
+# /var/lib/docker/containers/<id>/config.v2.json, readable by the docker group and copied into volume snapshots, while an
+# EnvironmentFile read by systemd lives only in this unit's tmpfs directory and in the process's own environment.
+#
+# Secrets are fetched from SSM at every start by the loader (root, ExecStartPre) into /run/crisp-signal-server/server.env, 0600,
+# root. The `-` on EnvironmentFile is required: systemd loads the file before each command, ExecStartPre included, and the file
+# does not exist until that command wrote it. A failed loader fails the start, so the service never runs without its secrets.
+# The service's output passes through crisp-signal-redact, which strips the provider URLs and keys the libraries put in errors.
+[Unit]
+Description=CRISP Signal server (Aztec program, mainnet)
+Documentation=https://github.com/theinterfold/crisp/tree/main/extensions/aztec/ops
+Requires=crisp-signal-firewall.service
+After=network-online.target crisp-signal-firewall.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=crisp-signal
+Group=crisp-signal
+# The server keeps its sled database in ./database/server.
+WorkingDirectory=/var/lib/crisp-signal
+Restart=on-failure
+RestartSec=20
+KillMode=mixed
+TimeoutStopSec=45
+RuntimeDirectory=crisp-signal-server
+RuntimeDirectoryMode=0700
+UMask=0077
+
+ExecStartPre=+/opt/crisp-signal/bin/crisp-signal-secrets server /run/crisp-signal-server/server.env --static /etc/crisp-signal/server.env
+EnvironmentFile=/etc/crisp-signal/server.env
+EnvironmentFile=-/run/crisp-signal-server/server.env
+Environment=REDACT_ENV=PRIVATE_KEY,FEE_TICKET_KEY,AVAIL_SEED,AVAIL_SEEDS,AZTEC_NODE_URL,HTTP_RPC_URL,WS_RPC_URL
+ExecStart=/opt/crisp-signal/bin/crisp-signal-redact /opt/crisp-signal/server/current/server
+
+# 16 GB host shared with governance and no swap; bb, the staging-pass verifier, runs inside this cgroup.
+MemoryMax=6G
+CPUQuota=200%
+TasksMax=512
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/crisp-signal
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
