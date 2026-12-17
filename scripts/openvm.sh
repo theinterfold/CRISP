@@ -35,8 +35,16 @@ vm_commit() {
 # `run_refused <run-function> <fixture-directory>`: every input under `refused/` must stop the guest
 # with the error recorded beside it.
 run_refused() {
+  # A fixture without refused inputs would pass vacuously.
+  local count=0
   for input in "$2"/refused/*/input.json; do
+    [ -e "$input" ] || { echo "$2/refused holds no inputs" >&2; exit 1; }
     dir="$(dirname "$input")"
+    if [ -z "$(tr -d '[:space:]' < "$dir/error.txt")" ]; then
+      echo "$dir: error.txt is empty, so the stop could not be told from any other" >&2
+      exit 1
+    fi
+    count=$((count + 1))
     if log="$("$1" "$input" 2>&1)"; then
       echo "$dir: the availability guest completed on a refused input: $(cat "$dir/name.txt")" >&2
       exit 1
@@ -46,7 +54,7 @@ run_refused() {
       exit 1
     fi
   done
-  echo "the availability guest stops on all $(ls "$2/refused" | wc -l | tr -d ' ') refused inputs"
+  echo "the availability guest stops on all $count refused inputs"
 }
 case "$command" in
   fixture)
