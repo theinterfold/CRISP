@@ -4,6 +4,9 @@
 // without even the implied warranty of MERCHANTABILITY
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { getAddress } from 'ethers'
 import { connect, programAddress } from './context'
 import { MAINNET } from './mainnet'
@@ -12,6 +15,13 @@ import { DRY_RUN_HINT, isMainnetRules, sendEnabled } from './safety'
 
 /** Aztec addresses are BN254 field elements; `setL2Program` rejects anything at or above the modulus. */
 const FIELD_MODULUS = 21888242871839275222246405745257275088548364400416034343698204186575808495617n
+
+/**
+ * The Aztec deployment reviewed with the mainnet inputs of the Aztec driver (`extensions/aztec/e2e/mainnet-inputs.json`): the L1 program and the
+ * `crisp_aztec` address it is to be wired to. Both are empty until the Aztec side is deployed and a reviewed change pins them.
+ */
+const reviewedAztecDeployment = (): { l1Program: string; expectedAddress: string } =>
+  JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../../e2e/mainnet-inputs.json'), 'utf8')).crispAztec
 
 export type WireAction = 'set-l2' | 'bind' | 'renounce'
 
@@ -75,6 +85,24 @@ export async function wire(action: WireAction): Promise<void> {
       const l2 = given.toLowerCase()
       if (BigInt(l2) === 0n || BigInt(l2) >= FIELD_MODULUS)
         throw new Error(`${given} is not a valid Aztec address (zero or not a field element)`)
+      // On the real mainnet the address is the one the Aztec driver's reviewed inputs pin (the chain cannot check it, this one-shot call is the last chance).
+      if (chain === 'mainnet') {
+        const reviewed = reviewedAztecDeployment()
+        if (!reviewed.expectedAddress)
+          throw new Error(
+            'extensions/aztec/e2e/mainnet-inputs.json has no reviewed crispAztec.expectedAddress yet: pin it in a reviewed commit first',
+          )
+        if (BigInt(reviewed.expectedAddress) !== BigInt(l2))
+          throw new Error(
+            `CRISP_AZTEC_L2_ADDRESS ${given} is not the reviewed crispAztec.expectedAddress ${reviewed.expectedAddress} (extensions/aztec/e2e/mainnet-inputs.json)`,
+          )
+        if (!reviewed.l1Program)
+          throw new Error(
+            'extensions/aztec/e2e/mainnet-inputs.json has no reviewed crispAztec.l1Program yet: pin it (with expectedAddress) in a reviewed commit first',
+          )
+        if (getAddress(reviewed.l1Program) !== getAddress(address))
+          throw new Error(`The reviewed Aztec deployment is wired to ${reviewed.l1Program}, not to this program ${address}`)
+      }
       if (l2Program !== ethers.ZeroHash) throw new Error(`setL2Program is one-shot and the program already has ${l2Program}`)
       console.log(
         `L2 address to set: ${l2}\nCompare it with the Aztec deploy output character by character: it cannot be changed or checked on chain.`,

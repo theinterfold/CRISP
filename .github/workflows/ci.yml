@@ -158,6 +158,8 @@ jobs:
             # The Aztec SDK imports `@crisp-e3/sdk`, which build_crisp_sdk produces.
             crisp_aztec_sdk:
               - 'extensions/aztec/sdk/**'
+              # The deployment driver's unit tests run in the same job.
+              - 'extensions/aztec/e2e/**'
               # tests/rules.test.ts and tests/zkpassport.test.ts read the vendored ZKPassport fixtures.
               - 'extensions/aztec/contracts/vendor/zkpassport/core/src/fixtures.nr'
               - 'extensions/aztec/contracts/vendor/zkpassport/core/src/fixtures/proof.nr'
@@ -441,6 +443,9 @@ jobs:
 
       - name: Run the Aztec SDK tests
         run: pnpm -C extensions/aztec/sdk test
+
+      - name: Run the Aztec deployment driver tests
+        run: pnpm -C extensions/aztec/e2e test
 
   # Builds CRISP's OpenVM guest, then runs it on a fresh fixture without proving and compares the
   # digest it reveals with the native journal.
