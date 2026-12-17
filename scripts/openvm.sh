@@ -9,6 +9,45 @@ set -euo pipefail
 CRISP="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 command="${1:-}"
 shift || true
+
+# The VM commitment of `guest/openvm.toml`, which the live receipt verifier pins. The availability
+# guests must have the same one: it depends only on `openvm.toml`.
+EXPECTED_VM_COMMIT=0x009034802c4d22df352e22772fc613453a77e387b95479ef296bbef78edc588a
+
+# `vm_commit <manifest> <exe> <output-directory>`: asserts the guest's VM commitment. It needs the
+# aggregation keys of `cargo openvm setup`, so it runs only where they exist.
+vm_commit() {
+  if [ -f "$HOME/.openvm/internal_recursive.pk" ]; then
+    cargo openvm keygen --manifest-path "$1" --output-dir "$3"
+    commit="$(cargo openvm commit --manifest-path "$1" --exe "$2" --app-pk "$3/app.pk" \
+      --agg-prefix-pk "$3/agg_prefix.pk" --output-dir "$3" | sed -n 's/^vm commit: //p')"
+    if [ "$commit" != "$EXPECTED_VM_COMMIT" ]; then
+      echo "vm commit $commit, expected $EXPECTED_VM_COMMIT" >&2
+      exit 1
+    fi
+    echo "vm commit $commit"
+  else
+    cargo openvm keygen --manifest-path "$1" --app-only --output-dir "$3"
+    echo "vm commit not computed: run 'cargo openvm setup' for the aggregation keys"
+  fi
+}
+
+# `run_refused <run-function> <fixture-directory>`: every input under `refused/` must stop the guest
+# with the error recorded beside it.
+run_refused() {
+  for input in "$2"/refused/*/input.json; do
+    dir="$(dirname "$input")"
+    if log="$("$1" "$input" 2>&1)"; then
+      echo "$dir: the availability guest completed on a refused input: $(cat "$dir/name.txt")" >&2
+      exit 1
+    fi
+    if ! grep -qF "$(cat "$dir/error.txt")" <<<"$log"; then
+      echo "$dir: the availability guest stopped for another reason than '$(cat "$dir/error.txt")': $(cat "$dir/name.txt")" >&2
+      exit 1
+    fi
+  done
+  echo "the availability guest stops on all $(ls "$2/refused" | wc -l | tr -d ' ') refused inputs"
+}
 case "$command" in
   fixture)
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$CRISP/target/openvm/crisp-server}"
@@ -52,6 +91,46 @@ case "$command" in
     cd "$CRISP/guest"
     exec cargo openvm "$@"
     ;;
+  # `cargo openvm <arguments>` in the availability guest.
+  guest-avail)
+    export OPENVM_BUILD_LOCKED=1
+    cd "$CRISP/guest-avail"
+    exec cargo openvm "$@"
+    ;;
+  # Builds the availability guest and runs it, without proving, on the fixtures that
+  # `avail_cover_fixture` wrote (`cargo run --release -p avail-cover --example avail_cover_fixture
+  # -- <directory>`): each round under `guest-avail/` must reveal the digest of the journal the host
+  # predicts, and each input under `guest-avail/refused/` must stop it. Asserts that `openvm.toml`
+  # equals the compute guest's and, where the aggregation keys exist, the VM commitment.
+  guest-avail-parity)
+    fixture="${1:?Usage: pnpm openvm guest-avail-parity <fixture-directory>}/guest-avail"
+    guest="$CRISP/guest-avail"
+    out="$CRISP/target/openvm/guest-avail-parity"
+    export OPENVM_BUILD_LOCKED=1
+    cargo openvm build --manifest-path "$guest/Cargo.toml" --target-dir "$out/target" --output-dir "$out"
+    exe="$out/crisp-avail-guest.vmexe"
+    run() { cargo openvm run --manifest-path "$guest/Cargo.toml" --exe "$exe" --input "$1" "${@:2}"; }
+    for expected in "$fixture"/*/expected.txt; do
+      dir="$(dirname "$expected")"
+      revealed="$(run "$dir/input.json" | sed -n 's/^Execution output: //p')"
+      if [ "$revealed" != "$(cat "$expected")" ]; then
+        echo "$dir: the guest revealed ${revealed:-nothing}, the host expects $(cat "$expected")" >&2
+        exit 1
+      fi
+      echo "$(basename "$dir"): the guest revealed the digest of the host's journal"
+    done
+    run_refused run "$fixture"
+    cmp "$guest/openvm.toml" "$CRISP/guest/openvm.toml"
+    vm_commit "$guest/Cargo.toml" "$exe" "$out"
+    instructions="$(run "$fixture/synthetic-1024/input.json" --mode meter --output-dir "$out" | sed -n 's/^Number of instructions executed: //p')"
+    per_leaf=$((instructions / 1024))
+    echo "n = 1024: $instructions instructions, $per_leaf per leaf"
+    if [ "$per_leaf" -gt 80000 ]; then
+      echo "over the budget of 80000 instructions per leaf" >&2
+      exit 1
+    fi
+    rm -rf "$guest/openvm"
+    ;;
   contract-test)
     exec pnpm --filter @crisp-e3/contracts test --network default tests/openvm-receipt.test.ts tests/crisp.journal.test.ts "$@"
     ;;
@@ -79,37 +158,12 @@ case "$command" in
       fi
       echo "$dir: the guest revealed the host's digest"
     done
-    for input in "$fixture"/refused/*/input.json; do
-      dir="$(dirname "$input")"
-      if log="$(run "$input" 2>&1)"; then
-        echo "$dir: the availability guest completed on a refused input: $(cat "$dir/name.txt")" >&2
-        exit 1
-      fi
-      if ! grep -qF "$(cat "$dir/error.txt")" <<<"$log"; then
-        echo "$dir: the availability guest stopped for another reason than '$(cat "$dir/error.txt")': $(cat "$dir/name.txt")" >&2
-        exit 1
-      fi
-    done
-    echo "the availability guest stops on all $(ls "$fixture/refused" | wc -l | tr -d ' ') refused inputs"
+    run_refused run "$fixture"
     # The receipt identity: the VM commitment depends only on `openvm.toml`, and the live receipt
     # verifier pins the one of `guest/openvm.toml`; the same configuration lets a verifier for the
-    # availability guest reuse its Halo2 verifier. Computing the commitment needs the aggregation
-    # keys of `cargo openvm setup`, so it runs only where they exist.
+    # availability guest reuse its Halo2 verifier.
     cmp "$check/openvm.toml" "$CRISP/guest/openvm.toml"
-    if [ -f "$HOME/.openvm/internal_recursive.pk" ]; then
-      cargo openvm keygen --manifest-path "$check/Cargo.toml" --output-dir "$out"
-      commit="$(cargo openvm commit --manifest-path "$check/Cargo.toml" --exe "$exe" --app-pk "$out/app.pk" \
-        --agg-prefix-pk "$out/agg_prefix.pk" --output-dir "$out" | sed -n 's/^vm commit: //p')"
-      expected_commit=0x009034802c4d22df352e22772fc613453a77e387b95479ef296bbef78edc588a
-      if [ "$commit" != "$expected_commit" ]; then
-        echo "vm commit $commit, expected $expected_commit" >&2
-        exit 1
-      fi
-      echo "vm commit $commit"
-    else
-      cargo openvm keygen --manifest-path "$check/Cargo.toml" --app-only --output-dir "$out"
-      echo "vm commit not computed: run 'cargo openvm setup' for the aggregation keys"
-    fi
+    vm_commit "$check/Cargo.toml" "$exe" "$out"
     instructions="$(run "$fixture/cover-1024/input.json" --mode meter --output-dir "$out" | sed -n 's/^Number of instructions executed: //p')"
     per_leaf=$((instructions / 1024))
     echo "n = 1024: $instructions instructions, $per_leaf per leaf"
@@ -120,5 +174,5 @@ case "$command" in
     # `keygen` and `commit` leave their artifacts beside the manifest as well.
     rm -rf "$check/openvm"
     ;;
-  *) echo 'Usage: pnpm openvm fixture|crisp-server-build|crisp-server-test|service-build|service-check|service-start|guest-parity|avail-cover-guest-check|guest|contract-test|proof-test [arguments]' >&2; exit 2 ;;
+  *) echo 'Usage: pnpm openvm fixture|crisp-server-build|crisp-server-test|service-build|service-check|service-start|guest-parity|avail-cover-guest-check|guest|guest-avail|guest-avail-parity|contract-test|proof-test [arguments]' >&2; exit 2 ;;
 esac
