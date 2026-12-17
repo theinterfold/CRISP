@@ -55,6 +55,9 @@ function freePort(): Promise<number> {
 
 describe('Mainnet L1 sequence on an anvil fork', function () {
   let anvil: ChildProcess | undefined
+  // Why anvil stopped, if it did: reported after every test, because a script run blocks the event loop and hides the exit.
+  let anvilExit: string | undefined
+  let anvilStderr = ''
   let provider: JsonRpcProvider
   let outDir: string
   let env: Record<string, string>
@@ -69,13 +72,11 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     const args = ['--fork-url', upstream, '--port', String(port), '--chain-id', '1', '--silent']
     if (process.env.MAINNET_FORK_BLOCK) args.push('--fork-block-number', process.env.MAINNET_FORK_BLOCK)
     anvil = spawn('anvil', args, { stdio: ['ignore', 'ignore', 'pipe'] })
-    let stderr = ''
-    anvil.stderr!.on('data', (chunk) => (stderr = `${stderr}${chunk}`.slice(-2000)))
-    let exited: string | undefined
-    anvil.once('exit', (code, signal) => (exited = `code ${code}, signal ${signal}: ${stderr}`))
+    anvil.stderr!.on('data', (chunk) => (anvilStderr = `${anvilStderr}${chunk}`.slice(-2000)))
+    anvil.once('exit', (code, signal) => (anvilExit = `code ${code}, signal ${signal}: ${anvilStderr}`))
     provider = new JsonRpcProvider(forkUrl, undefined, { staticNetwork: true, batchMaxCount: 1 })
     for (let attempt = 0; ; attempt++) {
-      if (exited) throw new Error(`anvil exited before it was ready (${exited}); is it installed, and is the fork RPC reachable?`)
+      if (anvilExit) throw new Error(`anvil exited before it was ready (${anvilExit}); is it installed, and is the fork RPC reachable?`)
       try {
         await provider.getBlockNumber()
         break
@@ -97,6 +98,10 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
       CRISP_SEND: '',
       CRISP_CONFIRM_CHAIN_ID: '',
     } as Record<string, string>
+  })
+
+  afterEach(function () {
+    if (anvilExit) throw new Error(`anvil exited during the test (${anvilExit})`)
   })
 
   after(function () {
@@ -136,6 +141,17 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     const votes = run('deploy', { ...SEND, CRISP_AZTEC_KIND: 'votes' })
     expect(votes.ok).to.equal(false)
     expect(votes.output).to.contain('not deployed on mainnet')
+    // An override is allowed on the fork and printed, with the constructor arguments in force.
+    const shorter = run('deploy', { CRISP_REMOTE_FINALITY_WINDOW: '7200' })
+    expect(shorter.ok, shorter.output).to.equal(true)
+    expect(shorter.output).to.contain('Overriding reviewed inputs')
+    expect(shorter.output).to.contain(`CRISP_REMOTE_FINALITY_WINDOW=7200 (reviewed: ${MAINNET_INPUTS.CRISP_REMOTE_FINALITY_WINDOW})`)
+    expect(shorter.output).to.contain('remoteFinalityWindow: 7200')
+    expect(dry.output).to.contain(`openVmVerifier: ${MAINNET_ENV.OPENVM_RECEIPT_VERIFIER}`)
+    // A made-up image id is printed as an override before the verifier's own image id refuses it.
+    const otherImage = run('deploy', { ...SEND, OPENVM_IMAGE_ID: `0x${'11'.repeat(32)}` })
+    expect(otherImage.ok).to.equal(false)
+    expect(otherImage.output).to.contain(`OPENVM_IMAGE_ID=0x${'11'.repeat(32)} (reviewed: ${MAINNET_INPUTS.OPENVM_IMAGE_ID})`)
     const unconfirmed = run('deploy', { CRISP_SEND: 'true' })
     expect(unconfirmed.ok).to.equal(false)
     expect(unconfirmed.output).to.contain('CRISP_CONFIRM_CHAIN_ID=1')

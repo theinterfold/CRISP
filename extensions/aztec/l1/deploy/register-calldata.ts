@@ -9,7 +9,7 @@ import path from 'node:path'
 import { getAddress } from 'ethers'
 import { connect, programAddress } from './context'
 import { buildRegisterProgramProposal } from './governance'
-import { MAINNET } from './mainnet'
+import { compareWithReviewed, MAINNET } from './mainnet'
 import { isMainnetRules } from './safety'
 
 /**
@@ -62,9 +62,24 @@ async function main() {
   }
   // Every immutable the program was constructed with (each has a getter named like its constructor input), so a new one cannot be left out.
   const programFacts = [`address: ${program}`, `owner: ${await programContract.owner()}`, `l2Program: ${l2Program}`]
+  const onChain: Record<string, unknown> = {}
   for (const input of programContract.interface.deploy.inputs) {
     const name = input.name.replace(/^_/, '')
-    if (name !== 'initialOwner') programFacts.push(`${name}: ${await programContract.getFunction(name)()}`)
+    if (name === 'initialOwner') continue
+    onChain[name] = await programContract.getFunction(name)()
+    programFacts.push(`${name}: ${onChain[name]}`)
+  }
+  if (mainnet) {
+    // The DAO is asked to register this program: it must be the one deploy/mainnet-inputs.json describes.
+    const { matches, mismatches } = compareWithReviewed(onChain)
+    if (mismatches.length > 0) {
+      programFacts.push(`REVIEWED INPUTS MISMATCH: ${mismatches.join('; ')}`)
+      if (chain === 'mainnet') {
+        throw new Error(`The program differs from deploy/mainnet-inputs.json; do not propose it:\n  ${mismatches.join('\n  ')}`)
+      }
+    } else {
+      programFacts.push(`Matches deploy/mainnet-inputs.json (${matches.join(', ')})`)
+    }
   }
 
   const proposal = buildRegisterProgramProposal({

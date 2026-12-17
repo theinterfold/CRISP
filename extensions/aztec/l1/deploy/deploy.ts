@@ -6,7 +6,7 @@
 
 import { connect } from './context'
 import { namedConstructorArgs } from './constructor-args'
-import { crossCheckMainnet } from './mainnet'
+import { assertReviewedInputs, crossCheckMainnet } from './mainnet'
 import { type AztecBridge, localAztecBridge, readCrispDeployment, readDeployment, SEPOLIA_AZTEC, storeDeployment } from './networks'
 import { DRY_RUN_HINT, isMainnetRules, sendEnabled } from './safety'
 
@@ -88,7 +88,8 @@ function required(name: string): string {
  * sending anything (`crossCheckMainnet`): the Interfold and its owner, the Inbox, Outbox and rollup version against the Aztec registry's
  * canonical rollup, and the OpenVM verifier, image id and data-availability verifier against the live `CRISPProgram`.
  *
- * On mainnet the script is a dry run (every check, plus a gas estimate of the deployment) unless `CRISP_SEND=true` and
+ * On mainnet the environment must carry exactly the values of `deploy/mainnet-inputs.json` (a difference is refused; on
+ * `mainnetFork` it is printed), so a verifier, image id or timing change is a reviewed change of that file. The script is a dry run (every check, plus a gas estimate of the deployment) unless `CRISP_SEND=true` and
  * `CRISP_CONFIRM_CHAIN_ID=1` are set, and it only deploys: it never registers, binds, sets the L2 address or renounces, whoever
  * the deployer is. It prints the remaining steps (`pnpm wire:set-l2`, `pnpm governance:register-calldata`, `pnpm wire:bind`,
  * `pnpm wire:renounce`). `--network mainnetFork` runs the same code against an anvil fork (`tests/mainnet-fork.test.ts`) and
@@ -101,6 +102,7 @@ function required(name: string): string {
 export async function deploy(): Promise<void> {
   const { ethers, chain, chainId, signer: deployer, signerAddress: deployerAddress } = await connect()
   const mainnet = isMainnetRules(chain)
+  if (mainnet) assertReviewedInputs(chain, process.env)
 
   const bridge: AztecBridge = mainnet
     ? {
@@ -264,6 +266,10 @@ export async function deploy(): Promise<void> {
     }
   } else {
     const args = Object.values(constructorArgs)
+    if (mainnet) {
+      const shown = Object.entries(constructorArgs).map(([name, value]) => `${name}: ${value}`)
+      console.log(`Constructor arguments:\n  ${shown.join('\n  ')}`)
+    }
     if (mainnet && !sendEnabled(chainId)) {
       const gas = await deployer.estimateGas(await factory.getDeployTransaction(...args))
       console.log(`Deploying ${contractName} from ${deployerAddress} simulates fine (${gas} gas).\n${DRY_RUN_HINT}`)

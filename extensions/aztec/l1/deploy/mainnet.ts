@@ -135,3 +135,56 @@ export async function crossCheckMainnet(
   if (failed.length > 0) throw new Error(`Mainnet cross-checks failed:\n  ${failed.join('\n  ')}`)
   return { passed, info }
 }
+
+/** Environment variables of `deploy.ts` that carry a reviewed value, by the constructor input they end up in. */
+const CONSTRUCTOR_INPUT_ENV: Record<string, string> = {
+  openVmVerifier: 'OPENVM_RECEIPT_VERIFIER',
+  imageId: 'OPENVM_IMAGE_ID',
+  dataAvailabilityVerifier: 'DATA_AVAILABILITY_VERIFIER',
+  minVotingDuration: 'MIN_VOTING_DURATION',
+  remoteFinalityWindow: 'CRISP_REMOTE_FINALITY_WINDOW',
+  outputPipelineBudget: 'CRISP_OUTPUT_PIPELINE_BUDGET',
+  inbox: 'AZTEC_INBOX',
+  outbox: 'AZTEC_OUTBOX',
+  rollupVersion: 'AZTEC_ROLLUP_VERSION',
+}
+
+/** The inputs whose value in `env` is not the reviewed one in `mainnet-inputs.json` (unset included), as `NAME=value (reviewed: …)`. */
+export function overriddenInputs(env: Record<string, string | undefined>, reviewed: Record<string, string> = MAINNET_INPUTS): string[] {
+  return Object.entries(reviewed)
+    .filter(([name, value]) => !same(env[name] ?? '', value))
+    .map(([name, value]) => `${name}=${env[name] ?? '<unset>'} (reviewed: ${value})`)
+}
+
+/**
+ * On `mainnet` the environment may only carry the reviewed values: a change of a verifier, image id or timing is a reviewed
+ * change of `mainnet-inputs.json`, not an environment variable that nothing else would show. On `mainnetFork` an override is
+ * allowed for rehearsals and printed.
+ */
+export function assertReviewedInputs(
+  chain: string,
+  env: Record<string, string | undefined>,
+  log: (line: string) => void = console.log,
+): void {
+  const overridden = overriddenInputs(env)
+  if (overridden.length === 0) return
+  if (chain === 'mainnet') {
+    throw new Error(
+      `Inputs differ from deploy/mainnet-inputs.json; change the file in a reviewed commit instead:\n  ${overridden.join('\n  ')}`,
+    )
+  }
+  log(`Overriding reviewed inputs (fork rehearsal only):\n  ${overridden.join('\n  ')}`)
+}
+
+/** Compares a deployed program's immutables (constructor input name -> on-chain value) with the reviewed inputs. */
+export function compareWithReviewed(onChain: Record<string, unknown>): { matches: string[]; mismatches: string[] } {
+  const matches: string[] = []
+  const mismatches: string[] = []
+  for (const [input, envName] of Object.entries(CONSTRUCTOR_INPUT_ENV)) {
+    if (!(input in onChain)) {
+      mismatches.push(`${input}: not read from the program (reviewed ${envName}: ${MAINNET_INPUTS[envName]})`)
+    } else if (same(onChain[input], MAINNET_INPUTS[envName])) matches.push(input)
+    else mismatches.push(`${input}: ${onChain[input]}, reviewed ${envName}: ${MAINNET_INPUTS[envName]}`)
+  }
+  return { matches, mismatches }
+}
