@@ -5,7 +5,8 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
 // The `CrispFpc` admin: an Aztec ECDSA-K account (`@aztec-labs/accounts` EcdsaKAccount, class published like any contract) whose secp256k1 signing key is held outside
-// (a hardware or multisig signer). Deploying it needs the account's secret key and salt (they fix the address) and the signer's PUBLIC key, never the signing key: a
+// (a raw secp256k1 key on another machine: the account needs a plain signature of a sha256 digest, so a multisig, or a wallet that signs only messages or typed data, cannot
+// be the signer; `sign-admin-hash` signs from a key in a variable or a file). Deploying it needs the account's secret key and salt (they fix the address) and the signer's PUBLIC key, never the signing key: a
 // deployer account pays and sends the transaction, and the account's own auth witness provider is never asked for a signature.
 //
 // A transaction the admin sends (`set_policy`, `propose_admin`, `accept_admin`) is signed outside: the provider shows the digest to sign, takes the signature from the
@@ -56,7 +57,7 @@ export const readAdminAccountFile = (path: string): AdminAccountFile => {
 // The signature the account contract accepts
 // -----------------------------------------------------------------------------------------------------------------------------
 
-/** The secp256k1 group order's half: the account takes low-s signatures only (`sign-admin-hash` makes them, a hardware signer may not). */
+/** The secp256k1 group order's half: the account takes low-s signatures only (`sign-admin-hash` makes them; another signer may not). */
 const HALF_ORDER = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n
 
 /** What the external signer signs: `sha256` of the 32-byte outer hash, as a raw digest. */

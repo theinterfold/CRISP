@@ -18,7 +18,7 @@
 //   pnpm deploy:aztec-mainnet check-signer (--key-env VAR | --ssm-parameter NAME)   offline: the server key derives the pinned availability signer (nothing printed but the match)
 //   pnpm deploy:aztec-mainnet deploy-admin      deploy the FPC admin's ECDSA-K account (class and instance published; the deployer pays; only the signer's PUBLIC key is needed)
 //
-// Every command that sends (`bridge`, `crisp`, `fpc`) is a dry run unless `--send` is given: it checks, computes the class id and the
+// Every command that sends (`bridge`, `claim`, `crisp`, `fpc`, `deploy-admin`, `admin-call`) is a dry run unless `--send` is given: it checks, computes the class id and the
 // address, simulates, and prints what a send would cost. On an Aztec mainnet node (L1 chain 1) `--send` also needs a typed confirmation of the network:
 // the phrase the command prints (it names what is sent: the address a deployment will have, the recipient and amount of a bridge), typed at the prompt
 // or given as `--confirm <phrase>`. Nothing here sends to the Ethereum or Aztec mainnet without both.
@@ -90,7 +90,6 @@ import {
   parseEventLogs,
   type PublicClient,
   publicActions,
-  sha256,
   toHex,
 } from 'viem'
 import { mnemonicToAccount, privateKeyToAccount, publicKeyToAddress } from 'viem/accounts'
@@ -106,13 +105,23 @@ import { sharedDeployArguments } from '../../sdk/src/roundClient'
 import { getRemoteInputConfig } from '../../sdk/src/server'
 import { type AztecSession, accountKeysFromHex, connectAztec } from '../../sdk/src/session'
 import { packCircuitVersion } from '../../sdk/src/zkpassport'
+import {
+  SIGNER_CHECK_MAX_AGE_DAYS,
+  completeSignatureText,
+  reviewedValue,
+  sameNumber,
+  signerCheckEvidence,
+  signerCheckMessage,
+  utcDate,
+  verifySignerCheckEvidence,
+} from './driver-checks'
 import { AdminWallet, type ExternalSign, ExternalEcdsaKAccountContract, readAdminAccountFile, signingKeyXY } from './fpc-admin-account'
 import { E2E_DIR, REPO, ZKPASSPORT_DOMAIN, ZKPASSPORT_VALIDITY_SECONDS, paths } from './config'
 import { LOCAL_NETWORK_REGISTRY_ADDRESS, domainHash } from '../zkpassport/src/index'
 
 // -------------------------------------------------------------------------------------------------------------------------------
-// What the Aztec mainnet deployment is pinned to. Each value has a second source it is checked against (the node, the vendored
-// verifier, the contract's own README); a change here is a change of the deployment, so it goes through review.
+// What the Aztec mainnet is: the protocol facts of the rollup and of ZKPassport, each checked against the node or the vendored verifier. What the deployment is made of
+// (signers, keys, class ids, policy) is `mainnet-inputs.json`; a change to either is a change of the deployment, so it goes through review.
 // -------------------------------------------------------------------------------------------------------------------------------
 
 export const MAINNET = {
@@ -128,13 +137,6 @@ export const MAINNET = {
   preset: 'secure-8192',
   /** `keccak256(paramSetRegistry(3))` of the mainnet Interfold: what `CRISPAztecProgram.expectedParamsHash` must be. */
   paramsHash: '0x4f4025982214c2149028270dccc0ad45c24c2441a3496cdf1a29f5d1e1b908c3',
-  /** The `secure-8192` hashes in `contracts/README.md` ("The ballot proofs"), those of the circuits of @crisp-e3/sdk 0.29.0. */
-  vkHashes: {
-    encryption: '0x2d3310e93b6dbb75dce12dea382f47cac8b552cd26fe060390495c173bfeb28a',
-    crisp: '0x057ee1af2d57713a105f42ae78b645861ee996ff505fbfea8671407b4dce11d7',
-  },
-  /** The class the apps vendor (crisp-signal and crisp-mobile `zkpassport-registry/CrispAztec.json`). */
-  crispAztecClassId: '0x167b53970c14303deabbbc1ebaee6bf271ba44d1aa967574a9953f314a3a7d3d',
   maxValiditySeconds: 7n * 24n * 3600n,
 } as const
 
@@ -277,25 +279,9 @@ const required = (name: keyof typeof OPTIONS): string => {
 }
 const send = flags.send === true
 
-/**
- * The value of `name` on the mainnet: the reviewed one from `mainnet-inputs.json`. A flag or variable may repeat it (a cross-check) but not change it.
- * `pin === ''` is not pinned yet: the flag decides (undefined when there is none). Off the mainnet the file is not used.
- */
-const reviewed = (
-  mainnetChain: boolean,
-  name: keyof typeof OPTIONS,
-  pin: string,
-  same: (a: string, b: string) => boolean = (a, b) => a.toLowerCase() === b.toLowerCase(),
-) => {
-  const given = option(name)
-  if (!mainnetChain || pin === '') return given
-  if (given !== undefined && !same(given, pin))
-    throw new Error(
-      `--${name} (${given}) is not the reviewed value in mainnet-inputs.json (${pin}); change the file in a reviewed commit instead`,
-    )
-  return pin
-}
-const sameNumber = (a: string, b: string) => BigInt(a) === BigInt(b)
+/** `reviewedValue` (see `driver-checks.ts`) for the flag or variable `name`. */
+const reviewed = (mainnetChain: boolean, name: keyof typeof OPTIONS, pin: string, same?: (a: string, b: string) => boolean) =>
+  reviewedValue(mainnetChain, name, option(name), pin, same)
 
 // -------------------------------------------------------------------------------------------------------------------------------
 // Checks
@@ -1009,12 +995,14 @@ const buildCrispParams = async (
     )
   // The server signs the attestations the contract checks: before a send on the mainnet the running server must say it is that signer, on this chain and program.
   if (network.mainnet && send && !option('server-url')) {
-    const evidence = offlineSignerEvidence()
-    if (!evidence)
+    const evidence = await offlineSignerEvidence(network)
+    if (!evidence.ok)
       throw new Error(
-        'A mainnet send needs the availability signer checked: --server-url <CRISP server> (its GET /voting/remote-input/config must report the pinned signer), or, while the server has no Aztec contract to serve that from, `check-signer` run where the server key is (then --signer-checked-offline <token>, or the record it writes on this machine).',
+        `A mainnet send needs the availability signer checked: --server-url <CRISP server> (its GET /voting/remote-input/config must report the pinned signer), or, while the server has no Aztec contract to serve that from, \`check-signer\` run where the server key is (then --signer-checked-offline <evidence>, or the record it writes on this machine). ${evidence.reason}`,
       )
-    usedWaivers.push(`availability signer checked offline: ${evidence}`)
+    usedWaivers.push(
+      `availability signer checked offline (a signature of the pinned key's public key by the server key, ${evidence.description})`,
+    )
   }
   const validity = reviewed(network.mainnet, 'validity-seconds', pins.zkpassportValiditySeconds, sameNumber)
   if (network.mainnet && validity === undefined)
@@ -1057,6 +1045,13 @@ const buildCrispParams = async (
   }
   note('availability signer public key from', source)
   const signerAddress = publicKeyToAddress(`0x04${signerPublicKey.slice(2)}`)
+  // With a server on the mainnet, every field is required: a response that leaves one out must not pass by silence.
+  const fromServer = source !== 'flag' && source !== 'mainnet-inputs.json'
+  if (network.mainnet && fromServer) {
+    check(signer !== undefined, 'the server reports its signer address')
+    check(chainId !== undefined, 'the server reports its L1 chain id')
+    check(program !== undefined, 'the server reports its L1 program')
+  }
   if (signer)
     check(getAddress(signer) === signerAddress, 'the server reports the signer of that public key', `${signer} / ${signerAddress}`)
   // The server signs attestations under its own (chain, program) domain: a server wired to another chain or program (a staging one) is the wrong signer.
@@ -1231,25 +1226,33 @@ const crispMainnetChecks = async (network: Network, params: DeployParams, l1Prog
  * The admin's signature, from outside: shows the outer hash and the digest to sign, then reads `r ‖ s` at the prompt, or from `--signature-file` (the request goes to
  * `<file>.request`, and the file is polled: for a signer on another machine). The account's provider verifies what comes back before the transaction goes on.
  */
-const signatureFromTheSigner =
-  (what: string, signer: Address): ExternalSign =>
-  async ({ outerHash, digest }) => {
+const signatureFromTheSigner = (what: string, details: string[], signer: Address): ExternalSign => {
+  let asked = false
+  return async ({ outerHash, digest }) => {
+    // One call, one signature: the text below describes this call only, so a second request in the same run is refused.
+    if (asked) throw new Error('A second signature was requested in one run: nothing more is signed here')
+    asked = true
     const file = option('signature-file')
+    console.log(`\nSIGN ${what}\n${details.map((line) => `  ${line}`).join('\n')}`)
     console.log(
-      `\nSIGN ${what}\n  outer hash  ${outerHash}\n  digest      ${digest}   (sha256 of the outer hash: what the signer signs, raw, no message prefix)`,
+      `  outer hash  ${outerHash}\n  digest      ${digest}   (sha256 of the outer hash: what the signer signs, raw, no message prefix)`,
     )
     console.log(
       `  on the machine that holds the key of ${signer}:\n    ADMIN_SIGNER_KEY=… pnpm -C extensions/aztec/e2e sign-admin-hash ${outerHash} --expect ${signer}\n`,
     )
     if (file) {
       rmSync(file, { force: true })
-      writeFileSync(`${file}.request`, `${json({ outerHash, digest, signer, what })}\n`)
-      console.log(`waiting for the signature (r ‖ s hex) in ${file} (up to 30 minutes)`)
+      writeFileSync(`${file}.request`, `${json({ outerHash, digest, signer, what, details })}\n`)
+      console.log(
+        `waiting for the signature (r ‖ s hex) in ${file} (up to 30 minutes); write it whole, e.g. \`sign-admin-hash … > ${file}.tmp && mv ${file}.tmp ${file}\``,
+      )
+      // A file that exists is not a file that is finished: wait for a complete 64 or 65 byte hex.
       for (const deadline = Date.now() + 30 * 60_000; Date.now() < deadline; ) {
-        if (existsSync(file)) return readFileSync(file, 'utf8')
+        const complete = existsSync(file) ? completeSignatureText(readFileSync(file, 'utf8')) : undefined
+        if (complete) return complete
         await new Promise((resolve) => setTimeout(resolve, 2_000))
       }
-      throw new Error('No signature arrived in time: nothing was sent')
+      throw new Error('No complete signature arrived in time: nothing was sent')
     }
     if (!process.stdin.isTTY) throw new Error('No terminal to read the signature from: use --signature-file')
     const rl = createInterface({ input: process.stdin, output: process.stdout })
@@ -1259,28 +1262,41 @@ const signatureFromTheSigner =
       rl.close()
     }
   }
-
-/** The token `check-signer` prints on a match: it names the pinned key, so evidence for another key is refused. */
-const signerCheckToken = (publicKey: string) => {
-  const xy = signingKeyXY(publicKey)
-  return `signer-check:v1:${publicKeyToAddress(`0x04${bytesToHex(xy).slice(2)}`)}:${sha256(xy).slice(2, 18)}`
 }
+
 const signerCheckRecordPath = () => resolve(option('signer-check-record') ?? join(E2E_DIR, '.work', 'signer-check.json'))
 
-/** What shows the pinned availability signer was checked against the real key: the token given, or the record `check-signer` wrote here. Undefined when neither matches. */
-const offlineSignerEvidence = (): string | undefined => {
-  const expected = signerCheckToken(INPUTS.crispAztec.availabilitySignerPublicKey)
+/** The network and the pinned key an attestation of the availability signer names. */
+const signerCheckContext = (rollupVersion: number) => ({
+  chainId: MAINNET.l1ChainId,
+  rollupVersion,
+  publicKey: normalizePublicKey(INPUTS.crispAztec.availabilitySignerPublicKey as Hex),
+})
+
+/**
+ * Whether the pinned availability signer was checked against the real server key: the evidence given (`--signer-checked-offline`) or the record `check-signer` wrote here
+ * must carry a signature, by the pinned key, of the message naming this network, the pinned key, the purpose and a recent day. The reason it is not (never what would pass)
+ * is returned for the refusal.
+ */
+const offlineSignerEvidence = async (network: Network): Promise<{ ok: true; description: string } | { ok: false; reason: string }> => {
+  const context = signerCheckContext(network.rollupVersion)
   const given = option('signer-checked-offline')
-  if (given) {
-    if (given !== expected)
-      throw new Error(`--signer-checked-offline is not the token of the pinned availability signer (expected ${expected})`)
-    return `token ${given}`
-  }
   const path = signerCheckRecordPath()
-  if (!existsSync(path)) return undefined
-  const record = JSON.parse(readFileSync(path, 'utf8')) as { token?: string; checkedAt?: string; source?: string }
-  if (record.token !== expected) return undefined
-  return `record ${path} (${record.source}, ${record.checkedAt})`
+  let evidence = given
+  let from = 'given'
+  if (!evidence && existsSync(path)) {
+    const record = JSON.parse(readFileSync(path, 'utf8')) as { evidence?: string; checkedAt?: string; source?: string }
+    evidence = record.evidence
+    from = `record ${path}, ${record.source}`
+  }
+  if (!evidence) return { ok: false, reason: '' }
+  try {
+    const { date } = await verifySignerCheckEvidence(evidence, context)
+    return { ok: true, description: `${from}, ${date}` }
+  } catch (error) {
+    if (given) throw error
+    return { ok: false, reason: `(The record at ${path}: ${(error as Error).message})` }
+  }
 }
 
 const commands: Record<string, () => Promise<void>> = {
@@ -1318,19 +1334,23 @@ const commands: Record<string, () => Promise<void>> = {
     check(matches, 'the server key derives the pinned availability signer public key')
     check(getAddress(account.address) === getAddress(c.availabilitySignerAddress), 'and its address is the pinned one')
     requireChecks()
-    const token = signerCheckToken(c.availabilitySignerPublicKey)
+    // Evidence, not a claim: the server key signs a message that names this network, the pinned public key, the purpose and the day. `crisp --send` verifies that
+    // the signature recovers the pinned key, which only the holder of the key can make.
+    const date = utcDate(new Date())
+    const context = signerCheckContext(MAINNET.rollupVersion)
+    const evidence = signerCheckEvidence(date, await account.signMessage({ message: signerCheckMessage(context, date) }))
     const path = signerCheckRecordPath()
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(
       path,
       json({
-        token,
+        evidence,
         checkedAt: new Date().toISOString(),
         source: envName ? `$${envName} on ${hostname()}` : `SSM ${parameter} on ${hostname()}`,
       }),
     )
     console.log(
-      `MATCH. token: ${token}\nrecorded in ${path}; on another machine pass --signer-checked-offline ${token} to \`crisp --send\``,
+      `MATCH. The server key signed the attestation of ${date}:\n${evidence}\nrecorded in ${path}; on another machine pass it as --signer-checked-offline to \`crisp --send\` (it is good for ${SIGNER_CHECK_MAX_AGE_DAYS} days)`,
     )
   },
 
@@ -1746,6 +1766,7 @@ const commands: Record<string, () => Promise<void>> = {
       const min = await network.node.getCurrentMinFees()
       let build: () => ReturnType<typeof fpc.methods.accept_admin>
       let what: string
+      let details: string[]
       let target: string
       if (sub === 'set-policy') {
         const signerKey = normalizePublicKey(required('ticket-signer-public-key') as Hex)
@@ -1786,16 +1807,24 @@ const commands: Record<string, () => Promise<void>> = {
         build = () => fpc.methods.set_policy(policy as never) as never
         what = 'set_policy (takes effect one hour after the block it lands in; nothing can undo it sooner)'
         target = `${keccak256(toHex(json(policy))).slice(0, 12)}`
+        details = [
+          `new ticket signer ${newSigner}`,
+          `max_l2_gas ${policy.max_l2_gas}, max_da_gas ${policy.max_da_gas}`,
+          `max_fee_per_l2_gas ${policy.max_fee_per_l2_gas}, max_fee_per_da_gas ${policy.max_fee_per_da_gas}, priorities 0`,
+          `policy hash ${target} (the confirmation phrase names it)`,
+        ]
       } else if (sub === 'propose-admin') {
         const proposed = parseAztecAddress(positionals[2] ?? '', 'the proposed admin')
         check(!proposed.isZero(), 'the proposed admin is set')
         check(!proposed.equals(admin), 'the proposed admin is not this account')
         build = () => fpc.methods.propose_admin(proposed) as never
         what = `propose_admin(${proposed.toString()}) (it becomes admin when it runs accept-admin)`
+        details = [`proposed admin ${proposed.toString()}`]
         target = proposed.toString()
       } else {
         build = () => fpc.methods.accept_admin() as never
         what = 'accept_admin (this account becomes the FPC admin)'
+        details = [`this account, ${admin.toString()}, becomes the admin`]
         target = 'accept'
         if (fpcInstance && adminInstance) check(isAccount(pendingAdmin), 'this account is the pending admin of the FPC', pendingAdmin ?? '')
       }
@@ -1832,7 +1861,11 @@ const commands: Record<string, () => Promise<void>> = {
 
       await confirmSend(confirmation(`admin-call ${sub}`, network, `${fpcAddress.toString()} ${target}`), network)
       if (claim) await waitForClaimMessage(network, claim)
-      wallet.external.sign = signatureFromTheSigner(`${what} on ${fpcAddress.toString()}`, signerAddress)
+      wallet.external.sign = signatureFromTheSigner(
+        `${what} on ${fpcAddress.toString()}`,
+        [`FPC ${fpcAddress.toString()}`, ...details],
+        signerAddress,
+      )
       await retryUntilMessageSeen(() => build().send({ from: admin, fee } as never))
       if (claim) spendClaim(network, state, claim)
       console.log(
@@ -1919,7 +1952,12 @@ const commands: Record<string, () => Promise<void>> = {
       await confirmSend(confirmation('deploy the FPC admin account to', network, address.toString()), network)
       if (claim) await waitForClaimMessage(network, claim)
       await retryUntilMessageSeen(() => deploy.send({ from: session.address, fee, ...publish } as never))
-      const deployed = await network.node.getContract(address)
+      // A load-balanced node may not have the block yet: look for a minute before calling it missing.
+      let deployed = await network.node.getContract(address)
+      for (let tries = 0; !deployed && tries < 12; tries++) {
+        await new Promise((resolve) => setTimeout(resolve, 5_000))
+        deployed = await network.node.getContract(address)
+      }
       if (!deployed || deployed.currentContractClassId.toString() !== classId)
         throw new Error(`The admin account is not on the node at ${address.toString()} with class ${classId} after the send`)
       updateState(network, state, (fresh) => {
