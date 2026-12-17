@@ -195,6 +195,9 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     const emitted = run('register-calldata')
     expect(emitted.ok, emitted.output).to.equal(true)
     expect(emitted.output).to.contain(`registerE3Program(${program})`)
+    expect(emitted.output).to.contain(
+      `expectedParamsHash equals keccak256(Interfold.paramSetRegistry(${MAINNET_INPUTS.CRISP_E3_PARAM_SET}))`,
+    )
     const builder = JSON.parse(readFileSync(path.join(outDir, 'mainnetFork-crisp-aztec-register.safe-builder.json'), 'utf8'))
     expect(builder.chainId).to.equal('1')
     expect(builder.meta.createdFromSafeAddress).to.equal(PROPOSER_SAFE)
