@@ -33,7 +33,7 @@ use tracing::error;
 #[cfg(test)]
 pub(super) use cover_inputs::tests as cover_inputs_tests;
 pub(super) use cover_inputs::{
-    AvailabilityInputs, CoordinatesPage, CoverLeaf, RangeCounts, MAX_COVER_RANGES,
+    avail_proof_of, AvailabilityInputs, CoordinatesPage, CoverLeaf, RangeCounts, MAX_COVER_RANGES,
 };
 
 const LEAF_SCHEMA_VERSION: u32 = 1;
@@ -137,6 +137,12 @@ struct PostRecord {
     /// the round's distinct VectorX ranges fewest.
     #[serde(default)]
     alternates: Vec<Alternate>,
+    /// Re-posts for consolidation that were started, and when the last one was: recorded before
+    /// the broadcast, so a failed or interrupted one is not paid again at once.
+    #[serde(default)]
+    repost_attempts: u32,
+    #[serde(default)]
+    repost_last: u64,
 }
 
 /// A second inclusion of an object (`PostRecord::alternates`).
@@ -611,6 +617,8 @@ impl AvailabilityService {
                         updated_at: now,
                         gave_up: false,
                         alternates: Vec::new(),
+                        repost_attempts: 0,
+                        repost_last: 0,
                     })?;
                     if *paid_attempts >= POST_ATTEMPT_CAP {
                         lock(&remote.capped_tried).insert(hash.0);
@@ -750,12 +758,24 @@ impl AvailabilityService {
                 if !record.gave_up {
                     match bridge.proof(&publication).await {
                         Ok(ProofStatus::Ready { abi_proof, .. }) => {
-                            record.state = PostState::Proven {
-                                publication,
-                                abi_proof,
-                            };
-                            record.updated_at = now;
-                            ready += 1;
+                            // A proof that fails the check the guest would run stays unfetched
+                            // (the post stays `Posted`), so the next poll asks again.
+                            match cover_inputs::check_bridge_proof(&abi_proof, &record.content_hash)
+                            {
+                                Ok(()) => {
+                                    record.state = PostState::Proven {
+                                        publication,
+                                        abi_proof,
+                                    };
+                                    record.updated_at = now;
+                                    ready += 1;
+                                }
+                                Err(error) => warn!(
+                                    "[e3_id={}] The bridge proof of 0x{} is refused: {error:#}",
+                                    record.e3_id,
+                                    hex::encode(record.content_hash)
+                                ),
+                            }
                         }
                         Ok(ProofStatus::Pending) => {}
                         Err(error) => warn!(
@@ -773,8 +793,17 @@ impl AvailabilityService {
             {
                 match bridge.proof(&alternate.publication).await {
                     Ok(ProofStatus::Ready { abi_proof, .. }) => {
-                        alternate.abi_proof = Some(abi_proof);
-                        ready += 1;
+                        match cover_inputs::check_bridge_proof(&abi_proof, &record.content_hash) {
+                            Ok(()) => {
+                                alternate.abi_proof = Some(abi_proof);
+                                ready += 1;
+                            }
+                            Err(error) => warn!(
+                                "[e3_id={}] The bridge proof of a re-post of 0x{} is refused: {error:#}",
+                                record.e3_id,
+                                hex::encode(record.content_hash)
+                            ),
+                        }
                     }
                     Ok(ProofStatus::Pending) => {}
                     Err(error) => warn!(
@@ -1046,8 +1075,11 @@ pub(super) mod tests {
                     block_number: publication.block_number,
                     leaf_index: 0,
                 },
-                // A proof that is the content hash, for the tests that read it back.
-                abi_proof: publication.content_hash.to_vec(),
+                // A proof the native check accepts (an empty path), for the tests that read it back.
+                abi_proof: super::cover_inputs::tests::valid_abi_proof(
+                    publication.content_hash,
+                    keccak256(publication.content_hash).0,
+                ),
             })
         }
     }
@@ -1336,7 +1368,11 @@ pub(super) mod tests {
             let Some(PostState::Proven { abi_proof, .. }) = post_of(&later, index) else {
                 panic!("input {index} has no stored proof");
             };
-            assert_eq!(abi_proof, keccak256(bytes_of(index)).to_vec());
+            let hash = keccak256(bytes_of(index)).0;
+            assert_eq!(
+                abi_proof,
+                super::cover_inputs::tests::valid_abi_proof(hash, keccak256(hash).0)
+            );
         }
         // Nothing is asked for twice.
         assert_eq!(restarted.remote_posting().unwrap().awaiting_proof.len(), 0);

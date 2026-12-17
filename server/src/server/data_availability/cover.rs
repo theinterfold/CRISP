@@ -23,12 +23,12 @@
 //! The compute guest's output (`accept_output`) is held durably until the cover is ready, so that
 //! its callback never has to be repeated.
 
-use super::remote_posting::{AvailabilityInputs, CoverLeaf, RangeCounts, MAX_COVER_RANGES};
+use super::remote_posting::{
+    avail_proof_of, AvailabilityInputs, CoverLeaf, RangeCounts, MAX_COVER_RANGES,
+};
 use super::*;
-use alloy::sol_types::SolValue;
 use async_trait::async_trait;
 use avail_cover::{abi_encode_tail, cover, journal, AvailProof, Header, Host, Leaf, JOURNAL_LEN};
-use e3_data_availability::AvailMerkleProofInput;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf};
 use tokio::time::Instant;
@@ -47,6 +47,10 @@ const PROVE_ALERT_ATTEMPTS: u32 = 3;
 const JOB_RETRY: Duration = Duration::from_secs(60);
 /// The range counts of a round are recomputed no more often than this: they read every post.
 const RANGE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
+/// A state that lasts is logged again after this long.
+const LOG_REPEAT: Duration = Duration::from_secs(3_600);
+/// The alert that the round is lost unless its output is staged now repeats this often.
+const LATE_ALERT_REPEAT: Duration = Duration::from_secs(600);
 /// An alert of the same level for the same round repeats no more often than this.
 const ALERT_REPEAT: Duration = Duration::from_secs(3_600);
 /// How long one proof of guest B may take when `COVER_PROVE_TIMEOUT_SECS` is unset.
@@ -204,6 +208,9 @@ struct PendingOutput {
     received_at: u64,
     /// `stage_output` accepted the complete proof.
     staged: bool,
+    /// The program accepted `proof_a` as it is: no cover is appended.
+    #[serde(default)]
+    accepted_alone: bool,
 }
 
 fn round_key(e3_id: U256) -> [u8; 32] {
@@ -295,12 +302,17 @@ pub(super) struct CoverPipeline {
     job_failed_at: Mutex<HashMap<U256, Instant>>,
     alerts: RangeAlerts,
     range_watch: Mutex<HashMap<U256, RangeWatch>>,
+    /// The last message of each kind logged for a round, with the value it reported.
+    logged: Mutex<LoggedMessages>,
     /// Re-post leaves to consolidate ranges past the critical level (`AVAIL_CONSOLIDATE_RANGES`).
     consolidate: bool,
     consolidating: Mutex<HashSet<U256>>,
     proof_lead_seconds: u64,
     margin_seconds: u64,
 }
+
+/// The last message of each kind logged for a round, and the value it reported.
+type LoggedMessages = HashMap<(U256, &'static str), (u64, Instant)>;
 
 struct RangeWatch {
     checked: Option<Instant>,
@@ -365,6 +377,7 @@ impl CoverPipeline {
             job_failed_at: Mutex::default(),
             alerts: settings.alerts,
             range_watch: Mutex::default(),
+            logged: Mutex::default(),
             consolidate: settings.consolidate,
             consolidating: Mutex::default(),
             proof_lead_seconds: settings.proof_lead_seconds,
@@ -438,10 +451,7 @@ impl CoverPipeline {
             Some(CoverRecord {
                 state: CoverState::Ready(_),
                 ..
-            }) => {
-                error!("[e3_id={e3_id}] The stored availability cover fails its checksum; it is proved again");
-                Ok(None)
-            }
+            }) => Ok(None),
             _ => Ok(None),
         }
     }
@@ -462,6 +472,20 @@ impl CoverPipeline {
             ));
         }
         Ok(records)
+    }
+
+    /// Whether to log a message of `kind` for a round: when its `value` changed, or `every` has
+    /// passed since the last one. A pass runs every 15 seconds, and a state that lasts for hours
+    /// should not log on each.
+    fn should_log(&self, e3_id: U256, kind: &'static str, value: u64, every: Duration) -> bool {
+        let mut logged = lock(&self.logged);
+        match logged.get(&(e3_id, kind)) {
+            Some((last, at)) if *last == value && at.elapsed() < every => false,
+            _ => {
+                logged.insert((e3_id, kind), (value, Instant::now()));
+                true
+            }
+        }
     }
 
     fn begin(&self, e3_id: U256) -> bool {
@@ -538,36 +562,8 @@ struct Built {
 }
 
 fn proof_of(leaf: &CoverLeaf) -> anyhow::Result<(AvailProof, [u8; 32])> {
-    let proof = AvailMerkleProofInput::abi_decode(&leaf.abi_proof).map_err(|error| {
-        anyhow::anyhow!(
-            "the bridge proof of input {} does not decode: {error}",
-            leaf.index
-        )
-    })?;
-    anyhow::ensure!(
-        proof.leaf.0 == leaf.ct_hash,
-        "the bridge proof of input {} is for another object",
-        leaf.index
-    );
-    let index = |value: U256| {
-        u64::try_from(value).map_err(|_| {
-            anyhow::anyhow!(
-                "a proof index of input {} does not fit in 64 bits",
-                leaf.index
-            )
-        })
-    };
-    Ok((
-        AvailProof {
-            blob_root: proof.blobRoot.0,
-            bridge_root: proof.bridgeRoot.0,
-            leaf_index: index(proof.leafIndex)?,
-            leaf_proof: proof.leafProof.iter().map(|word| word.0).collect(),
-            data_root_index: index(proof.dataRootIndex)?,
-            data_root_proof: proof.dataRootProof.iter().map(|word| word.0).collect(),
-        },
-        proof.rangeHash.0,
-    ))
+    avail_proof_of(&leaf.abi_proof, &leaf.ct_hash)
+        .map_err(|error| anyhow::anyhow!("input {}: {error:#}", leaf.index))
 }
 
 /// The cover of the round `leaves` make up, computed natively with the code the guest runs, and
@@ -711,9 +707,11 @@ impl AvailabilityService {
                 return Ok(());
             }
             warn!(
-                "[e3_id={e3_id}] The L1 input root of the round changed; the availability cover and \
-                 anything built for the old root are discarded"
+                "[e3_id={e3_id}] The L1 input root of the round changed; the availability cover, the \
+                 held output and anything else built for the old root are discarded"
             );
+            cover.pending.remove(round_key(e3_id))?;
+            cover.pending.flush()?;
         }
         cover.save(
             e3_id,
@@ -778,6 +776,14 @@ impl AvailabilityService {
             Ok(Some(record)) => cover_label(&record.state),
             _ => "unknown",
         };
+        let (kind, every) = match timing {
+            CoverTiming::Late => ("late", LATE_ALERT_REPEAT),
+            CoverTiming::Warning => ("warning", LOG_REPEAT),
+            CoverTiming::Ok => return timing,
+        };
+        if !cover.should_log(e3_id, kind, 0, every) {
+            return timing;
+        }
         match timing {
             CoverTiming::Late => error!(
                 "[e3_id={e3_id}] {seconds_left} s remain to the compute deadline and the output is not \
@@ -816,54 +822,86 @@ impl AvailabilityService {
         let round = e3_id_to_u256(&e3_id)?;
         e3_data_availability::validate_object_bytes(&ciphertext)?;
         let hash = keccak256(&ciphertext);
-        let output = PendingOutput {
-            schema_version: PENDING_SCHEMA_VERSION,
-            ciphertext: ciphertext.clone(),
-            commitment: ciphertext_commitment,
-            proof_a: compute_proof.clone(),
-            received_at: wall_clock_seconds(),
-            staged: false,
-        };
-
-        let required = cover
-            .record(round)?
-            .is_none_or(|record| !matches!(record.state, CoverState::NotRequired));
-        if required {
-            if let Some(ready) = cover.ready(round)? {
-                let proof = with_cover_tail(&compute_proof, &ready.seal, &ready.ranges)?;
-                let view = self
-                    .stage_output(&e3_id, ciphertext, ciphertext_commitment, proof)
-                    .await?;
-                cover.hold(round, &output)?;
-                cover.mark_staged(round)?;
-                return Ok(OutputAcceptance::Staged(view));
-            }
-            // The program must accept the compute guest's part before anything is kept for it: the
-            // route is open, and a held output is storage.
-            let check = cover
-                .chain
-                .check_compute_proof(
-                    round,
-                    hash,
-                    B256::from(ciphertext_commitment),
-                    compute_proof.clone(),
-                )
-                .await
-                .map_err(|error| {
-                    anyhow::anyhow!("the aggregate ciphertext proof is not acceptable: {error:#}")
-                })?;
-            if check == ProofCheck::CoverRequired {
-                cover.hold(round, &output)?;
+        // The program must accept the compute guest's part before anything is kept for it: the
+        // route is open, and a held output is storage. `CoverMissing` is reached only by a valid
+        // compute proof, so it confirms one.
+        let check = cover
+            .chain
+            .check_compute_proof(
+                round,
+                hash,
+                B256::from(ciphertext_commitment),
+                compute_proof.clone(),
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("the aggregate ciphertext proof is not acceptable: {error:#}")
+            })?;
+        // One durable path whatever the state of the cover: keep the output first, then stage it.
+        // A failure to stage (an L1 read, storage) leaves it held, and the pass retries, so the
+        // program server's callback is never what the round depends on.
+        cover.hold(
+            round,
+            &PendingOutput {
+                schema_version: PENDING_SCHEMA_VERSION,
+                ciphertext,
+                commitment: ciphertext_commitment,
+                proof_a: compute_proof,
+                received_at: wall_clock_seconds(),
+                staged: false,
+                accepted_alone: check == ProofCheck::Accepted,
+            },
+        )?;
+        let held = cover
+            .pending_output(round)?
+            .ok_or_else(|| anyhow::anyhow!("the held output disappeared"))?;
+        match self.stage_held(&cover, round, &held).await {
+            Ok(Some(view)) => Ok(OutputAcceptance::Staged(view)),
+            Ok(None) => {
                 info!("[e3_id={e3_id}] Holding the aggregate ciphertext until the availability cover is ready");
-                return Ok(OutputAcceptance::Held);
+                Ok(OutputAcceptance::Held)
+            }
+            Err(error) => {
+                warn!("[e3_id={e3_id}] The aggregate ciphertext is held; staging it failed and is retried: {error:#}");
+                Ok(OutputAcceptance::Held)
             }
         }
+    }
+
+    /// Stage a held output with the cover appended, if the cover is ready (or none is needed).
+    /// Idempotent: `stage_output` answers with the job it made before.
+    async fn stage_held(
+        &self,
+        cover: &CoverPipeline,
+        e3_id: U256,
+        output: &PendingOutput,
+    ) -> anyhow::Result<Option<AvailabilityJobView>> {
+        let alone = output.accepted_alone
+            || matches!(
+                cover.record(e3_id)?,
+                Some(CoverRecord {
+                    state: CoverState::NotRequired,
+                    ..
+                })
+            );
+        let proof = if alone {
+            output.proof_a.clone()
+        } else {
+            match cover.ready(e3_id)? {
+                Some(ready) => with_cover_tail(&output.proof_a, &ready.seal, &ready.ranges)?,
+                None => return Ok(None),
+            }
+        };
         let view = self
-            .stage_output(&e3_id, ciphertext, ciphertext_commitment, compute_proof)
+            .stage_output(
+                &e3_id.to_string(),
+                output.ciphertext.clone(),
+                output.commitment,
+                proof,
+            )
             .await?;
-        cover.hold(round, &output)?;
-        cover.mark_staged(round)?;
-        Ok(OutputAcceptance::Staged(view))
+        cover.mark_staged(e3_id)?;
+        Ok(Some(view))
     }
 
     /// Stage a held output whose cover is ready. Returns whether it was staged now.
@@ -874,26 +912,11 @@ impl AvailabilityService {
         if output.staged {
             return Ok(false);
         }
-        let proof = match cover.record(e3_id)? {
-            Some(CoverRecord {
-                state: CoverState::NotRequired,
-                ..
-            }) => output.proof_a.clone(),
-            _ => match cover.ready(e3_id)? {
-                Some(ready) => with_cover_tail(&output.proof_a, &ready.seal, &ready.ranges)?,
-                None => return Ok(false),
-            },
-        };
-        self.stage_output(
-            &e3_id.to_string(),
-            output.ciphertext,
-            output.commitment,
-            proof,
-        )
-        .await?;
-        cover.mark_staged(e3_id)?;
-        info!("[e3_id={e3_id}] Staged the aggregate ciphertext with its availability cover");
-        Ok(true)
+        let staged = self.stage_held(cover, e3_id, &output).await?.is_some();
+        if staged {
+            info!("[e3_id={e3_id}] Staged the aggregate ciphertext with its availability cover");
+        }
+        Ok(staged)
     }
 
     /// The cover and output of a round, or `None` when this instance serves no cover for it.
@@ -974,6 +997,12 @@ impl AvailabilityService {
     ) -> anyhow::Result<()> {
         let now = wall_clock_seconds();
         match &record.state {
+            CoverState::Ready(ready) if !ready.is_intact() => {
+                error!(
+                    "[e3_id={e3_id}] The stored availability cover fails its checksum; it is proved again"
+                );
+                cover.update_if(e3_id, record.root, record.n, CoverState::Tracking)?;
+            }
             CoverState::NotRequired | CoverState::Ready(_) => {
                 self.complete_pending(cover, e3_id).await?;
             }
@@ -1002,11 +1031,13 @@ impl AvailabilityService {
                 };
                 match posting.availability_inputs(e3_id, record.n)? {
                     AvailabilityInputs::NotReady { missing } => {
-                        info!(
-                            "[e3_id={e3_id}] No availability cover yet: {} of {} input(s) lack a bridge proof",
-                            missing.len(),
-                            record.n
-                        );
+                        if cover.should_log(e3_id, "missing", missing.len() as u64, LOG_REPEAT) {
+                            info!(
+                                "[e3_id={e3_id}] No availability cover yet: {} of {} input(s) lack a bridge proof",
+                                missing.len(),
+                                record.n
+                            );
+                        }
                         self.watch_ranges(cover, e3_id, record.n);
                     }
                     AvailabilityInputs::Ready(_) => {
@@ -1288,6 +1319,9 @@ pub(super) struct WorkerProver {
     pub(super) cuda_bin: Option<PathBuf>,
     pub(super) config: PathBuf,
     pub(super) timeout: Duration,
+    /// One directory per proof, each with the worker's pid file, so that a restarted server finds
+    /// what a stopped one left (`clean_stale_work`).
+    pub(super) work_dir: PathBuf,
 }
 
 struct WorkDir(PathBuf);
@@ -1296,6 +1330,47 @@ impl Drop for WorkDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+const PID_FILE: &str = "worker.pid";
+
+/// Kill the process group of a worker: the worker and anything it started.
+fn kill_group(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .status();
+}
+
+/// Whether `pid` is a process running `bin`: a pid from a file can have been reused.
+fn is_worker(pid: u32, bin: &str) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "args="])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(bin))
+}
+
+/// Stop the workers that a previous process of this server left running and remove their
+/// directories. Without this a restart would start a second proof beside the first on the same GPU
+/// (a killed server does not take its worker along), and the directories of a crash would stay.
+pub(super) fn clean_stale_work(work_dir: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(work_dir)?;
+    for entry in std::fs::read_dir(work_dir)? {
+        let path = entry?.path();
+        if let Ok(pidfile) = std::fs::read_to_string(path.join(PID_FILE)) {
+            let mut lines = pidfile.lines();
+            if let (Some(Ok(pid)), Some(bin)) = (
+                lines.next().map(str::parse::<u32>),
+                lines.next().filter(|bin| !bin.is_empty()),
+            ) {
+                if is_worker(pid, bin) {
+                    warn!("Stopping the availability worker (pid {pid}) that a previous process left running");
+                    kill_group(pid);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+    Ok(())
 }
 
 impl WorkerProver {
@@ -1321,8 +1396,8 @@ impl WorkerProver {
 impl CoverProver for WorkerProver {
     async fn prove(&self, input: Vec<u8>, journal: [u8; JOURNAL_LEN]) -> anyhow::Result<Vec<u8>> {
         static JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "crisp-cover-{}-{}",
+        let dir = self.work_dir.join(format!(
+            "job-{}-{}",
             std::process::id(),
             JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -1336,19 +1411,31 @@ impl CoverProver for WorkerProver {
         tokio::fs::write(&input_path, &input).await?;
         drop(input);
         tokio::fs::write(&journal_path, journal).await?;
-        let mut command = tokio::process::Command::new(self.binary().await);
+        let bin = self.binary().await;
+        let mut command = tokio::process::Command::new(bin);
         command
             .arg("prove")
             .arg(&self.config)
             .arg(&input_path)
             .arg(&journal_path)
             .arg(&seal_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            // Its own process group, so that the worker and its children can be stopped together.
+            .process_group(0)
             .kill_on_drop(true);
-        let output = tokio::time::timeout(self.timeout, command.output())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("the worker did not finish within {:?}", self.timeout)
-            })??;
+        let child = command.spawn()?;
+        let pid = child
+            .id()
+            .ok_or_else(|| anyhow::anyhow!("the worker exited at once"))?;
+        tokio::fs::write(dir.0.join(PID_FILE), format!("{pid}\n{}", bin.display())).await?;
+        let output = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
+            Ok(output) => output?,
+            Err(_) => {
+                kill_group(pid);
+                anyhow::bail!("the worker did not finish within {:?}", self.timeout);
+            }
+        };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let tail: String = stderr
@@ -1517,6 +1604,42 @@ pub(super) fn check_cover_startup(startup: &CoverStartup<'_>) -> anyhow::Result<
     Ok(pin.to_owned())
 }
 
+/// Whether a failed contract call is the EVM's own revert (a contract without the function, say),
+/// not a node or transport failure.
+fn is_execution_revert(error: &alloy::contract::Error) -> bool {
+    match error {
+        alloy::contract::Error::TransportError(alloy::transports::RpcError::ErrorResp(payload)) => {
+            payload.as_revert_data().is_some() || payload.message.to_lowercase().contains("revert")
+        }
+        _ => false,
+    }
+}
+
+const STARTUP_ATTEMPTS: u32 = 5;
+
+/// A chain read at startup, tried again with a growing delay when the node fails; a revert is the
+/// contract's answer and is returned at once.
+async fn with_startup_retries<T, F, Fut>(
+    what: &str,
+    mut call: F,
+) -> anyhow::Result<T, alloy::contract::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, alloy::contract::Error>>,
+{
+    let mut attempt = 1;
+    loop {
+        match call().await {
+            Err(error) if !is_execution_revert(&error) && attempt < STARTUP_ATTEMPTS => {
+                warn!("Could not read {what} of the E3 program (attempt {attempt}): {error}; retrying");
+                tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 impl AvailabilityService {
     /// Read from the program whether it enforces the availability cover, and if so check that this
     /// instance can serve it and enable the pipeline. Refuses the start otherwise.
@@ -1530,21 +1653,27 @@ impl AvailabilityService {
             .map_err(|error| anyhow::anyhow!("the E3 program address is invalid: {error}"))?;
         let provider = rpc::http_provider(&config.http_rpc_url).map_err(from_eyre)?;
         let contract = ICoverProgram::new(program, provider.clone());
-        // A program from before the cover has no `availImageId`: its call reverts, and it needs none.
-        let image_id = match contract.availImageId().call().await {
+        // A program from before the cover has no `availImageId`, and the EVM reverts the call. Any
+        // other failure (a rate limit, a lagging node, no code at the address) says nothing about
+        // the program, and starting without the cover against one that enforces it would lose its
+        // outputs: retried, then the start is refused.
+        let image_id = match with_startup_retries("availImageId()", || async {
+            contract.availImageId().call().await
+        })
+        .await
+        {
             Ok(image_id) => image_id,
-            Err(alloy::contract::Error::TransportError(
-                alloy::transports::RpcError::ErrorResp(_),
-            ))
-            | Err(alloy::contract::Error::ZeroData(..)) => B256::ZERO,
+            Err(error) if is_execution_revert(&error) => B256::ZERO,
             Err(error) => {
                 anyhow::bail!("could not read availImageId() of the E3 program: {error}")
             }
         };
         if image_id == B256::ZERO {
-            if config.cover_prover_config.is_some() {
-                warn!("COVER_PROVER_CONFIG is set but the E3 program enforces no availability cover; ignoring it");
-            }
+            anyhow::ensure!(
+                config.cover_prover_config.is_none() && config.cover_exe_commit.is_none(),
+                "COVER_PROVER_CONFIG or COVER_EXE_COMMIT is set, but the E3 program does not enforce an \
+                 availability cover (availImageId() is zero or absent): check E3_PROGRAM_ADDRESS"
+            );
             return Ok(self);
         }
         anyhow::ensure!(
@@ -1557,17 +1686,25 @@ impl AvailabilityService {
             prover_config: config.cover_prover_config.as_deref(),
             exe_commit_pin: config.cover_exe_commit.as_deref(),
         })?;
-        let verifier = contract.availReceiptVerifier().call().await?;
-        let on_chain = IAvailReceiptVerifier::new(verifier, provider)
-            .appExeCommit()
-            .call()
-            .await?;
+        let verifier = with_startup_retries("availReceiptVerifier()", || async {
+            contract.availReceiptVerifier().call().await
+        })
+        .await?;
+        let receipt_verifier = IAvailReceiptVerifier::new(verifier, provider);
+        let on_chain = with_startup_retries("appExeCommit()", || async {
+            receipt_verifier.appExeCommit().call().await
+        })
+        .await?;
         anyhow::ensure!(
             same_commit(&on_chain.to_string(), &pin),
             "the program's availability receipt verifier pins execution commitment {on_chain}, but this release pins {pin}"
         );
-        let vectorx = contract.vectorx().call().await?;
+        let vectorx =
+            with_startup_retries("vectorx()", || async { contract.vectorx().call().await }).await?;
+        let work_dir = std::env::current_dir()?.join("database/cover-work");
+        clean_stale_work(&work_dir)?;
         let prover = WorkerProver {
+            work_dir,
             bin: config
                 .cover_prover_bin
                 .clone()
@@ -1653,9 +1790,11 @@ mod tests {
     use super::super::remote_posting::tests::{posting_service, FakeAvail, E3};
     use super::super::tests::temporary_db;
     use super::*;
+    use alloy::sol_types::SolValue;
     use avail_cover::synthetic::{round, Round, Spec};
     use avail_cover::verify_avail_proof;
     use crisp_remote_input::RemoteInput;
+    use e3_data_availability::AvailMerkleProofInput;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
@@ -1768,6 +1907,8 @@ mod tests {
         round: Mutex<([u8; 32], u64)>,
         check: Mutex<anyhow::Result<ProofCheck>>,
         validated: Mutex<Vec<Vec<u8>>>,
+        /// `validate_output` fails, as an L1 read does.
+        fail_validate: std::sync::atomic::AtomicBool,
     }
 
     impl StubChain {
@@ -1777,6 +1918,7 @@ mod tests {
                 round: Mutex::new((root, n)),
                 check: Mutex::new(Ok(ProofCheck::CoverRequired)),
                 validated: Mutex::default(),
+                fail_validate: Default::default(),
             })
         }
     }
@@ -1814,6 +1956,9 @@ mod tests {
             _: B256,
             proof: Vec<u8>,
         ) -> anyhow::Result<()> {
+            if self.fail_validate.load(Ordering::SeqCst) {
+                anyhow::bail!("the node is down");
+            }
             lock(&self.validated).push(proof);
             Ok(())
         }
@@ -2217,6 +2362,7 @@ mod tests {
 
         settle(&service).await;
         assert!(matches!(state(&service), CoverState::Ready(_)));
+        *lock(&chain.check) = Ok(ProofCheck::CoverRequired);
         let ciphertext = b"aggregate".to_vec();
         let accepted = service
             .accept_output(
@@ -2242,6 +2388,7 @@ mod tests {
         );
         let service = cover_service(&db, &spec, &prover, &chain);
         service.note_input_root(E3, [4; 32], 0).unwrap();
+        *lock(&chain.check) = Ok(ProofCheck::Accepted);
         let ciphertext = b"aggregate".to_vec();
         let proof_a = compute_proof();
 
@@ -2353,7 +2500,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_corrupted_ready_record_is_not_used() {
+    async fn a_corrupted_ready_record_is_proved_again() {
         let spec = spec(8);
         let round = round(&spec);
         let db = temporary_db();
@@ -2371,8 +2518,170 @@ mod tests {
         cover
             .update_if(E3, round.header.root, 8, CoverState::Ready(ready))
             .unwrap();
-
         assert!(cover.ready(E3).unwrap().is_none());
+
+        // The pass moves the record back to tracking and the cover is proved again.
+        settle(&service).await;
+        settle(&service).await;
+        assert_eq!(prover.calls(), 2);
+        assert!(cover.ready(E3).unwrap().is_some());
+    }
+
+    /// When the cover is ready the output is held before it is staged: a failure to stage it (the
+    /// node is down) leaves it kept and answered as held, and the pass stages it later.
+    #[tokio::test]
+    async fn an_output_that_cannot_be_staged_yet_stays_held() {
+        let spec = spec(8);
+        let round = round(&spec);
+        let db = temporary_db();
+        let (prover, chain) = (
+            Arc::new(StubProver::default()),
+            StubChain::new(HashMap::new(), round.header.root, 8),
+        );
+        let service = cover_service(&db, &spec, &prover, &chain);
+        *lock(&chain.vectorx) = seed_round(&service, &round, &[]);
+        service.note_input_root(E3, round.header.root, 8).unwrap();
+        settle(&service).await;
+        assert!(matches!(state(&service), CoverState::Ready(_)));
+
+        chain.fail_validate.store(true, Ordering::SeqCst);
+        let ciphertext = b"aggregate".to_vec();
+        let accepted = service
+            .accept_output(
+                &E3.to_string(),
+                ciphertext.clone(),
+                COMMITMENT,
+                compute_proof(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(accepted, OutputAcceptance::Held));
+        assert!(service
+            .cover
+            .as_ref()
+            .unwrap()
+            .pending_output(E3)
+            .unwrap()
+            .is_some_and(|output| !output.staged));
+        assert!(output_job(&service, &ciphertext).is_none());
+
+        chain.fail_validate.store(false, Ordering::SeqCst);
+        settle(&service).await;
+        assert!(output_job(&service, &ciphertext).is_some());
+        // A repeated callback is the same statement: it answers with the job.
+        let again = service
+            .accept_output(&E3.to_string(), ciphertext, COMMITMENT, compute_proof())
+            .await
+            .unwrap();
+        assert!(matches!(again, OutputAcceptance::Staged(_)));
+    }
+
+    /// An output held for a root that L1 no longer holds is dropped with the cover.
+    #[tokio::test]
+    async fn a_changed_root_drops_the_held_output() {
+        let spec = spec(8);
+        let db = temporary_db();
+        let (prover, chain) = (
+            Arc::new(StubProver::default()),
+            StubChain::new(HashMap::new(), [1; 32], 8),
+        );
+        let service = cover_service(&db, &spec, &prover, &chain);
+        service.note_input_root(E3, [1; 32], 8).unwrap();
+        service
+            .accept_output(
+                &E3.to_string(),
+                b"old".to_vec(),
+                COMMITMENT,
+                compute_proof(),
+            )
+            .await
+            .unwrap();
+        let cover = service.cover.as_ref().unwrap();
+        assert!(cover.pending_output(E3).unwrap().is_some());
+
+        service.note_input_root(E3, [2; 32], 8).unwrap();
+
+        assert!(cover.pending_output(E3).unwrap().is_none());
+    }
+
+    /// Only the EVM's own revert says that a contract lacks a function; a rate limit or a missing
+    /// header does not.
+    #[test]
+    fn only_an_execution_revert_means_no_cover() {
+        let response = |code: i64, message: &str, data: Option<&str>| {
+            alloy::contract::Error::TransportError(alloy::transports::RpcError::ErrorResp(
+                serde_json::from_value(serde_json::json!({
+                    "code": code, "message": message, "data": data,
+                }))
+                .unwrap(),
+            ))
+        };
+        assert!(is_execution_revert(&response(
+            3,
+            "execution reverted",
+            None
+        )));
+        assert!(is_execution_revert(&response(
+            3,
+            "execution reverted",
+            Some("0xd329bdb8")
+        )));
+        assert!(is_execution_revert(&response(
+            -32000,
+            "VM Exception: revert",
+            None
+        )));
+        assert!(!is_execution_revert(&response(
+            429,
+            "rate limit exceeded",
+            None
+        )));
+        assert!(!is_execution_revert(&response(
+            -32000,
+            "header not found",
+            None
+        )));
+        assert!(!is_execution_revert(&response(
+            -32603,
+            "internal error",
+            None
+        )));
+        assert!(!is_execution_revert(
+            &alloy::contract::Error::UnknownFunction("f".into())
+        ));
+    }
+
+    /// A worker that a stopped server left running is stopped at the next start, and the
+    /// directories of dead ones are removed; a pid that is not the worker is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_stops_the_worker_a_previous_process_left() {
+        use std::os::unix::process::CommandExt;
+        let work = std::env::temp_dir().join(format!("crisp-cover-work-{}", std::process::id()));
+        let (running, unrelated, dead) = (work.join("a"), work.join("b"), work.join("c"));
+        for dir in [&running, &unrelated, &dead] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        std::fs::write(running.join(PID_FILE), format!("{}\nsleep", child.id())).unwrap();
+        // This process is alive but is not the recorded worker.
+        std::fs::write(
+            unrelated.join(PID_FILE),
+            format!("{}\n/no/such/worker", std::process::id()),
+        )
+        .unwrap();
+        std::fs::write(dead.join("input.bin"), b"x").unwrap();
+
+        clean_stale_work(&work).unwrap();
+
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "the worker was killed: {status}");
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+        std::fs::remove_dir_all(work).unwrap();
     }
 
     /// The appended tail is what #51's `AvailCover.tail` decodes: the vectors of the library's own

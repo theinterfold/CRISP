@@ -76,6 +76,46 @@ fn range_of(abi_proof: &[u8], ct_hash: &[u8; 32]) -> anyhow::Result<[u8; 32]> {
     Ok(proof.rangeHash.0)
 }
 
+/// The proof the guest checks, and the range it names, from a stored bridge proof for `ct_hash`.
+pub(in crate::server::data_availability) fn avail_proof_of(
+    abi_proof: &[u8],
+    ct_hash: &[u8; 32],
+) -> anyhow::Result<(avail_cover::AvailProof, [u8; 32])> {
+    let proof = AvailMerkleProofInput::abi_decode(abi_proof)
+        .map_err(|error| anyhow::anyhow!("a bridge proof does not decode: {error}"))?;
+    anyhow::ensure!(
+        proof.leaf.0 == *ct_hash,
+        "a bridge proof is for another object than its post"
+    );
+    let index = |value: U256| {
+        u64::try_from(value)
+            .map_err(|_| anyhow::anyhow!("a bridge proof index does not fit in 64 bits"))
+    };
+    Ok((
+        avail_cover::AvailProof {
+            blob_root: proof.blobRoot.0,
+            bridge_root: proof.bridgeRoot.0,
+            leaf_index: index(proof.leafIndex)?,
+            leaf_proof: proof.leafProof.iter().map(|word| word.0).collect(),
+            data_root_index: index(proof.dataRootIndex)?,
+            data_root_proof: proof.dataRootProof.iter().map(|word| word.0).collect(),
+        },
+        proof.rangeHash.0,
+    ))
+}
+
+/// Run the guest's own check of a bridge proof natively (`avail-cover`), so that a proof it would
+/// refuse is never stored as `Proven`: the cover would otherwise halt on it for good.
+pub(in crate::server::data_availability) fn check_bridge_proof(
+    abi_proof: &[u8],
+    ct_hash: &[u8; 32],
+) -> anyhow::Result<()> {
+    let (proof, _) = avail_proof_of(abi_proof, ct_hash)?;
+    avail_cover::verify_avail_proof::<avail_cover::Host>(ct_hash, &proof)
+        .map_err(|error| anyhow::anyhow!("the guest would refuse it: {error:?}"))?;
+    Ok(())
+}
+
 impl RemotePosting {
     fn proof_options(&self, ct_hash: &[u8; 32]) -> anyhow::Result<(Vec<ProofOption>, Option<u32>)> {
         let Some(post) = self.post(ct_hash)? else {
@@ -219,6 +259,7 @@ impl RemotePosting {
                 .cmp(&hashes_b.len())
                 .then(range_a.cmp(range_b))
         });
+        let now = wall_clock_seconds();
         let mut plan = Vec::new();
         for (_, hashes) in ranges.into_iter().take(eliminate) {
             for hash in hashes {
@@ -232,7 +273,7 @@ impl RemotePosting {
                 {
                     return Ok(Vec::new());
                 }
-                if post.alternates.is_empty() {
+                if post.alternates.is_empty() && repost_is_due(&post, now) {
                     plan.push(hash);
                 }
             }
@@ -282,21 +323,52 @@ impl AvailabilityService {
         for batch in plan.chunks(remote.publishers.len()) {
             let mut tasks = JoinSet::new();
             for (signer, hash) in batch.iter().enumerate() {
+                // The attempt is recorded before the broadcast, so that a failure or a stop
+                // during it is not paid for again at once.
+                let started = remote.post(hash)?.map(|mut post| {
+                    post.repost_attempts += 1;
+                    post.repost_last = wall_clock_seconds();
+                    remote.save_post(&post)
+                });
+                if !matches!(started, Some(Ok(()))) {
+                    continue;
+                }
                 // The staged copy, or what Avail holds of the first post.
                 let bytes = match self.remote_object(e3_id, B256::from(*hash))? {
                     Some(bytes) => bytes,
-                    None => self.read_back_input(B256::from(*hash)).await?,
+                    None => match self.read_back_input(B256::from(*hash)).await {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            warn!(
+                                "[e3_id={e3_id}] Could not read 0x{} back to re-post it: {error:#}",
+                                hex::encode(hash)
+                            );
+                            continue;
+                        }
+                    },
                 };
                 let publisher = Arc::clone(&remote.publishers[signer]);
                 let hash = *hash;
                 tasks.spawn(async move { (hash, publisher.publish(&bytes).await) });
             }
+            // Every broadcast is settled: dropping the set would abort a publish on its way.
             while let Some(finished) = tasks.join_next().await {
-                let (hash, result) = finished?;
+                let (hash, result) = match finished {
+                    Ok(finished) => finished,
+                    Err(error) => {
+                        warn!("[e3_id={e3_id}] A re-post did not finish: {error}");
+                        continue;
+                    }
+                };
                 match result {
                     Ok(publication) if publication.content_hash == hash => {
-                        remote.record_repost(&hash, publication)?;
-                        posted += 1;
+                        match remote.record_repost(&hash, publication) {
+                            Ok(()) => posted += 1,
+                            Err(error) => warn!(
+                                "[e3_id={e3_id}] Could not record the re-post of 0x{}: {error:#}",
+                                hex::encode(hash)
+                            ),
+                        }
                     }
                     Ok(_) => {
                         warn!("[e3_id={e3_id}] Avail returned another content hash for a re-post")
@@ -310,6 +382,20 @@ impl AvailabilityService {
         }
         Ok(posted)
     }
+}
+
+/// A re-post that failed or was interrupted is tried again after an hour, then two, and no more
+/// than `REPOST_ATTEMPT_CAP` times: each attempt can pay an Avail fee.
+const REPOST_ATTEMPT_CAP: u32 = 3;
+const REPOST_BACKOFF_SECONDS: u64 = 3_600;
+
+fn repost_is_due(post: &PostRecord, now: u64) -> bool {
+    post.repost_attempts < REPOST_ATTEMPT_CAP
+        && (post.repost_attempts == 0
+            || now
+                >= post
+                    .repost_last
+                    .saturating_add(REPOST_BACKOFF_SECONDS << (post.repost_attempts - 1).min(10)))
 }
 
 /// For each object, the index of the proof to use. Objects with one proof have no choice; for the
@@ -384,6 +470,18 @@ pub struct LeafCoordinates {
     pub extrinsic_index: Option<u32>,
     /// The ABI-encoded bridge proof, once the post is proven.
     pub bridge_proof: Option<String>,
+    /// Re-posts of the same bytes (range consolidation), each with its proof once proven: any of
+    /// them proves the input available.
+    pub alternates: Vec<AlternateCoordinates>,
+}
+
+/// A re-post of an input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AlternateCoordinates {
+    pub avail_block_hash: String,
+    pub avail_block_number: u32,
+    pub extrinsic_index: u32,
+    pub bridge_proof: Option<String>,
 }
 
 /// A page of [`LeafCoordinates`], in index order.
@@ -417,7 +515,25 @@ impl RemotePosting {
                 break;
             }
             let record = decode_leaf(&bytes)?;
-            let (publication, proof) = match self.post(&record.ct_hash)?.map(|post| post.state) {
+            let post = self.post(&record.ct_hash)?;
+            let alternates = post
+                .as_ref()
+                .map(|post| {
+                    post.alternates
+                        .iter()
+                        .map(|alternate| AlternateCoordinates {
+                            avail_block_hash: alternate.publication.block_hash.clone(),
+                            avail_block_number: alternate.publication.block_number,
+                            extrinsic_index: alternate.publication.extrinsic_index,
+                            bridge_proof: alternate
+                                .abi_proof
+                                .clone()
+                                .map(alloy::hex::encode_prefixed),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (publication, proof) = match post.map(|post| post.state) {
                 Some(PostState::Posted { publication }) => (Some(publication), None),
                 Some(PostState::Proven {
                     publication,
@@ -432,6 +548,7 @@ impl RemotePosting {
                 avail_block_number: publication.as_ref().map(|post| post.block_number),
                 extrinsic_index: publication.as_ref().map(|post| post.extrinsic_index),
                 bridge_proof: proof.map(alloy::hex::encode_prefixed),
+                alternates,
             });
         }
         Ok(CoordinatesPage { leaves, next })
@@ -460,6 +577,25 @@ pub(in crate::server::data_availability) mod tests {
             rangeHash: range_hash.into(),
             dataRootIndex: U256::from(3),
             blobRoot: B256::repeat_byte(2),
+            bridgeRoot: B256::ZERO,
+            leaf: ct_hash.into(),
+            leafIndex: U256::ZERO,
+        }
+        .abi_encode()
+    }
+
+    /// A bridge proof the native check accepts: a lone blob and a lone data root, so every path is
+    /// empty. `range_hash` is whatever the test wants the proof to name.
+    pub(in crate::server::data_availability) fn valid_abi_proof(
+        ct_hash: [u8; 32],
+        range_hash: [u8; 32],
+    ) -> Vec<u8> {
+        AvailMerkleProofInput {
+            dataRootProof: Vec::new(),
+            leafProof: Vec::new(),
+            rangeHash: range_hash.into(),
+            dataRootIndex: U256::ZERO,
+            blobRoot: keccak256(ct_hash),
             bridgeRoot: B256::ZERO,
             leaf: ct_hash.into(),
             leafIndex: U256::ZERO,
@@ -502,6 +638,8 @@ pub(in crate::server::data_availability) mod tests {
                 updated_at: wall_clock_seconds(),
                 gave_up: false,
                 alternates: Vec::new(),
+                repost_attempts: 0,
+                repost_last: 0,
             })
             .unwrap();
     }
@@ -713,6 +851,7 @@ pub(in crate::server::data_availability) mod tests {
     #[derive(Default)]
     struct PlacedAvail {
         next_block: AtomicU32,
+        failing: std::sync::atomic::AtomicBool,
         paid: Mutex<Vec<(u32, [u8; 32])>>,
     }
 
@@ -722,6 +861,9 @@ pub(in crate::server::data_availability) mod tests {
             let hash = keccak256(bytes).0;
             let block = self.next_block.load(Ordering::SeqCst);
             lock(&self.paid).push((block, hash));
+            if self.failing.load(Ordering::SeqCst) {
+                anyhow::bail!("timed out while waiting for Avail finality");
+            }
             Ok(PendingPublication {
                 content_hash: hash,
                 block_hash: "0x01".to_owned(),
@@ -738,7 +880,7 @@ pub(in crate::server::data_availability) mod tests {
                     block_number: publication.block_number,
                     leaf_index: 0,
                 },
-                abi_proof: abi_proof(publication.content_hash, range_hash),
+                abi_proof: valid_abi_proof(publication.content_hash, range_hash),
             })
         }
     }
@@ -792,7 +934,7 @@ pub(in crate::server::data_availability) mod tests {
         let leaves = ready(posting.availability_inputs(E3, 9).unwrap());
         assert_eq!(
             leaves[0].abi_proof,
-            abi_proof(ct(0), keccak256(1u32.to_be_bytes()).0)
+            valid_abi_proof(ct(0), keccak256(1u32.to_be_bytes()).0)
         );
         assert_eq!(
             leaves[1].abi_proof,
@@ -808,5 +950,101 @@ pub(in crate::server::data_availability) mod tests {
                 .count(),
             1
         );
+    }
+
+    /// A re-post that failed is recorded before it is broadcast and is not paid again at once; the
+    /// other objects of the burst are posted whatever happens to it.
+    #[tokio::test]
+    async fn a_failed_repost_waits_before_it_is_tried_again() {
+        let db = temporary_db();
+        let avail = Arc::new(PlacedAvail::default());
+        let posting = RemotePosting::new(
+            &db,
+            vec![Arc::clone(&avail) as Arc<dyn DataAvailabilityPublisher>],
+            None,
+        )
+        .unwrap();
+        let mut service = test_service_on(&db, 1 << 24, default_relay());
+        service.remote_posting = Some(Arc::new(posting));
+        record(&service, 4);
+        (0..4).for_each(|index| stage(&service, index));
+        for index in 0..4u64 {
+            let range_hash = keccak256((index as u32 / 2).to_be_bytes()).0;
+            seed_post(
+                &service,
+                ct(index),
+                index as u32,
+                Some(abi_proof(ct(index), range_hash)),
+            );
+        }
+        avail.next_block.store(9, Ordering::SeqCst);
+        avail.failing.store(true, Ordering::SeqCst);
+
+        assert_eq!(service.repost_for_consolidation(E3, 4, 1).await.unwrap(), 0);
+        let paid_once = lock(&avail.paid).len();
+        assert_eq!(
+            paid_once, 2,
+            "the burst tried both leaves of the sparsest range"
+        );
+        // Recorded as attempted: the next trigger does not broadcast them again.
+        assert_eq!(service.repost_for_consolidation(E3, 4, 1).await.unwrap(), 0);
+        assert_eq!(lock(&avail.paid).len(), paid_once);
+        let targets: Vec<[u8; 32]> = lock(&avail.paid).iter().map(|(_, hash)| *hash).collect();
+        let posting = service.remote_posting().unwrap();
+        for hash in &targets {
+            let post = posting.post(hash).unwrap().unwrap();
+            assert_eq!(post.repost_attempts, 1);
+            assert!(post.alternates.is_empty());
+        }
+
+        // After the backoff it is tried again, and at the cap not any more.
+        for attempt in 2..=REPOST_ATTEMPT_CAP + 1 {
+            for hash in &targets {
+                let mut post = posting.post(hash).unwrap().unwrap();
+                post.repost_last = 0;
+                posting.save_post(&post).unwrap();
+            }
+            service.repost_for_consolidation(E3, 4, 1).await.unwrap();
+            let tried = (attempt as usize).min(REPOST_ATTEMPT_CAP as usize);
+            assert_eq!(lock(&avail.paid).len(), 2 * tried, "attempt {attempt}");
+        }
+    }
+
+    /// A bridge proof the guest would refuse is never stored as proven, and a re-post's proof
+    /// shows in the coordinates.
+    #[tokio::test]
+    async fn the_native_check_guards_the_proofs_and_the_coordinates_show_reposts() {
+        let hash = ct(0);
+        assert!(check_bridge_proof(&valid_abi_proof(hash, range(1)), &hash).is_ok());
+        // A flipped blob root, a proof for another object and garbage.
+        let mut tampered =
+            AvailMerkleProofInput::abi_decode(&valid_abi_proof(hash, range(1))).unwrap();
+        tampered.blobRoot = B256::repeat_byte(9);
+        assert!(check_bridge_proof(&tampered.abi_encode(), &hash).is_err());
+        assert!(check_bridge_proof(&valid_abi_proof(hash, range(1)), &ct(1)).is_err());
+        assert!(check_bridge_proof(&[1, 2, 3], &hash).is_err());
+
+        let db = temporary_db();
+        let service = service(&db);
+        record(&service, 1);
+        seed_post(&service, hash, 5, Some(valid_abi_proof(hash, range(1))));
+        service
+            .remote_posting()
+            .unwrap()
+            .record_repost(
+                &hash,
+                PendingPublication {
+                    content_hash: hash,
+                    block_hash: "0x07".to_owned(),
+                    block_number: 77,
+                    extrinsic_index: 2,
+                },
+            )
+            .unwrap();
+        let page = service.leaf_coordinates(E3, 0, 10).unwrap().unwrap();
+        let alternates = &page.leaves[0].alternates;
+        assert_eq!(alternates.len(), 1);
+        assert_eq!(alternates[0].avail_block_number, 77);
+        assert!(alternates[0].bridge_proof.is_none());
     }
 }
