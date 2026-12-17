@@ -17,8 +17,8 @@ importers:
   .:
     dependencies:
       '@crisp-e3/sdk':
-        specifier: 0.30.0
-        version: 0.30.0(bufferutil@4.1.0)(typescript@5.8.3)(utf-8-validate@5.0.10)(zod@4.4.3)
+        specifier: 0.31.0
+        version: 0.31.0(bufferutil@4.1.0)(typescript@5.8.3)(utf-8-validate@5.0.10)(zod@4.4.3)
       '@emotion/babel-plugin':
         specifier: ^11.11.0
         version: 11.13.5
@@ -732,11 +732,11 @@ packages:
   '@coinbase/wallet-sdk@4.3.6':
     resolution: {integrity: sha512-4q8BNG1ViL4mSAAvPAtpwlOs1gpC+67eQtgIwNvT3xyeyFFd+guwkc8bcX5rTmQhXpqnhzC4f0obACbP9CqMSA==}
 
-  '@crisp-e3/sdk@0.30.0':
-    resolution: {integrity: sha512-QftPD8m2VopS9AAD6Sx7Gck3RI8qfWBYosfRHHpkAxtGn10bKHnDEX2ZgZUw6h8Cz8LvLWU1YO5C0wUoMado0g==}
+  '@crisp-e3/sdk@0.31.0':
+    resolution: {integrity: sha512-372UlZylNlSmzjR14xTXuIYkB7RLrIJLWE+rlMIcZxrAt18oYeeDvg/1SiC2GRBPKkmLId/KYZzQHT+fD5I3Sg==}
 
-  '@crisp-e3/zk-inputs@0.30.0':
-    resolution: {integrity: sha512-v6tJiL1j/hJNqnQXfAfXZ9TlgkU0JZaD4uqI2RXpI+OAN33iHvY4fEfvYmw07imb3eLI+B06HkcHe9hR96XO7w==}
+  '@crisp-e3/zk-inputs@0.31.0':
+    resolution: {integrity: sha512-5kxrW1hlBzgoJB5AHtR2AV+9l0XXP+EJI6jZcgA+F04Bcaez/j2H7/WgXFCXaskY9XG7zfXj6ERn6WevOBCTLQ==}
 
   '@ecies/ciphers@0.2.6':
     resolution: {integrity: sha512-patgsRPKGkhhoBjETV4XxD0En4ui5fbX0hzayqI3M8tvNMGUoUvmyYAIWwlxBc1KX5cturfqByYdj5bYGRpN9g==}
@@ -5646,10 +5646,10 @@ snapshots:
       - utf-8-validate
       - zod
 
-  '@crisp-e3/sdk@0.30.0(bufferutil@4.1.0)(typescript@5.8.3)(utf-8-validate@5.0.10)(zod@4.4.3)':
+  '@crisp-e3/sdk@0.31.0(bufferutil@4.1.0)(typescript@5.8.3)(utf-8-validate@5.0.10)(zod@4.4.3)':
     dependencies:
       '@aztec-foundation/bb.js': 6.0.0
-      '@crisp-e3/zk-inputs': 0.30.0
+      '@crisp-e3/zk-inputs': 0.31.0
       '@noir-lang/noir_js': 1.0.0-rc.3
       '@zk-kit/lean-imt': 2.2.5(bufferutil@4.1.0)(utf-8-validate@5.0.10)
       poseidon-lite: 0.3.0
@@ -5660,7 +5660,7 @@ snapshots:
       - utf-8-validate
       - zod
 
-  '@crisp-e3/zk-inputs@0.30.0': {}
+  '@crisp-e3/zk-inputs@0.31.0': {}
 
   '@ecies/ciphers@0.2.6(@noble/ciphers@1.3.0)':
     dependencies:
