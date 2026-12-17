@@ -3,6 +3,7 @@ members = [
   "server",
   "runner",
   "program",
+  "crates/avail-cover",
   "crates/zk-inputs",
   "crates/zk-inputs-wasm",
   "crates/evm_helpers",
@@ -66,3 +67,16 @@ tokio = { version = "=1.46.1", features = ["full"] }
 rand = { version = "0.9" }
 tracing = { version = "=0.1.41" }
 tracing-subscriber = { version = "=0.3.20", features = ["env-filter"] }
+
+# The availability cover hashes tens of thousands of leaves in its tests; unoptimized big-integer and
+# field arithmetic made the 65,536-leaf roots take minutes.
+[profile.dev.package.avail-cover]
+opt-level = 3
+[profile.dev.package.num-bigint]
+opt-level = 3
+[profile.dev.package.ark-ff]
+opt-level = 3
+[profile.dev.package.ark-bn254]
+opt-level = 3
+[profile.dev.package.light-poseidon]
+opt-level = 3

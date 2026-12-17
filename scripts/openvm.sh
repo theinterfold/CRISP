@@ -58,5 +58,67 @@ case "$command" in
   proof-test)
     OPENVM_REQUIRE_PROOF_TEST=1 exec pnpm --filter @crisp-e3/contracts test --network default tests/openvm-proof.test.ts "$@"
     ;;
-  *) echo 'Usage: pnpm openvm fixture|crisp-server-build|crisp-server-test|service-build|service-check|service-start|guest-parity|guest|contract-test|proof-test [arguments]' >&2; exit 2 ;;
+  # Builds `crates/avail-cover/guest-check` and runs it, without proving, on the fixtures that
+  # `avail_cover_fixture` wrote (`cargo run --release -p avail-cover --example avail_cover_fixture
+  # -- <directory>`): every check must complete and reveal the digest the host expects, and every
+  # input under `refused/` must make the availability guest stop. Prints the instruction cost of the
+  # n = 1,024 round, whose budget is 80,000 per leaf.
+  avail-cover-guest-check)
+    fixture="${1:?Usage: pnpm openvm avail-cover-guest-check <fixture-directory>}"
+    check="$CRISP/crates/avail-cover/guest-check"
+    out="$CRISP/target/openvm/avail-cover-guest-check"
+    export OPENVM_BUILD_LOCKED=1
+    cargo openvm build --manifest-path "$check/Cargo.toml" --target-dir "$out/target" --output-dir "$out"
+    exe="$out/avail-cover-guest-check.vmexe"
+    run() { cargo openvm run --manifest-path "$check/Cargo.toml" --exe "$exe" --input "$1" "${@:2}"; }
+    for dir in pairs digests roots-fixtures roots-edge roots-65536 outcomes cover-real cover-1024; do
+      revealed="$(run "$fixture/$dir/input.json" | sed -n 's/^Execution output: //p')"
+      if [ "$revealed" != "$(cat "$fixture/$dir/expected.txt")" ]; then
+        echo "$dir: the guest revealed ${revealed:-nothing}, the host expects $(cat "$fixture/$dir/expected.txt")" >&2
+        exit 1
+      fi
+      echo "$dir: the guest revealed the host's digest"
+    done
+    for input in "$fixture"/refused/*/input.json; do
+      dir="$(dirname "$input")"
+      if log="$(run "$input" 2>&1)"; then
+        echo "$dir: the availability guest completed on a refused input: $(cat "$dir/name.txt")" >&2
+        exit 1
+      fi
+      if ! grep -qF "$(cat "$dir/error.txt")" <<<"$log"; then
+        echo "$dir: the availability guest stopped for another reason than '$(cat "$dir/error.txt")': $(cat "$dir/name.txt")" >&2
+        exit 1
+      fi
+    done
+    echo "the availability guest stops on all $(ls "$fixture/refused" | wc -l | tr -d ' ') refused inputs"
+    # The receipt identity: the VM commitment depends only on `openvm.toml`, and the live receipt
+    # verifier pins the one of `guest/openvm.toml`; the same configuration lets a verifier for the
+    # availability guest reuse its Halo2 verifier. Computing the commitment needs the aggregation
+    # keys of `cargo openvm setup`, so it runs only where they exist.
+    cmp "$check/openvm.toml" "$CRISP/guest/openvm.toml"
+    if [ -f "$HOME/.openvm/internal_recursive.pk" ]; then
+      cargo openvm keygen --manifest-path "$check/Cargo.toml" --output-dir "$out"
+      commit="$(cargo openvm commit --manifest-path "$check/Cargo.toml" --exe "$exe" --app-pk "$out/app.pk" \
+        --agg-prefix-pk "$out/agg_prefix.pk" --output-dir "$out" | sed -n 's/^vm commit: //p')"
+      expected_commit=0x009034802c4d22df352e22772fc613453a77e387b95479ef296bbef78edc588a
+      if [ "$commit" != "$expected_commit" ]; then
+        echo "vm commit $commit, expected $expected_commit" >&2
+        exit 1
+      fi
+      echo "vm commit $commit"
+    else
+      cargo openvm keygen --manifest-path "$check/Cargo.toml" --app-only --output-dir "$out"
+      echo "vm commit not computed: run 'cargo openvm setup' for the aggregation keys"
+    fi
+    instructions="$(run "$fixture/cover-1024/input.json" --mode meter --output-dir "$out" | sed -n 's/^Number of instructions executed: //p')"
+    per_leaf=$((instructions / 1024))
+    echo "n = 1024: $instructions instructions, $per_leaf per leaf"
+    if [ "$per_leaf" -gt 80000 ]; then
+      echo "over the budget of 80000 instructions per leaf" >&2
+      exit 1
+    fi
+    # `keygen` and `commit` leave their artifacts beside the manifest as well.
+    rm -rf "$check/openvm"
+    ;;
+  *) echo 'Usage: pnpm openvm fixture|crisp-server-build|crisp-server-test|service-build|service-check|service-start|guest-parity|avail-cover-guest-check|guest|contract-test|proof-test [arguments]' >&2; exit 2 ;;
 esac
