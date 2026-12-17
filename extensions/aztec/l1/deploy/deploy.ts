@@ -8,6 +8,7 @@ import { connect } from './context'
 import { namedConstructorArgs, positionalConstructorArgs } from './constructor-args'
 import { assertReviewedInputs, crossCheckMainnet } from './mainnet'
 import { type AztecBridge, localAztecBridge, readCrispDeployment, readDeployment, SEPOLIA_AZTEC, storeDeployment } from './networks'
+import { receiptVerifierCode } from './receipt-code'
 import { DRY_RUN_HINT, isMainnetRules, sendEnabled } from './safety'
 
 /** Same minimum as `CRISPProgram`: voting must last an hour, and start after the worst-case committee setup. */
@@ -244,10 +245,20 @@ export async function deploy(): Promise<void> {
   if (kind !== 'zkpassport' && kind !== 'votes') throw new Error(`CRISP_AZTEC_KIND must be zkpassport or votes, got ${kind}`)
   if (mainnet && kind === 'votes') throw new Error('CRISPAztecVotesProgram is not deployed on mainnet (CRISP_AZTEC_KIND=votes)')
   if (mainnet) {
+    const code = await receiptVerifierCode()
+    if (code.problem) throw new Error(code.problem)
     const { passed, info } = await crossCheckMainnet(
       ethers.provider,
       (address, abi) => new ethers.Contract(address, abi, ethers.provider),
-      { interfold: interfoldAddress, verifier, imageId, dataAvailability, bridge, avail },
+      {
+        interfold: interfoldAddress,
+        verifier,
+        imageId,
+        dataAvailability,
+        bridge,
+        avail,
+        receiptCode: { hashAt: async (address) => code.hashOf(await ethers.provider.getCode(address)), compiledHash: code.compiledHash },
+      },
     )
     console.log(`Mainnet cross-checks passed:\n  ${passed.join('\n  ')}\nFor reference:\n  ${info.join('\n  ')}`)
   }

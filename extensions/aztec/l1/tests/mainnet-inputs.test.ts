@@ -12,7 +12,8 @@ import { imageIdOf, readOpenVmImages } from '../deploy/openvm-images'
 
 describe('Reviewed mainnet inputs', function () {
   // The availability guest's receipt verifier is not pinned until it is deployed (empty in the file); `reviewed` is the file with it pinned.
-  const unpinned = { ...MAINNET_INPUTS }
+  const unpinned = { ...MAINNET_INPUTS, OPENVM_AVAIL_RECEIPT_VERIFIER: '' }
+  // Independent of whether the file pins the verifier yet: the pin commit changes nothing here.
   const reviewed: Record<string, string> = {
     ...MAINNET_INPUTS,
     OPENVM_AVAIL_RECEIPT_VERIFIER: '0x00000000000000000000000000000000000000b2',

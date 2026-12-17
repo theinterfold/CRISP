@@ -4,11 +4,11 @@
 // without even the implied warranty of MERCHANTABILITY
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
-import hre from 'hardhat'
 import { connect } from './context'
 import { MAINNET_INPUTS } from './mainnet'
 import { readCrispDeployment, readDeployment, storeDeployment } from './networks'
 import { imageIdOf, readOpenVmImages } from './openvm-images'
+import { receiptVerifierCode } from './receipt-code'
 import { DRY_RUN_HINT, isMainnetRules, sendEnabled } from './safety'
 
 const RECORD = 'OpenVmAvailReceiptVerifier'
@@ -18,13 +18,6 @@ const receiptAbi = [
   'function appVmCommit() view returns (bytes32)',
   'function imageId() view returns (bytes32)',
 ]
-
-/** `code` with every immutable of the compiled contract set to zero, so that two deployments can be compared by what they run. */
-function withoutImmutables(code: string, references: Record<string, { start: number; length: number }[]>): string {
-  const bytes = Buffer.from(code.replace(/^0x/, ''), 'hex')
-  for (const spots of Object.values(references)) for (const { start, length } of spots) bytes.fill(0, start, start + length)
-  return `0x${bytes.toString('hex')}`
-}
 
 /**
  * Deploys the `OpenVmReceiptVerifier` of the availability guest (guest B): `pnpm deploy:avail-verifier`, a dry run unless
@@ -79,23 +72,21 @@ async function main() {
   expect('Image id equals OPENVM_AVAIL_IMAGE_ID of mainnet-inputs.json', guest.image_id, MAINNET_INPUTS.OPENVM_AVAIL_IMAGE_ID)
 
   // The same source, compiler and settings as the audited compute verifier: its runtime code differs only in its immutables.
-  const artifact = await hre.artifacts.readArtifact('OpenVmReceiptVerifier')
-  const references = (artifact as unknown as { immutableReferences?: Record<string, { start: number; length: number }[]> })
-    .immutableReferences
-  if (!references || Object.keys(references).length !== 4)
-    failed.push('The compiled OpenVmReceiptVerifier does not report its four immutables')
+  const code = await receiptVerifierCode()
+  if (code.problem) failed.push(code.problem)
   else {
-    const code = (bytecode: string) => ethers.keccak256(withoutImmutables(bytecode, references))
     expect(
       'The compiled runtime code (immutables zeroed) hashes like the live compute verifier',
-      code(artifact.deployedBytecode),
-      code(await ethers.provider.getCode(MAINNET_INPUTS.OPENVM_RECEIPT_VERIFIER)),
+      code.compiledHash,
+      code.hashOf(await ethers.provider.getCode(MAINNET_INPUTS.OPENVM_RECEIPT_VERIFIER)),
     )
   }
 
   // On the fork an already deployed verifier may be named in the environment (a rehearsal rerun); on mainnet only the reviewed file counts.
   const pinned =
-    (chain === 'mainnetFork' ? process.env.OPENVM_AVAIL_RECEIPT_VERIFIER : undefined) || MAINNET_INPUTS.OPENVM_AVAIL_RECEIPT_VERIFIER
+    chain === 'mainnetFork' && process.env.OPENVM_AVAIL_RECEIPT_VERIFIER !== undefined
+      ? process.env.OPENVM_AVAIL_RECEIPT_VERIFIER
+      : MAINNET_INPUTS.OPENVM_AVAIL_RECEIPT_VERIFIER
   const recorded = readDeployment(chain, RECORD)
   const alreadyThere = pinned || recorded?.address
   if (failed.length > 0) throw new Error(`Cross-checks failed:\n  ${failed.join('\n  ')}`)
@@ -107,6 +98,12 @@ async function main() {
     expect('Deployed verifier: execution commitment', await deployed.appExeCommit(), guest.exe_commit)
     expect('Deployed verifier: VM commitment', await deployed.appVmCommit(), guest.vm_commit)
     expect('Deployed verifier: image id', await deployed.imageId(), guest.image_id)
+    // The getters are not the proof: it must run the code of OpenVmReceiptVerifier, not only answer like it.
+    expect(
+      'Deployed verifier: runtime code (immutables zeroed)',
+      code.hashOf(await ethers.provider.getCode(alreadyThere)),
+      code.compiledHash,
+    )
     if (failed.length > 0) throw new Error(`${alreadyThere} is not the availability guest's receipt verifier:\n  ${failed.join('\n  ')}`)
     console.log(`Already deployed and correct: OPENVM_AVAIL_RECEIPT_VERIFIER=${alreadyThere}`)
     return
@@ -133,6 +130,7 @@ async function main() {
   expect('Deployed verifier: execution commitment', await deployed.appExeCommit(), guest.exe_commit)
   expect('Deployed verifier: VM commitment', await deployed.appVmCommit(), guest.vm_commit)
   expect('Deployed verifier: image id', await deployed.imageId(), guest.image_id)
+  expect('Deployed verifier: runtime code (immutables zeroed)', code.hashOf(await ethers.provider.getCode(address)), code.compiledHash)
   if (failed.length > 0) throw new Error(`The deployed verifier ${address} reads back wrong:\n  ${failed.join('\n  ')}`)
   if (chain !== 'mainnetFork') {
     storeDeployment(chain, RECORD, {
@@ -147,7 +145,7 @@ async function main() {
       OPENVM_AVAIL_RECEIPT_VERIFIER=${address}
 
       Next: set OPENVM_AVAIL_RECEIPT_VERIFIER in deploy/mainnet-inputs.json to that address in a reviewed commit, commit the
-      deployed_contracts.json record, verify the source (pnpm verify:etherscan ${RECORD}), then pnpm deploy:mainnet.
+      deployed_contracts.json record, verify the source (VERIFY_CONTRACT=${RECORD} pnpm verify:etherscan), then pnpm deploy:mainnet.
     `)
 }
 

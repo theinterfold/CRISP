@@ -6,7 +6,8 @@
 
 import type { ParamType } from 'ethers'
 
-const bare = (name: string) => name.replace(/^_/, '')
+/** `_inbox` and `verifier_` are `inbox` and `verifier`: the name of the matching getter, whichever side the underscore is on. */
+const bare = (name: string) => name.replace(/^_|_$/g, '')
 
 /**
  * The names a constructor's inputs go by, in constructor order: a leading `_` is dropped (`_inbox` is `inbox`, the name of the

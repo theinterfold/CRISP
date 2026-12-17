@@ -177,11 +177,11 @@ sending command is signed by `PRIVATE_KEY` or `MNEMONIC` (never the public Hardh
 program owner, `CRISP_INITIAL_OWNER`. Run the
 [mainnet checklist](../contracts/README.md#mainnet-checklist) first.
 
-Load the reviewed inputs of `deploy/mainnet-inputs.json` into the shell for steps 1, 2 and 5 to 7
+Load the reviewed inputs of `deploy/mainnet-inputs.json` into the shell for steps 3 and 7 to 9
 (`set -a; eval "$(jq -r 'to_entries[] | "\(.key)=\(.value)"' deploy/mainnet-inputs.json)"; set +a`),
-and set `MAINNET_RPC_URL`, the signer (`PRIVATE_KEY` or `MNEMONIC`) and `CRISP_INITIAL_OWNER`. A
-value that differs from the file is refused on mainnet: change the file in a reviewed commit
-instead.
+**again after the step-2 pin** (a shell loaded earlier still holds the empty verifier address), and
+set `MAINNET_RPC_URL`, the signer (`PRIVATE_KEY` or `MNEMONIC`) and `CRISP_INITIAL_OWNER`. A value
+that differs from the file is refused on mainnet: change the file in a reviewed commit instead.
 
 1. **Deploy the availability guest's receipt verifier** (`pnpm deploy:avail-verifier`). The receipt
    identity is bound inside `OpenVmReceiptVerifier` (`imageId` = hash of the Halo2 verifier and both
@@ -221,6 +221,10 @@ instead.
    key is read from the environment and never printed.
 9. Continue with `CrispFpc`, the board, server and keeper, then
    [After deploying](../contracts/README.md#after-deploying-testnet-and-mainnet).
+
+Before the first poll (not a step of ours): the mainnet VRF subscription of the Interfold holds
+about 1.5 ETH and each pending randomness draw reserves 1 ETH, so a second concurrent request
+reverts `InsufficientSubscriptionBalance` until the Interfold team tops the subscription up.
 
 `CRISP_OUTPUT_PIPELINE_BUDGET` is 86400 s (with the 10800 s finality window, 97200 s of the
 Interfold's 604800 s compute window). It is what `validate` reserves for the compute side after the

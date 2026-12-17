@@ -21,7 +21,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect } from 'chai'
-import { AbiCoder, Contract, JsonRpcProvider, sha256, Wallet, ZeroAddress, ZeroHash } from 'ethers'
+import { AbiCoder, Contract, ContractFactory, JsonRpcProvider, sha256, Wallet, ZeroAddress, ZeroHash } from 'ethers'
 import { MAINNET_INPUTS } from '../deploy/mainnet'
 import { readOpenVmImages } from '../deploy/openvm-images'
 
@@ -121,6 +121,8 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     env = {
       ...process.env,
       ...MAINNET_ENV,
+      // Whether or not the file pins it yet, the rehearsal starts without one and deploys its own first.
+      OPENVM_AVAIL_RECEIPT_VERIFIER: '',
       PRIVATE_KEY: owner.privateKey,
       CRISP_INITIAL_OWNER: owner.address,
       LOCAL_FORK_URL: forkUrl,
@@ -174,6 +176,26 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     expect(await deployed.appVmCommit()).to.equal(guest.vm_commit)
     expect(await deployed.verifier()).to.equal(readOpenVmImages().halo2_verifier)
     env.OPENVM_AVAIL_RECEIPT_VERIFIER = address
+
+    // An impostor with every getter right (verifier, commitments, image id) and code that accepts any proof is refused, by the verifier
+    // command and by the program deploy.
+    const impostorArtifact = JSON.parse(
+      readFileSync(
+        new URL('../artifacts/contracts/test/ImpostorReceiptVerifier.sol/ImpostorReceiptVerifier.json', import.meta.url),
+        'utf8',
+      ),
+    )
+    const impostorFactory = new ContractFactory(impostorArtifact.abi, impostorArtifact.bytecode, owner.connect(provider))
+    const impostor = await impostorFactory.deploy(readOpenVmImages().halo2_verifier, guest.exe_commit, guest.vm_commit, guest.image_id)
+    await impostor.waitForDeployment()
+    const impostorAddress = await impostor.getAddress()
+    expect(await new Contract(impostorAddress, receiptAbi, provider).imageId()).to.equal(guest.image_id)
+    const impostorVerifier = run('deploy-receipt-verifier', { OPENVM_AVAIL_RECEIPT_VERIFIER: impostorAddress })
+    expect(impostorVerifier.ok).to.equal(false)
+    expect(impostorVerifier.output).to.contain('Deployed verifier: runtime code (immutables zeroed)')
+    const impostorProgram = run('deploy', { ...SEND, OPENVM_AVAIL_RECEIPT_VERIFIER: impostorAddress })
+    expect(impostorProgram.ok).to.equal(false)
+    expect(impostorProgram.output).to.contain('The availability receipt verifier runs the OpenVmReceiptVerifier code')
 
     // A rerun finds it, and an address that is not guest B's verifier (here the compute guest's) is refused.
     expect(run('deploy-receipt-verifier').output).to.contain('Already deployed and correct')

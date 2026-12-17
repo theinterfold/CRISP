@@ -73,6 +73,8 @@ export interface MainnetInputs {
   imageId: string
   dataAvailability: string
   bridge: AztecBridge
+  /** Hash of the runtime code at an address with the immutables zeroed, and the hash of the compiled `OpenVmReceiptVerifier` (see `receipt-code.ts`). */
+  receiptCode: { hashAt: (address: string) => Promise<string>; compiledHash: string }
   /** The availability guest's receipt verifier and image id, and the Avail bridge and VectorX a cover is checked against. */
   avail: { verifier: string; imageId: string; bridge: string; vectorx: string }
 }
@@ -145,6 +147,18 @@ export async function crossCheckMainnet(
     await computeReceipt.appVmCommit(),
   )
   expect('Availability image id is the one its receipt verifier accepts', avail.imageId, await availReceipt.imageId())
+  // Getters are not code: both receipt verifiers must run the compiled `OpenVmReceiptVerifier`, so that one that answers like it but
+  // accepts any proof is refused.
+  expect(
+    'The compute receipt verifier runs the OpenVmReceiptVerifier code',
+    await input.receiptCode.hashAt(input.verifier),
+    input.receiptCode.compiledHash,
+  )
+  expect(
+    'The availability receipt verifier runs the OpenVmReceiptVerifier code',
+    await input.receiptCode.hashAt(avail.verifier),
+    input.receiptCode.compiledHash,
+  )
   // `openvm-images.json` pins both guests and the Halo2 verifier: the receipt verifiers must be built from exactly those pins.
   const images = readOpenVmImages()
   expect(
