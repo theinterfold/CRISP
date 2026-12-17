@@ -1,0 +1,52 @@
+[package]
+name = "avail-cover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Availability cover of a CRISP input tree: every leaf's ciphertext hash is under an Avail data-root commitment"
+repository.workspace = true
+
+# `std` is the host: `Host` hashes with sha2/sha3/light-poseidon and the fixtures and tests build on it.
+# `openvm` adds the `Accelerated` backend that the availability guest runs; it also compiles natively,
+# where OpenVM's modular arithmetic falls back to big integers, so the same code is differentially
+# tested on the host.
+[features]
+default = ["std"]
+std = [
+  "dep:ark-bn254",
+  "dep:ark-ff",
+  "dep:light-poseidon",
+  "sha2/std",
+  "sha3/std",
+]
+openvm = [
+  "dep:num-bigint",
+  "dep:openvm",
+  "dep:openvm-algebra-guest",
+  "dep:openvm-keccak256",
+  "dep:openvm-sha2",
+  "dep:serde",
+]
+
+[dependencies]
+ark-bn254 = { version = "=0.4.0", optional = true }
+ark-ff = { version = "=0.4.2", optional = true }
+light-poseidon = { version = "=0.2.0", optional = true }
+sha2 = { version = "=0.10.9", default-features = false }
+sha3 = { version = "=0.10.8", default-features = false }
+# `moduli_declare!` expands to code that names these crates (num-bigint only off the zkVM).
+num-bigint = { version = "0.4", default-features = false, optional = true }
+openvm = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2", optional = true }
+openvm-algebra-guest = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2", optional = true }
+openvm-keccak256 = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2", optional = true }
+openvm-sha2 = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2", optional = true }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
+
+[dev-dependencies]
+alloy-sol-types = { workspace = true }
+e3-compute-provider = { workspace = true }
+e3-fhe-params = { workspace = true }
+e3-user-program = { workspace = true }
+hex = "=0.4.3"
+num-bigint = "0.4"
+serde_json = "=1.0.145"

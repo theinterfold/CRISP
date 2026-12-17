@@ -168,6 +168,7 @@ jobs:
               - 'Cargo.lock'
               - 'guest/**'
               - 'program/**'
+              - 'crates/avail-cover/**'
               - 'scripts/openvm.sh'
               - '!**/*.md'
               - '!**/*.mdx'
@@ -299,6 +300,11 @@ jobs:
 
       - name: Run cargo test
         run: cargo test
+
+      # The guest's backend runs on big integers off the zkVM, which tests its algorithm and
+      # constants against light-poseidon; the guest run (crisp_openvm_guest) tests the instructions.
+      - name: Test the availability cover with the guest backend
+        run: cargo test -p avail-cover --features openvm
 
   crisp_unit_sdk:
     needs: [detect_changes, build_crisp_sdk]
@@ -456,6 +462,12 @@ jobs:
           bash scripts/openvm.sh guest-parity "$RUNNER_TEMP/crisp-fixture"
           bash scripts/openvm.sh fixture 2 "$RUNNER_TEMP/crisp-fixture-secure"
           bash scripts/openvm.sh guest-parity "$RUNNER_TEMP/crisp-fixture-secure"
+      # The availability cover's accelerated Poseidon, leaf reduction, input tree and refusals on the
+      # zkVM's instructions, against the host's expectations, and the instruction budget.
+      - name: Run the availability cover checks in the guest
+        run: |
+          cargo run --locked --release -p avail-cover --example avail_cover_fixture -- "$RUNNER_TEMP/avail-cover-fixture"
+          bash scripts/openvm.sh avail-cover-guest-check "$RUNNER_TEMP/avail-cover-fixture"
 
   # Builds CRISP's program runner image (e3-support) and smoke-tests it. Pushes on main.
   build_runner_image:

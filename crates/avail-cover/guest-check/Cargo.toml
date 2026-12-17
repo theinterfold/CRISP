@@ -1,0 +1,23 @@
+[package]
+name = "avail-cover-guest-check"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-only"
+
+# Runs `avail-cover` in the OpenVM guest against the host's expectations (`cargo run --example
+# avail_cover_fixture` writes them). It is not the availability guest: it checks the accelerated
+# Poseidon, the leaf reduction, the input tree and the refusals on the zkVM's own instructions.
+# `openvm.toml` is byte-identical to the compute guest's, so the receipt identity it implies
+# (the VM commitment) is the same. A workspace of its own, built with `cargo openvm build`.
+[workspace]
+resolver = "3"
+
+[dependencies]
+avail-cover = { path = "..", default-features = false, features = ["openvm"] }
+openvm = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2", features = ["std", "heap-embedded-alloc"] }
+openvm-algebra-guest = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2" }
+openvm-sha2 = { git = "https://github.com/openvm-org/openvm.git", tag = "v2.0.2" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
