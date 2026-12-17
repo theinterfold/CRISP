@@ -10,21 +10,32 @@ Exit status: 0 all OK, 1 a WARN, 2 a CRIT. With ALERT_WEBHOOK_URL set, a change 
 for ALERT_REPEAT_SECONDS) is POSTed as {"text": ..., "content": ...} (Slack and Discord both accept it). Nothing
 about a voter is read: the checks look at unit state, one public route, balances and disk.
 
+Beyond liveness and balances it watches what the server's own log and the chains show about the Avail bridge: the server's alert lines
+(`ALERT`, `PAGE`, `FATAL`, a spent fee budget) are forwarded, VectorX's lag and implementation, the Aztec proven-block lag, and the
+cover state of each recent round.
+
 Configuration is the environment (see env/monitor.env.example); thresholds are in whole units of each asset.
 """
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 OK, WARN, CRIT = "OK", "WARN", "CRIT"
 RANK = {OK: 0, WARN: 1, CRIT: 2}
 WEI = 10**18
+
+QUIET_RECOVERY = {"server-alerts"}
+# What the alert-line check consumed this run (journal cursor before it, and the keys it marked as seen), to give back when the webhook
+# does not take the message: an alert that was not delivered must be found again next run.
+CONSUMED = {"cursor": None, "since": None, "keys": []}
 
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 # twox128("System") ++ twox128("Account"): the storage prefix of frame_system's account map.
@@ -154,6 +165,202 @@ def eth_balance(address):
     return int(rpc(env("L1_RPC_URL", "https://ethereum-rpc.publicnode.com"), "eth_getBalance", [address, "latest"]), 16) / WEI
 
 
+# The first four bytes of "vectorx()"), keccak("frozen()") and keccak("latestBlock()")
+SELECTOR_VECTORX, SELECTOR_FROZEN, SELECTOR_LATEST_BLOCK = "0xcc778e84", "0x054f7d9c", "0x07e2da96"
+EIP1967_IMPLEMENTATION = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
+AVAIL_BLOCK_SECONDS = 20
+
+
+def l1_call(to, selector):
+    return rpc(env("L1_RPC_URL", "https://ethereum-rpc.publicnode.com"), "eth_call", [{"to": to, "data": selector}, "latest"])
+
+
+def l1_implementation(proxy):
+    word = rpc(env("L1_RPC_URL", "https://ethereum-rpc.publicnode.com"), "eth_getStorageAt", [proxy, EIP1967_IMPLEMENTATION, "latest"])
+    return "0x" + word[-40:].lower()
+
+
+def check_vectorx(report):
+    """What the cover and every availability proof rest on: the bridge still points at the VectorX we pinned, neither proxy changed its
+    implementation (a new one can change the proof format), VectorX is not frozen, and it is not far behind Avail's finalized head."""
+    bridge, vectorx = env("AVAIL_BRIDGE", "0x054fd961708D8E2B9c10a63F6157c74458889F0a"), env("AVAIL_VECTORX", "0x02993cdC11213985b9B13224f3aF289F03bf298d")
+    pointed = "0x" + l1_call(bridge, SELECTOR_VECTORX)[-40:]
+    report.add(OK if pointed.lower() == vectorx.lower() else CRIT, "vectorx-pointer", f"bridge.vectorx() is {pointed}" if pointed.lower() != vectorx.lower() else "bridge.vectorx() is the pinned address")
+    for name, proxy, pinned in (("vectorx-implementation", vectorx, env("VECTORX_IMPL")), ("bridge-implementation", bridge, env("BRIDGE_IMPL"))):
+        current = l1_implementation(proxy)
+        if not pinned or "PLACEHOLDER" in pinned:
+            report.add(WARN, name, f"no pinned implementation configured (now {current})")
+        else:
+            report.add(OK if current == pinned.lower() else CRIT, name, "unchanged" if current == pinned.lower() else f"is now {current}, pinned {pinned.lower()}: re-check the proof format")
+    frozen = int(l1_call(vectorx, SELECTOR_FROZEN), 16)
+    report.add(CRIT if frozen else OK, "vectorx-frozen", "VectorX is frozen" if frozen else "not frozen")
+    latest = int(l1_call(vectorx, SELECTOR_LATEST_BLOCK), 16)
+    avail = env("AVAIL_RPC_URL", "https://avail-rpc.publicnode.com")
+    head = int(rpc(avail, "chain_getHeader", [rpc(avail, "chain_getFinalizedHead", [])])["number"], 16)
+    lag, warn, crit = head - latest, number("VECTORX_LAG_WARN", 540), number("VECTORX_LAG_CRIT", 1080)
+    level = CRIT if lag > crit else WARN if lag > warn else OK
+    report.add(level, "vectorx-lag", f"{lag} Avail blocks (about {lag * AVAIL_BLOCK_SECONDS // 60} min) behind the finalized head (warn > {warn:.0f}, crit > {crit:.0f})")
+
+
+def check_aztec_proof_lag(report):
+    """Unproven Aztec epochs are pruned and the server reads proven blocks only: alert when proving falls behind the tip."""
+    tips = rpc(env("AZTEC_NODE_URL"), "node_getChainTips", [])
+    lag = tips["proposed"]["number"] - tips["proven"]["block"]["number"]
+    warn, crit = number("AZTEC_PROVEN_LAG_WARN", 160), number("AZTEC_PROVEN_LAG_CRIT", 320)
+    level = CRIT if lag > crit else WARN if lag > warn else OK
+    report.add(level, "aztec-proven-lag", f"{lag} blocks between the proposed and the proven tip (warn > {warn:.0f}, crit > {crit:.0f})")
+
+
+def server_json(path, body=None, timeout=15):
+    request = urllib.request.Request(
+        env("SERVER_URL", "http://127.0.0.1:4400") + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+
+
+def worse(first, second):
+    return first if RANK[first] >= RANK[second] else second
+
+
+def check_covers(report):
+    """The availability cover of each recent round. `halted` needs an operator. Any cover that is not ready is judged by the time left to
+    the round's compute deadline (the end of its input window plus the compute window, 7 days on mainnet): the same 48 hours the server
+    warns at, and critical once less is left than the Avail finalization and the guest's margin need. `awaiting_seal` also escalates with
+    how long it has waited (the prover machine must run scripts/prove-cover.sh). The reads are bounded: a few seconds each, a minute in all."""
+    if not report.active.get("crisp-signal-server"):
+        report.add(OK, "covers", "the server is not running")
+        return
+    started, budget = time.monotonic(), number("COVER_READ_BUDGET_SECONDS", 60)
+    rounds = server_json("/state/all", {"requesters": []}, timeout=10) or []
+    now, window = time.time(), number("COMPUTE_WINDOW_SECONDS", 7 * 86400)
+    rounds = [r for r in rounds if now - (float(r.get("end_time", 0)) + window) < 86400]  # until a day past the deadline
+    recent = sorted((r for r in rounds if now - float(r.get("end_time", 0)) < number("COVER_ROUND_DAYS", 14) * 86400), key=lambda r: -float(r.get("end_time", 0)))[:20]
+    waiting = report.state.setdefault("seal_since", {})
+    still, skipped = set(), 0
+    for entry in recent:
+        if time.monotonic() - started > budget:
+            skipped += 1
+            continue
+        round_id = str(entry["round_id"])
+        view = server_json(f"/availability/cover/{round_id}", timeout=5)
+        if view is None:
+            continue
+        name, cover, label = f"cover-{round_id[-8:]}", view.get("cover"), f"round ...{round_id[-8:]}"
+        if cover == "halted":
+            report.add(CRIT, name, f"{label} cover halted: {str(view.get('detail'))[:150]}")
+            continue
+        if cover in ("ready", "not_required"):
+            report.add(OK, name, f"{label} cover {cover}")
+            continue
+        level, notes = OK, [f"cover {cover}"]
+        left = float(entry.get("end_time", 0)) + window - now
+        warn_left, crit_left = number("COVER_DEADLINE_WARN_HOURS", 48) * 3600, number("COVER_DEADLINE_CRIT_HOURS", 5) * 3600
+        if left <= crit_left:
+            level = worse(level, CRIT)
+        elif left <= warn_left:
+            level = worse(level, WARN)
+        notes.append(f"{left / 3600:.1f} h to the estimated compute deadline (warn <= {warn_left / 3600:.0f}, crit <= {crit_left / 3600:.0f})" if left >= 0 else f"{-left / 3600:.1f} h past the estimated compute deadline")
+        if cover == "awaiting_seal":
+            still.add(round_id)
+            hours = (now - waiting.setdefault(round_id, now)) / 3600
+            warn_h, crit_h = number("COVER_SEAL_WARN_HOURS", 6), number("COVER_SEAL_CRIT_HOURS", 24)
+            level = worse(level, CRIT if hours >= crit_h else WARN if hours >= warn_h else OK)
+            notes.append(f"waited {hours:.1f} h for the seal: run scripts/prove-cover.sh")
+        report.add(level, name, f"{label}: " + ", ".join(notes))
+    for round_id in set(waiting) - still:
+        del waiting[round_id]
+    if skipped:
+        report.add(WARN, "covers", f"{skipped} round(s) not read: the cover reads exceeded {budget:.0f} s")
+    elif not recent:
+        report.add(OK, "covers", "no recent round")
+
+
+# The server marks no log level, so an urgent line is recognised by its words. The set is derived from the server's own `error!` and
+# `warn!` strings (tests/test_ops.py renders them from the source and runs them through these patterns, so a new urgent message that
+# nothing matches fails the suite): the severity words, the cover's range alerts, the compute-deadline lines, a post that Avail keeps
+# refusing, a round that cannot compute or is lost unless something lands now, a failed cover job or refused seal, a crashed worker task
+# and a spent fee budget.
+ALERT_LINE = re.compile(
+    r"\b(?:ALERT|PAGE|CRITICAL|FATAL)\b"
+    r"|remain to the compute deadline and the output is not staged"
+    r"|The round is lost"
+    r"|The availability cover names"
+    r"|seal was refused"
+    r"|staging it failed and is retried"
+    r"|failed to post to Avail"
+    r"|cannot compute until|cannot be computed until"
+    r"|Could not compute the round"
+    r"|The availability cover job failed"
+    r"|fails its checksum"
+    r"|; restarting in"
+    r"|Fee ticket budget spent"
+)
+# Of those, the ones where a round is lost or about to be, and an operator must act now.
+CRITICAL_LINE = re.compile(
+    r"\b(?:PAGE|FATAL|CRITICAL)\b|The round is lost|failed to post to Avail|cannot compute until|cannot be computed until|Could not compute the round"
+)
+LOG_PREFIX = re.compile(r"^\[[^\]]*\] \[[^\]]*\] - ")
+
+
+def repeat_key(text):
+    """What makes two alert lines the same alert: the words, with their numbers blurred, except the round (`e3_id=7`, `round 7`)."""
+    rounds = re.findall(r"(?:e3_id=|round )\d+", text)
+    return " ".join(rounds) + "|" + re.sub(r"\d+", "#", text)
+
+
+def check_server_alerts(report):
+    """Forward the server's own alert lines. They are lines of its journal, already passed through the redacting wrapper, whose message
+    starts `ALERT` or `PAGE`, or holds `FATAL` or a spent fee budget (the server marks no log level)."""
+    cursor = report.state.get("journal_cursor")
+    CONSUMED["cursor"] = cursor
+    CONSUMED["since"] = report.state.get("journal_since")
+    command = ["journalctl", "-u", "crisp-signal-server.service", "-o", "cat", "--no-pager", "--show-cursor"]
+    # No cursor yet (the unit has logged nothing so far): everything since the last run, and on the very first run nothing.
+    since = int(report.state.get("journal_since", time.time()))
+    report.state["journal_since"] = int(time.time())
+    command += ["--after-cursor", cursor] if cursor else ["--since", f"@{since}"]
+    done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30)
+    if done.returncode != 0 and cursor:  # the cursor is gone (journal rotated): start over from now, without forwarding history
+        report.state.pop("journal_cursor", None)
+        raise CheckError("journalctl could not continue from its cursor; restarting from now")
+    if done.returncode != 0:
+        raise CheckError(f"journalctl exited {done.returncode}")
+    lines = done.stdout.splitlines()
+    if lines and lines[-1].startswith("-- cursor: "):
+        report.state["journal_cursor"] = lines.pop()[len("-- cursor: "):]
+    pattern = re.compile(env("ALERT_LINE_PATTERN") or ALERT_LINE.pattern)
+    seen, now = report.state.setdefault("alerts_seen", {}), time.time()
+    repeat_warn, repeat_crit = number("ALERT_REPEAT_SECONDS", 6 * 3600), number("ALERT_REPEAT_CRIT_SECONDS", 3600)
+    fresh, worst = [], WARN
+    for line in lines:
+        if not pattern.search(line):
+            continue
+        text = "".join(character for character in LOG_PREFIX.sub("", line) if character.isprintable())[:300]
+        critical = bool(CRITICAL_LINE.search(text))
+        key = repeat_key(text)
+        if now - seen.get(key, 0) < (repeat_crit if critical else repeat_warn):
+            continue
+        seen[key] = now
+        CONSUMED["keys"].append(key)
+        fresh.append(text)
+        worst = CRIT if critical else worst
+    for key in [key for key, when in seen.items() if now - when > 2 * repeat_warn]:
+        del seen[key]
+    if not fresh:
+        report.add(OK, "server-alerts", "no new alert line")
+    else:
+        shown = " | ".join(fresh[:5]) + (f" | and {len(fresh) - 5} more" if len(fresh) > 5 else "")
+        report.add(worst, "server-alerts", f"{len(fresh)} new: {shown}")
+
+
 def check_relayer(report):
     """The one L1 wallet: the server's PRIVATE_KEY and the keeper's KEEPER_L1_PRIVATE_KEY. It pays `publishCiphertextOutput` (the
     server) and `publishCommitteeKey` plus `submitInputRoot` (the keeper); without ETH no round advances or ends."""
@@ -249,7 +456,12 @@ def notify(results, state):
     now, repeat, due = time.time(), number("ALERT_REPEAT_SECONDS", 6 * 3600), {}
     for level, name, detail in results:
         previous = levels.get(name, {"level": OK, "sent": 0})
-        if level != previous["level"] or (level != OK and now - previous["sent"] >= repeat):
+        if name in QUIET_RECOVERY:  # the check dedupes itself: every non-OK result is news, and "no new alert line" is not
+            if level == OK:
+                levels[name] = {"level": OK, "sent": now}
+            else:
+                due[name] = (level, detail)
+        elif level != previous["level"] or (level != OK and now - previous["sent"] >= repeat):
             due[name] = (level, detail)
     if not due:
         return
@@ -259,6 +471,11 @@ def notify(results, state):
         urllib.request.urlopen(request, timeout=15).close()
     except Exception as error:  # noqa: BLE001 - a dead webhook must not hide the checks themselves
         print(f"WARN alert-webhook could not be sent: {type(error).__name__}", flush=True)
+        if "server-alerts" in due:
+            state["journal_cursor"] = CONSUMED["cursor"]
+            state["journal_since"] = CONSUMED["since"]
+            for key in CONSUMED["keys"]:
+                state.get("alerts_seen", {}).pop(key, None)
         return
     for name, (level, _) in due.items():
         levels[name] = {"level": level, "sent": now}
@@ -271,6 +488,10 @@ def main():
     report.guarded("server-http", lambda: check_server(report))
     report.guarded("avail-balance", lambda: check_avail(report))
     report.guarded("relayer", lambda: check_relayer(report))
+    report.guarded("vectorx", lambda: check_vectorx(report))
+    report.guarded("aztec-proven-lag", lambda: check_aztec_proof_lag(report))
+    report.guarded("covers", lambda: check_covers(report))
+    report.guarded("server-alerts", lambda: check_server_alerts(report))
     report.guarded("fee-juice", lambda: check_fee_juice(report))
     report.guarded("imds-blocked", lambda: check_metadata_service(report))
     report.guarded("disk", lambda: check_disk(report))
