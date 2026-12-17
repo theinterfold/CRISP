@@ -303,6 +303,20 @@ mod tests {
         fn path(&self) -> &str {
             self.0.to_str().unwrap()
         }
+
+        /// Open the database again after the last handle was dropped. Sled releases its file lock on
+        /// a background thread, so a reopening at once can find it held for a moment.
+        fn reopen(&self) -> SledDB {
+            let mut last = None;
+            for _ in 0..100 {
+                match SledDB::new(self.path()) {
+                    Ok(db) => return db,
+                    Err(error) => last = Some(error),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("the database did not reopen: {:?}", last.unwrap());
+        }
     }
 
     impl Drop for TempDir {
@@ -399,7 +413,7 @@ mod tests {
         }
 
         // The steps of the server startup.
-        let sled_db = SledDB::new(dir.path()).unwrap();
+        let sled_db = dir.reopen();
         let round_ids = sled_db.round_ids().unwrap();
         let disk = sled_db.clone();
         let store = SharedStore::new(Arc::new(RwLock::new(sled_db)));

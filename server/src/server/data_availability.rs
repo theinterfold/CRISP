@@ -48,7 +48,7 @@ mod remote_input;
 mod remote_posting;
 mod staging_pass;
 use cover::CoverPipeline;
-pub use cover::OutputAcceptance;
+pub use cover::{CoverAccessError, OutputAcceptance, MAX_SEAL_BYTES};
 use output_upload::{OutputUploader, UploadRetries};
 pub use remote_input::RemoteInputRequest;
 use remote_input::RemoteInputs;

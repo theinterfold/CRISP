@@ -11,8 +11,8 @@ use super::{
 use crate::server::{
     app_data::AppData,
     data_availability::{
-        input_rejection_message, throttled_message, AvailabilityService, ExternalOutputError,
-        RemoteInputRequest,
+        input_rejection_message, throttled_message, AvailabilityService, CoverAccessError,
+        ExternalOutputError, RemoteInputRequest, MAX_SEAL_BYTES,
     },
     models::{
         canonical_e3_id, e3_id_to_u256, InputSelectionRequest, RemoteInputAttestation,
@@ -23,9 +23,9 @@ use crate::server::{
     repo::parse_slot_address,
     CONFIG,
 };
-use actix_web::{web, HttpRequest, HttpResponse, Responder};
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, Responder};
 use alloy::hex::encode_prefixed;
-use alloy::primitives::{keccak256, B256};
+use alloy::primitives::{keccak256, B256, U256};
 use log::{error, info, warn};
 use serde::Deserialize;
 use std::str::FromStr;
@@ -47,6 +47,19 @@ pub fn setup_routes(config: &mut web::ServiceConfig) {
             .route(web::put().to(put_external_output)),
     );
     config.route("/availability/cover/{e3_id}", web::get().to(get_cover));
+    config.route(
+        "/availability/cover-input/{e3_id}",
+        web::get().to(get_cover_input),
+    );
+    config.route(
+        "/availability/cover-input/{e3_id}/input",
+        web::get().to(get_cover_input_bytes),
+    );
+    config.service(
+        web::resource("/availability/cover-seal/{e3_id}")
+            .app_data(web::PayloadConfig::new(MAX_SEAL_BYTES))
+            .route(web::post().to(post_cover_seal)),
+    );
     config.route(
         "/availability/coordinates/{e3_id}",
         web::get().to(get_coordinates),
@@ -161,6 +174,120 @@ async fn get_cover(
             error!("[e3_id={e3_id}] Could not read the availability cover: {error:#}");
             HttpResponse::ServiceUnavailable().body("The availability cover is unavailable")
         }
+    }
+}
+
+/// Cost in the caller's read window of a cover input (every leaf is hashed when it is not cached)
+/// and of a seal (a rebuild at worst, and a call to the node).
+const COVER_INPUT_COST: usize = 200;
+const COVER_SEAL_COST: usize = 100;
+
+/// The answer to a cover input or seal that cannot be served.
+fn cover_access_error(e3_id: U256, error: CoverAccessError) -> HttpResponse {
+    match error {
+        CoverAccessError::Unavailable => HttpResponse::NotFound().finish(),
+        CoverAccessError::NotReady { reason, missing } => HttpResponse::build(
+            StatusCode::from_u16(425).expect("425 is a status"),
+        )
+        .json(serde_json::json!({ "status": "not_ready", "reason": reason, "missing": missing })),
+        CoverAccessError::Blocked(reason) => HttpResponse::Conflict()
+            .json(serde_json::json!({ "status": "blocked", "reason": reason })),
+        CoverAccessError::BadSeal(reason) => HttpResponse::UnprocessableEntity()
+            .json(serde_json::json!({ "status": "refused", "reason": reason })),
+        CoverAccessError::Busy => HttpResponse::TooManyRequests()
+            .insert_header(("Retry-After", "30"))
+            .body("other seals are being checked; try again shortly"),
+        CoverAccessError::Failed(error) => {
+            error!("[e3_id={e3_id}] The availability cover could not be served: {error:#}");
+            HttpResponse::ServiceUnavailable().body("The availability cover is unavailable")
+        }
+    }
+}
+
+fn round_of(e3_id: &str) -> Result<U256, HttpResponse> {
+    canonical_e3_id(e3_id)
+        .and_then(|id| e3_id_to_u256(&id))
+        .map_err(|_| HttpResponse::BadRequest().body("Invalid round id"))
+}
+
+/// What a party that proves the round's availability cover proves: the journal, the ranges and the
+/// pinned guest, with the size and digest of the input. Public: it is all public data. 425 with what
+/// is missing while the round is not ready.
+async fn get_cover_input(
+    request: HttpRequest,
+    e3_id: web::Path<String>,
+    availability: web::Data<AvailabilityService>,
+    limiter: web::Data<ChainRateLimiter>,
+) -> impl Responder {
+    let e3_id = match round_of(&e3_id) {
+        Ok(e3_id) => e3_id,
+        Err(response) => return response,
+    };
+    if let Err(refusal) = charge(
+        &request,
+        &limiter,
+        COVER_INPUT_COST,
+        "/availability/cover-input",
+    ) {
+        return refusal;
+    }
+    match availability.cover_input(e3_id).await {
+        Ok(view) => HttpResponse::Ok().json(view),
+        Err(error) => cover_access_error(e3_id, error),
+    }
+}
+
+/// The input of guest B for the round as it stands, as the OpenVM worker reads it.
+async fn get_cover_input_bytes(
+    request: HttpRequest,
+    e3_id: web::Path<String>,
+    availability: web::Data<AvailabilityService>,
+    limiter: web::Data<ChainRateLimiter>,
+) -> impl Responder {
+    let e3_id = match round_of(&e3_id) {
+        Ok(e3_id) => e3_id,
+        Err(response) => return response,
+    };
+    if let Err(refusal) = charge(
+        &request,
+        &limiter,
+        COVER_INPUT_COST,
+        "/availability/cover-input",
+    ) {
+        return refusal;
+    }
+    match availability.cover_input_bytes(e3_id).await {
+        Ok(prepared) => HttpResponse::Ok()
+            .content_type("application/octet-stream")
+            .body(web::Bytes::copy_from_slice(prepared.input())),
+        Err(error) => cover_access_error(e3_id, error),
+    }
+}
+
+/// A seal for the round's availability cover, from anyone. It is kept only if the program's receipt
+/// verifier accepts it for the round's current input.
+async fn post_cover_seal(
+    request: HttpRequest,
+    e3_id: web::Path<String>,
+    seal: web::Bytes,
+    availability: web::Data<AvailabilityService>,
+    limiter: web::Data<ChainRateLimiter>,
+) -> impl Responder {
+    let e3_id = match round_of(&e3_id) {
+        Ok(e3_id) => e3_id,
+        Err(response) => return response,
+    };
+    if let Err(refusal) = charge(
+        &request,
+        &limiter,
+        COVER_SEAL_COST,
+        "/availability/cover-seal",
+    ) {
+        return refusal;
+    }
+    match availability.submit_cover_seal(e3_id, &seal).await {
+        Ok(accepted) => HttpResponse::Ok().json(accepted),
+        Err(error) => cover_access_error(e3_id, error),
     }
 }
 
@@ -580,6 +707,34 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::RwLock;
+
+    /// What a party that proves the cover is told, by status: 425 while the round is not ready, 409
+    /// when it cannot be covered or its root moved, 422 for a seal the verifier refuses.
+    #[actix_web::test]
+    async fn the_cover_routes_answer_with_the_status_that_says_what_to_do() {
+        use crate::server::data_availability::CoverAccessError::*;
+        let status =
+            |error| super::cover_access_error(alloy::primitives::U256::from(1), error).status();
+        assert_eq!(status(Unavailable), StatusCode::NOT_FOUND);
+        assert_eq!(
+            status(NotReady {
+                reason: "x".to_owned(),
+                missing: vec![3]
+            })
+            .as_u16(),
+            425
+        );
+        assert_eq!(status(Blocked("x".to_owned())), StatusCode::CONFLICT);
+        assert_eq!(
+            status(BadSeal("x".to_owned())),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(status(Busy), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            status(Failed(anyhow::anyhow!("the node is down"))),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 
     /// A request turned away to ration the server's work is 429 with the reason, not the 503 of a
     /// failing service, and the pass it carried was not spent.
