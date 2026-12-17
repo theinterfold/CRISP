@@ -18,6 +18,10 @@
 //   pnpm deploy:aztec-mainnet check-signer (--key-env VAR | --ssm-parameter NAME)   offline: the server key derives the pinned availability signer (nothing printed but the match)
 //   pnpm deploy:aztec-mainnet deploy-admin      deploy the FPC admin's ECDSA-K account (class and instance published; the deployer pays; only the signer's PUBLIC key is needed)
 //
+// `crisp`, `fpc` and `deploy-admin` print the hash of their transaction and the block it was included in, and record both in the state file (`status` lists them):
+// the block of `crisp` is the server's AZTEC_START_BLOCK. The verification-key hashes `crisp` checks are derived by compiling the circuits (10 to 15 minutes); the result
+// is kept in `.work/vk-cache.json` under the digest of the circuit sources, the preset and the compilers and reused while all three are the same (`--fresh-vk` derives
+// again). The compile rewrites `preset.nr` and the generated verifiers; those files (and no others) are put back to their prior bytes however the derivation ends, SIGINT / SIGTERM included.
 // Every command that sends (`bridge`, `claim`, `crisp`, `fpc`, `deploy-admin`, `admin-call`) is a dry run unless `--send` is given: it checks, computes the class id and the
 // address, simulates, and prints what a send would cost. On an Aztec mainnet node (L1 chain 1) `--send` also needs a typed confirmation of the network:
 // the phrase the command prints (it names what is sent: the address a deployment will have, the recipient and amount of a bridge), typed at the prompt
@@ -42,6 +46,7 @@
 // Inputs are flags or the environment variables named in `OPTIONS`. Imports go to the SDK's source, not its build.
 
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   closeSync,
   existsSync,
@@ -98,7 +103,7 @@ import { foundry, mainnet, sepolia } from 'viem/chains'
 import { domainSeparator } from '../../sdk/src/ballot'
 import { CrispAztecContractArtifact } from '../../sdk/src/bindings/CrispAztec'
 import { CrispFpcContract, CrispFpcContractArtifact } from '../../sdk/src/bindings/CrispFpc'
-import { type DeployParams, crispAztecDeployMethod, deployCrispAztec } from '../../sdk/src/client'
+import { type DeployParams, crispAztecDeployMethod } from '../../sdk/src/client'
 import { FPC_POLICY_CAPS } from '../../sdk/src/fpc'
 import { policySignerHalves } from '../../sdk/src/fpc-ticket'
 import { sharedDeployArguments } from '../../sdk/src/roundClient'
@@ -107,6 +112,7 @@ import { type AztecSession, accountKeysFromHex, connectAztec } from '../../sdk/s
 import { packCircuitVersion } from '../../sdk/src/zkpassport'
 import {
   SIGNER_CHECK_MAX_AGE_DAYS,
+  cachedVkHashes,
   completeSignatureText,
   reviewedValue,
   sameNumber,
@@ -115,6 +121,7 @@ import {
   utcDate,
   verifySignerCheckEvidence,
 } from './driver-checks'
+import { installShutdown, runRestoringFiles } from './guarded-run'
 import { AdminWallet, type ExternalSign, ExternalEcdsaKAccountContract, readAdminAccountFile, signingKeyXY } from './fpc-admin-account'
 import { E2E_DIR, REPO, ZKPASSPORT_DOMAIN, ZKPASSPORT_VALIDITY_SECONDS, paths } from './config'
 import { LOCAL_NETWORK_REGISTRY_ADDRESS, domainHash } from '../zkpassport/src/index'
@@ -264,6 +271,7 @@ const { values: flags, positionals } = parseArgs({
     send: { type: 'boolean' },
     'allow-mock-documents': { type: 'boolean' },
     mint: { type: 'boolean' },
+    'fresh-vk': { type: 'boolean' },
     force: { type: 'boolean' },
   },
 })
@@ -364,7 +372,16 @@ type Claim = {
   fromFile?: boolean
 }
 type DepositedClaim = Claim & { messageLeafIndex: string; messageHash: string }
-type Deployed = { address: string; classId: string; salt: string; txHash?: string; deployedAt: string }
+/** `txHash`, `blockNumber` and `blockHash` are those of the deploying transaction as the wallet saw it when it was included (the server's `AZTEC_START_BLOCK` is that block). */
+type Deployed = {
+  address: string
+  classId: string
+  salt: string
+  txHash?: string
+  blockNumber?: number
+  blockHash?: string
+  deployedAt: string
+}
 type DeployState = { account: Keys; claims?: Claim[]; crisp?: Deployed; fpc?: Deployed; fpcAdmin?: Deployed }
 
 const statePath = (network: Network) =>
@@ -446,8 +463,8 @@ const lockState = (network: Network) => {
   }
   const release = () => rmSync(path, { force: true })
   process.on('exit', release)
-  process.on('SIGINT', () => process.exit(130))
-  process.on('SIGTERM', () => process.exit(143))
+  // The one shutdown path (see guarded-run.ts): a listener of its own that exits at once would run before the cleanup of a running derivation.
+  installShutdown()
 }
 
 const connect = (network: Network, state: DeployState, prove: boolean) =>
@@ -903,21 +920,84 @@ const isDevKeyAddress = (address: Address) =>
 // crisp
 // -------------------------------------------------------------------------------------------------------------------------------
 
-/** The two hashes `pnpm base-vk-hashes <preset>` prints. The script rewrites the tracked `circuits/lib/src/preset.nr`: put it back. */
-const deriveVkHashes = (preset: string): { encryption: string; crisp: string } => {
-  const presetFile = join(REPO, 'circuits', 'lib', 'src', 'preset.nr')
-  const before = readFileSync(presetFile)
-  try {
-    const out = execFileSync('node', ['scripts/base-vk-hashes.mjs', preset], {
-      cwd: paths.sdkPkg,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'inherit'],
-      maxBuffer: 1 << 24,
-    })
-    return JSON.parse(out.slice(out.indexOf('{')))
-  } finally {
-    writeFileSync(presetFile, before)
+/** The hash and block of a mined deployment from its receipt. A receipt without a block is not a deployment that can be recorded. */
+const inclusion = (receipt: { txHash: { toString(): string }; blockNumber?: unknown; blockHash?: { toString(): string } }) => {
+  if (receipt.blockNumber === undefined)
+    throw new Error(`The receipt of ${receipt.txHash.toString()} has no block number: look the transaction up on the node before going on`)
+  return {
+    txHash: receipt.txHash.toString(),
+    blockNumber: Number(receipt.blockNumber),
+    ...(receipt.blockHash ? { blockHash: receipt.blockHash.toString() } : {}),
   }
+}
+
+const printInclusion = (included: { txHash: string; blockNumber: number; blockHash?: string }) => {
+  console.log(`transaction ${included.txHash}`)
+  console.log(
+    `included in block ${included.blockNumber}${included.blockHash ? ` (${included.blockHash})` : ''} (the block as the node reported it when the wallet saw the transaction; \`status\` lists it again)`,
+  )
+}
+
+const toolVersion = (command: string, args: string[]) => {
+  try {
+    return execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .trim()
+      .split('\n')[0]!
+  } catch {
+    return 'unavailable'
+  }
+}
+
+/** What the hashes depend on: the digest of the circuit sources (`scripts/circuit-sources.mjs`, which includes the pinned Interfold release), the scripts that derive them, the preset and the compilers. */
+const vkCacheKey = (preset: string) => ({
+  digest: (
+    JSON.parse(
+      execFileSync(
+        'node',
+        [
+          '--input-type=module',
+          '-e',
+          "import { circuitSourcesDigest } from './scripts/circuit-sources.mjs'; console.log(JSON.stringify(circuitSourcesDigest()))",
+        ],
+        { cwd: REPO, encoding: 'utf8' },
+      ),
+    ) as { digest: string }
+  ).digest,
+  scripts: createHash('sha256')
+    .update(readFileSync(join(REPO, 'scripts', 'compile_circuits.sh')))
+    .update('\0')
+    .update(readFileSync(join(paths.sdkPkg, 'scripts', 'base-vk-hashes.mjs')))
+    .digest('hex'),
+  preset,
+  bb: toolVersion('bb', ['--version']),
+  nargo: toolVersion('nargo', ['--version']),
+})
+
+/** What the compile writes in tracked files: the preset selector and the generated verifiers (`scripts/compile_circuits.sh`). Only these are put back. */
+const COMPILE_WRITES = [
+  join(REPO, 'circuits', 'lib', 'src', 'preset.nr'),
+  join(REPO, 'packages', 'crisp-contracts', 'contracts', 'verifiers', 'CRISPVerifier.sol'),
+  join(REPO, 'packages', 'crisp-contracts', 'contracts', 'verifiers', 'CRISPOnchainVerifier.sol'),
+]
+
+const VK_CACHE = join(E2E_DIR, '.work', 'vk-cache.json')
+
+/**
+ * The two hashes `pnpm base-vk-hashes <preset>` prints. It compiles the circuits (10 to 15 minutes) and rewrites tracked files, which are put back. A derivation made
+ * for the same circuit-source digest, preset and compilers is reused (`--fresh-vk` derives again).
+ */
+const deriveVkHashes = async (preset: string): Promise<{ encryption: string; crisp: string; from: string }> => {
+  const key = vkCacheKey(preset)
+  const label = `circuit sources ${key.digest.slice(0, 12)}, ${key.bb}, ${key.nargo}`
+  if (flags['fresh-vk'] !== true) {
+    const hit = cachedVkHashes(existsSync(VK_CACHE) ? readFileSync(VK_CACHE, 'utf8') : undefined, key)
+    if (hit) return { encryption: hit.encryption, crisp: hit.crisp, from: `cached derivation of ${hit.derivedAt}, ${label}` }
+  }
+  const out = await runRestoringFiles('node', ['scripts/base-vk-hashes.mjs', preset], { cwd: paths.sdkPkg, files: COMPILE_WRITES })
+  const hashes = JSON.parse(out.slice(out.indexOf('{'))) as { encryption: string; crisp: string }
+  mkdirSync(dirname(VK_CACHE), { recursive: true })
+  writeFileSync(VK_CACHE, json({ key, hashes, derivedAt: new Date().toISOString() }))
+  return { ...hashes, from: `derived now, ${label}` }
 }
 
 /** The mainnet constants of the vendored ZKPassport verifier: a second source for the registry and the rollup version. */
@@ -1025,9 +1105,12 @@ const buildCrispParams = async (
     vk = { encryption, crisp }
     vkSource = 'given'
   } else {
-    console.log(`deriving the ${preset} verification-key hashes (pnpm base-vk-hashes ${preset}: compiles the circuits)`)
-    vk = deriveVkHashes(preset)
-    vkSource = `derived (${preset})`
+    console.log(
+      `verification-key hashes of ${preset}: the cache is used when the circuit sources and compilers are the same; otherwise pnpm base-vk-hashes ${preset} compiles the circuits (10 to 15 minutes); --fresh-vk forces that`,
+    )
+    const derived = await deriveVkHashes(preset)
+    vk = derived
+    vkSource = `${preset}: ${derived.from}`
   }
 
   const params: DeployParams = {
@@ -1396,7 +1479,12 @@ const commands: Record<string, () => Promise<void>> = {
         ['CrispFpc', state.fpc],
         ['FPC admin account', state.fpcAdmin],
       ] as const)
-        note(name, deployed ? `${deployed.address} (class ${deployed.classId})` : 'not deployed by this state')
+        note(
+          name,
+          deployed
+            ? `${deployed.address} (class ${deployed.classId})${deployed.blockNumber === undefined ? '' : `, block ${deployed.blockNumber}, transaction ${deployed.txHash}`}`
+            : 'not deployed by this state',
+        )
     } finally {
       await session.stop()
     }
@@ -1673,7 +1761,8 @@ const commands: Record<string, () => Promise<void>> = {
 
       await confirmSend(confirmation('deploy CrispAztec to', network, instance.address.toString()), network)
       if (claim) await waitForClaimMessage(network, claim)
-      const contract = await retryUntilMessageSeen(() => deployCrispAztec(session, params, { salt: instance.salt, fee }))
+      const { contract, receipt } = await retryUntilMessageSeen(() => deploy.send({ from: session.address, fee }))
+      const included = inclusion(receipt)
       if (!contract.address.equals(instance.address))
         throw new Error(`Deployed at ${contract.address.toString()}, not the computed ${instance.address.toString()}`)
       updateState(network, state, (fresh) => {
@@ -1681,14 +1770,17 @@ const commands: Record<string, () => Promise<void>> = {
           address: contract.address.toString(),
           classId,
           salt: instance.salt.toString(),
+          ...included,
           deployedAt: new Date().toISOString(),
         }
       })
       if (claim) spendClaim(network, state, claim)
       console.log(`CrispAztec deployed at ${contract.address.toString()} (class ${classId})`)
+      printInclusion(included)
       console.log(
-        'Next: recompute the address from the published artifact, `setL2Program` on the L1 program with it, and set the server AZTEC_CONTRACT_ADDRESS / AZTEC_START_BLOCK.',
+        `Set the server AZTEC_CONTRACT_ADDRESS=${contract.address.toString()} and AZTEC_START_BLOCK=${included.blockNumber} (the keeper reads from that block too).`,
       )
+      console.log('Next: `setL2Program` on the L1 program with that address (`wire:set-l2`).')
     } finally {
       await session.stop()
     }
@@ -1952,7 +2044,8 @@ const commands: Record<string, () => Promise<void>> = {
 
       await confirmSend(confirmation('deploy the FPC admin account to', network, address.toString()), network)
       if (claim) await waitForClaimMessage(network, claim)
-      await retryUntilMessageSeen(() => deploy.send({ from: session.address, fee, ...publish } as never))
+      const { receipt } = await retryUntilMessageSeen(() => deploy.send({ from: session.address, fee, ...publish } as never))
+      const included = inclusion(receipt)
       // A load-balanced node may not have the block yet: look for a minute before calling it missing.
       let deployed = await network.node.getContract(address)
       for (let tries = 0; !deployed && tries < 12; tries++) {
@@ -1962,12 +2055,19 @@ const commands: Record<string, () => Promise<void>> = {
       if (!deployed || deployed.currentContractClassId.toString() !== classId)
         throw new Error(`The admin account is not on the node at ${address.toString()} with class ${classId} after the send`)
       updateState(network, state, (fresh) => {
-        fresh.fpcAdmin = { address: address.toString(), classId, salt: file.salt.toString(), deployedAt: new Date().toISOString() }
+        fresh.fpcAdmin = {
+          address: address.toString(),
+          classId,
+          salt: file.salt.toString(),
+          ...included,
+          deployedAt: new Date().toISOString(),
+        }
       })
       if (claim) spendClaim(network, state, claim)
       console.log(
         `FPC admin account deployed at ${address.toString()} (class ${classId}); its signer is ${signerAddress}, whose key signs nothing in this tool`,
       )
+      printInclusion(included)
     } finally {
       await session.stop()
     }
@@ -2080,14 +2180,22 @@ const commands: Record<string, () => Promise<void>> = {
 
       await confirmSend(confirmation('deploy CrispFpc to', network, instance.address.toString()), network)
       if (claim) await waitForClaimMessage(network, claim)
-      const { contract } = await retryUntilMessageSeen(() => deploy.send({ from: session.address, fee }))
+      const { contract, receipt } = await retryUntilMessageSeen(() => deploy.send({ from: session.address, fee }))
+      const included = inclusion(receipt)
       if (!contract.address.equals(instance.address))
         throw new Error(`Deployed at ${contract.address.toString()}, not the computed ${instance.address.toString()}`)
       updateState(network, state, (fresh) => {
-        fresh.fpc = { address: contract.address.toString(), classId, salt: instance.salt.toString(), deployedAt: new Date().toISOString() }
+        fresh.fpc = {
+          address: contract.address.toString(),
+          classId,
+          salt: instance.salt.toString(),
+          ...included,
+          deployedAt: new Date().toISOString(),
+        }
       })
       if (claim) spendClaim(network, state, claim)
       console.log(`CrispFpc deployed at ${contract.address.toString()}, admin ${admin.toString()}`)
+      printInclusion(included)
       console.log(
         'Its policy takes effect one hour after the deployment block; nothing is sponsored before. Then `pnpm fpc policy <address>` and fund it in steps.',
       )

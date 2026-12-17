@@ -91,3 +91,34 @@ export const verifySignerCheckEvidence = async (
  */
 export const completeSignatureText = (text: string): string | undefined =>
   /^(0x)?[0-9a-fA-F]{128}([0-9a-fA-F]{2})?$/.test(text.trim()) ? text.trim() : undefined
+
+// -------------------------------------------------------------------------------------------------------------------------------
+// The verification-key hash derivation (it compiles the circuits: minutes, and it rewrites tracked files)
+// -------------------------------------------------------------------------------------------------------------------------------
+
+export type VkHashes = { encryption: string; crisp: string }
+/** What the hashes depend on: the circuit sources (digest of `scripts/circuit-sources.mjs`, which includes the pinned Interfold release), the scripts that derive them (`compile_circuits.sh`, `base-vk-hashes.mjs`), the preset and the compilers. */
+export type VkCacheKey = { digest: string; scripts: string; preset: string; bb: string; nargo: string }
+
+const hash32 = /^0x[0-9a-f]{64}$/
+
+/** The hashes a cache file holds for exactly this key, or undefined (no file, another key, a broken file): the caller then derives them. */
+export const cachedVkHashes = (text: string | undefined, key: VkCacheKey): (VkHashes & { derivedAt: string }) | undefined => {
+  if (!text) return undefined
+  try {
+    const cache = JSON.parse(text) as { key?: VkCacheKey; hashes?: VkHashes; derivedAt?: string }
+    const same =
+      cache.key &&
+      cache.key.digest === key.digest &&
+      cache.key.scripts === key.scripts &&
+      cache.key.preset === key.preset &&
+      cache.key.bb === key.bb &&
+      cache.key.nargo === key.nargo &&
+      key.bb !== 'unavailable' &&
+      key.nargo !== 'unavailable'
+    if (!same || !cache.hashes || !hash32.test(cache.hashes.encryption) || !hash32.test(cache.hashes.crisp)) return undefined
+    return { ...cache.hashes, derivedAt: String(cache.derivedAt) }
+  } catch {
+    return undefined
+  }
+}

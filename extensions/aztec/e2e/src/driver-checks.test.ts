@@ -9,6 +9,7 @@ import { test } from 'node:test'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import {
   SIGNER_CHECK_MAX_AGE_DAYS,
+  cachedVkHashes,
   completeSignatureText,
   reviewedValue,
   sameNumber,
@@ -94,4 +95,22 @@ test('completeSignatureText: only a finished 64 or 65 byte hex counts', () => {
   assert.equal(completeSignatureText(`${rs}1`), undefined)
   assert.equal(completeSignatureText(`${rs}1b1b`), undefined)
   assert.equal(completeSignatureText(`${rs.slice(0, 126)}zz`), undefined)
+})
+
+test('cachedVkHashes: only the exact key (sources, preset, compilers) reuses a derivation', () => {
+  const key = { digest: 'd1', scripts: 's1', preset: 'secure-8192', bb: 'bb 6.0.0', nargo: 'nargo 1.0.0-rc.3' }
+  const hashes = { encryption: `0x${'a'.repeat(64)}`, crisp: `0x${'b'.repeat(64)}` }
+  const text = JSON.stringify({ key, hashes, derivedAt: '2026-12-17T00:00:00Z' })
+  assert.deepEqual(cachedVkHashes(text, key), { ...hashes, derivedAt: '2026-12-17T00:00:00Z' })
+  assert.equal(cachedVkHashes(text, { ...key, digest: 'd2' }), undefined)
+  assert.equal(cachedVkHashes(text, { ...key, scripts: 's2' }), undefined)
+  assert.equal(cachedVkHashes(text, { ...key, preset: 'insecure-64' }), undefined)
+  assert.equal(cachedVkHashes(text, { ...key, bb: 'bb 6.0.1' }), undefined)
+  assert.equal(cachedVkHashes(text, { ...key, nargo: 'nargo 2' }), undefined)
+  assert.equal(cachedVkHashes(undefined, key), undefined)
+  assert.equal(cachedVkHashes('not json', key), undefined)
+  assert.equal(cachedVkHashes(JSON.stringify({ key, hashes: { encryption: '0x1', crisp: hashes.crisp } }), key), undefined)
+  // Unknown compilers never match: there is nothing to say the same tools made it.
+  const unknown = { ...key, bb: 'unavailable' }
+  assert.equal(cachedVkHashes(JSON.stringify({ key: unknown, hashes }), unknown), undefined)
 })
