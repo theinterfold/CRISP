@@ -1,25 +1,37 @@
-# Health and balance checks of the Signal host (bin/crisp-signal-monitor): unit state, the server's route, Avail, the relayer,
-# Fee Juice of the keeper and the FPC, disk. One line per check in the journal; the unit fails on a WARN (1) or a CRIT (2), so
-# `systemctl --failed` and an OnFailure= hook see it. With ALERT_WEBHOOK_URL in SSM it also posts level changes.
+# Health and balance checks of the Signal host (bin/crisp-signal-monitor): unit state, the server's route, Avail, the signer and
+# relayer, Fee Juice of the keeper and the FPC, disk. One line per check in the journal; the unit fails on a WARN (1) or a CRIT (2),
+# so `systemctl --failed` and an OnFailure= hook see it. With alert-webhook-url in SSM it also posts level changes.
+#
+# No --static: this unit must run while the FPC address is still a PLACEHOLDER (the monitor reports an unconfigured address as a
+# WARN), so that it watches the host from the day the services are staged. It runs unprivileged; the loader (root) fetches the two
+# parameters it uses.
 [Unit]
 Description=CRISP Signal host checks
 Documentation=https://github.com/theinterfold/crisp/tree/main/extensions/aztec/ops
-After=network-online.target
+Requires=crisp-signal-firewall.service
+After=network-online.target crisp-signal-firewall.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
+User=crisp-signal
+Group=crisp-signal
 TimeoutStartSec=180
 RuntimeDirectory=crisp-signal-monitor
 RuntimeDirectoryMode=0700
 StateDirectory=crisp-signal-monitor
 StateDirectoryMode=0700
-ExecStartPre=+/opt/crisp-signal/bin/crisp-signal-secrets monitor /run/crisp-signal-monitor/monitor.env --static /etc/crisp-signal/monitor.env
+UMask=0077
+ExecStartPre=+/opt/crisp-signal/bin/crisp-signal-secrets monitor /run/crisp-signal-monitor/monitor.env
 EnvironmentFile=/etc/crisp-signal/monitor.env
-EnvironmentFile=/run/crisp-signal-monitor/monitor.env
-ExecStart=/opt/crisp-signal/bin/crisp-signal-monitor
+EnvironmentFile=-/run/crisp-signal-monitor/monitor.env
+Environment=REDACT_ENV=AZTEC_NODE_URL,ALERT_WEBHOOK_URL
+ExecStart=/opt/crisp-signal/bin/crisp-signal-redact /opt/crisp-signal/bin/crisp-signal-monitor
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/crisp-signal-monitor
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+MemoryMax=1G

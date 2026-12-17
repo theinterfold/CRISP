@@ -1,0 +1,5 @@
+# /var/lib/crisp-signal-tunnel/.ssh/authorized_keys (root:root 0644, so the tunnel user cannot rewrite it). One line per prover
+# machine key. `restrict` turns everything off, `port-forwarding` brings forwarding back, and the two permit options leave exactly
+# the two forwards the tunnel needs: the prover's program server listens here (-R) and the prover reaches the server's callback
+# route there (-L). The forced command ends any session that is not a bare `ssh -N`; the user's shell is nologin.
+restrict,port-forwarding,permitlisten="127.0.0.1:13251",permitopen="127.0.0.1:4400",command="/bin/false" ssh-ed25519 AAAA...REPLACE... prover-machine

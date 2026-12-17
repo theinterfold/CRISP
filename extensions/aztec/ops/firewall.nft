@@ -1,0 +1,13 @@
+# The uids of crisp-signal (server, monitor) and crisp-signal-keeper. The server runs as a plain process under systemd, so its
+# sockets carry its uid; so does anything it spawns (bb).
+# Re-loading replaces the table: `table` creates it if absent so that `delete table` always has something to delete.
+table inet crisp_signal
+delete table inet crisp_signal
+table inet crisp_signal {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta skuid { 10420, 10421 } ip daddr 169.254.169.254 meta l4proto tcp reject with tcp reset
+		meta skuid { 10420, 10421 } ip daddr 169.254.169.254 drop
+		meta skuid { 10420, 10421 } ip6 daddr fd00:ec2::254 drop
+	}
+}

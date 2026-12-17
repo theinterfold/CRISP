@@ -86,8 +86,10 @@ def systemctl(*args):
 
 
 class Report:
-    def __init__(self):
+    def __init__(self, state=None):
         self.results = []
+        self.state = {} if state is None else state
+        self.active = {}  # unit -> whether systemd says it runs
 
     def add(self, level, name, detail):
         self.results.append((level, name, detail))
@@ -106,20 +108,31 @@ class Report:
 
 
 def check_units(report):
+    """A unit that is not active is CRIT; one that restarted since the last run (systemd's NRestarts counts since its start) is WARN."""
+    seen = report.state.setdefault("restarts", {})
     for unit in ("crisp-signal-server", "crisp-signal-keeper"):
         state = systemctl("is-active", f"{unit}.service")
+        report.active[unit] = state == "active"
         if state != "active":
             report.add(CRIT, unit, f"is {state or 'unknown'}")
             continue
         restarts = int(systemctl("show", f"{unit}.service", "-p", "NRestarts", "--value") or 0)
-        report.add(WARN if restarts >= number("MAX_UNIT_RESTARTS", 3) else OK, unit, f"active, restarted {restarts} times")
+        since = restarts - seen.get(unit, restarts) if restarts >= seen.get(unit, 0) else 0
+        seen[unit] = restarts
+        report.add(WARN if since > 0 else OK, unit, f"active, {since} restarts since the last check ({restarts} since it started)")
 
 
 def check_server(report):
+    """The route answers, or the unit is hung: CRIT while systemd calls the unit active (when it is not, `units` already says so)."""
     url = env("SERVER_URL", "http://127.0.0.1:4400") + "/voting/remote-input/config"
     started = time.monotonic()
-    with urllib.request.urlopen(url, timeout=10) as response:
-        body = json.load(response)
+    try:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            body = json.load(response)
+    except Exception as error:  # noqa: BLE001 - any failure of the route is the finding
+        level = CRIT if report.active.get("crisp-signal-server") else WARN
+        report.add(level, "server-http", f"{url.split('/', 3)[3]} did not answer: {type(error).__name__}")
+        return
     report.add(OK, "server-http", f"{url.split('/', 3)[3]} answered {response.status} in {time.monotonic() - started:.2f}s, kind {body.get('kind')}")
 
 
@@ -129,10 +142,15 @@ def check_avail(report):
     report.below("avail-balance", balance, "AVAIL", number("AVAIL_WARN", 20), number("AVAIL_CRIT", 5))
 
 
+def eth_balance(address):
+    return int(rpc(env("L1_RPC_URL", "https://ethereum-rpc.publicnode.com"), "eth_getBalance", [address, "latest"]), 16) / WEI
+
+
 def check_relayer(report):
+    """The one L1 wallet: the server's PRIVATE_KEY and the keeper's KEEPER_L1_PRIVATE_KEY. It pays `publishCiphertextOutput` (the
+    server) and `publishCommitteeKey` plus `submitInputRoot` (the keeper); without ETH no round advances or ends."""
     url, address = env("L1_RPC_URL", "https://ethereum-rpc.publicnode.com"), env("RELAYER_ADDRESS", "0x1b97236cd22a6004e16FF0cCc345D531afb2B8b2")
-    eth = int(rpc(url, "eth_getBalance", [address, "latest"]), 16) / WEI
-    report.below("relayer-eth", eth, "ETH", number("RELAYER_ETH_WARN", 0.05), number("RELAYER_ETH_CRIT", 0.02))
+    report.below("relayer-eth", eth_balance(address), "ETH", number("RELAYER_ETH_WARN", 0.08), number("RELAYER_ETH_CRIT", 0.04))
     token = env("AZTEC_TOKEN", "0xa27ec0006e59f245217ff08cd52a7e8b169e62d2")
     call = {"to": token, "data": "0x70a08231" + address[2:].lower().rjust(64, "0")}
     aztec = int(rpc(url, "eth_call", [call, "latest"]), 16) / WEI
@@ -155,7 +173,9 @@ def check_fee_juice(report):
         env={**os.environ, "NODE_NO_WARNINGS": "1"},
     )
     if result.returncode != 0:
-        raise RuntimeError((result.stderr.strip().splitlines() or ["node failed"])[-1])
+        lines = result.stderr.strip().splitlines()
+        # The last line of a Node crash is its version; the error is the first line that says so.
+        raise RuntimeError(next((line for line in lines if "Error" in line), " | ".join(lines[-3:]) or "node failed")[:200])
     balances = json.loads(result.stdout.strip().splitlines()[-1])
     limits = {
         "keeper-fee-juice": (number("KEEPER_FJ_WARN", 60), number("KEEPER_FJ_CRIT", 25)),
@@ -177,54 +197,67 @@ def tree_bytes(path):
 
 
 def check_disk(report):
-    data = env("DATA_DIR", "/var/lib/crisp-signal/server")
+    data = env("DATA_DIR", "/var/lib/crisp-signal/database")
     usage = shutil.disk_usage(data)
     used_percent = 100 * (usage.total - usage.free) / usage.total
     level = CRIT if used_percent >= number("DISK_CRIT_PERCENT", 90) else WARN if used_percent >= number("DISK_WARN_PERCENT", 75) else OK
     report.add(level, "disk", f"{used_percent:.1f}% used, {usage.free / 2**30:.1f} GiB free, data dir {tree_bytes(data) / 2**30:.2f} GiB")
 
 
-def notify(results):
-    """Send a webhook when a check changes level, or stays bad for ALERT_REPEAT_SECONDS."""
+def state_path():
+    return env("STATE_FILE", "/var/lib/crisp-signal-monitor/state.json")
+
+
+def load_state():
+    try:
+        with open(state_path()) as file:
+            return json.load(file)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    temporary = f"{state_path()}.tmp"
+    with open(temporary, "w") as file:
+        json.dump(state, file)
+    os.replace(temporary, state_path())
+
+
+def notify(results, state):
+    """POST a webhook when a check changes level, or stays bad for ALERT_REPEAT_SECONDS. A failed POST is retried next run."""
     url = env("ALERT_WEBHOOK_URL")
     if not url:
         return
-    path = env("STATE_FILE", "/var/lib/crisp-signal-monitor/state.json")
-    try:
-        with open(path) as file:
-            state = json.load(file)
-    except (OSError, ValueError):
-        state = {}
-    now, repeat, lines = time.time(), number("ALERT_REPEAT_SECONDS", 6 * 3600), []
+    levels = state.setdefault("levels", {})
+    now, repeat, due = time.time(), number("ALERT_REPEAT_SECONDS", 6 * 3600), {}
     for level, name, detail in results:
-        previous = state.get(name, {"level": OK, "sent": 0})
-        changed = level != previous["level"]
-        if changed or (level != OK and now - previous["sent"] >= repeat):
-            lines.append(f"[{level}] {name}: {detail}")
-            state[name] = {"level": level, "sent": now}
-    if lines:
-        text = "CRISP Signal host: " + "; ".join(lines)
-        request = urllib.request.Request(
-            url, data=json.dumps({"text": text, "content": text}).encode(), headers={"content-type": "application/json"}
-        )
-        try:
-            urllib.request.urlopen(request, timeout=15).close()
-        except Exception as error:  # noqa: BLE001 - a dead webhook must not hide the checks themselves
-            print(f"WARN alert-webhook could not be sent: {type(error).__name__}", flush=True)
-            return
-    with open(path, "w") as file:
-        json.dump(state, file)
+        previous = levels.get(name, {"level": OK, "sent": 0})
+        if level != previous["level"] or (level != OK and now - previous["sent"] >= repeat):
+            due[name] = (level, detail)
+    if not due:
+        return
+    text = "CRISP Signal host: " + "; ".join(f"[{level}] {name}: {detail}" for name, (level, detail) in due.items())
+    request = urllib.request.Request(url, data=json.dumps({"text": text, "content": text}).encode(), headers={"content-type": "application/json"})
+    try:
+        urllib.request.urlopen(request, timeout=15).close()
+    except Exception as error:  # noqa: BLE001 - a dead webhook must not hide the checks themselves
+        print(f"WARN alert-webhook could not be sent: {type(error).__name__}", flush=True)
+        return
+    for name, (level, _) in due.items():
+        levels[name] = {"level": level, "sent": now}
 
 
 def main():
-    report = Report()
+    state = load_state()
+    report = Report(state)
     report.guarded("units", lambda: check_units(report))
     report.guarded("server-http", lambda: check_server(report))
     report.guarded("avail-balance", lambda: check_avail(report))
     report.guarded("relayer", lambda: check_relayer(report))
     report.guarded("fee-juice", lambda: check_fee_juice(report))
     report.guarded("disk", lambda: check_disk(report))
-    notify(report.results)
+    notify(report.results, state)
+    save_state(state)
     return max(RANK[level] for level, _, _ in report.results)
 
 

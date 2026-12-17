@@ -3,23 +3,23 @@
 # This file is provided WITHOUT ANY WARRANTY;
 # without even the implied warranty of MERCHANTABILITY
 # or FITNESS FOR A PARTICULAR PURPOSE.
-"""Checks of the ops files that a typo would otherwise ship: run `python3 -m unittest discover -s extensions/aztec/ops/tests`."""
+"""Checks of the ops files that a typo would otherwise ship: run `python3 -B -m unittest discover -s extensions/aztec/ops/tests`."""
 
 import importlib.machinery
 import importlib.util
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
-
-sys.dont_write_bytecode = True  # the scripts have no .py suffix: keep their caches out of the tree
 
 OPS = pathlib.Path(__file__).resolve().parents[1]
 REPO = OPS.parents[2]
 
 
 def load(script):
+    sys.dont_write_bytecode = True  # the scripts have no .py suffix: keep their caches out of the tree
     loader = importlib.machinery.SourceFileLoader(script.replace("-", "_"), str(OPS / "bin" / script))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
@@ -51,12 +51,43 @@ class EnvTemplates(unittest.TestCase):
         pinned = json.loads((REPO / "openvm-images.json").read_text())["guests"]["guest-avail"]["exe_commit"]
         self.assertIn(f"COVER_EXE_COMMIT={pinned}", (OPS / "env/server.env.example").read_text())
 
-    def test_every_secret_the_loader_renders_has_a_variable_the_service_reads(self):
+    def test_a_secret_is_never_in_a_static_env_file(self):
         secrets = load("crisp-signal-secrets")
-        server = {name for name in variables(OPS / "env/server.env.example")}
-        # Rendered from SSM, so never present in the static file.
-        self.assertFalse(server & set(secrets.PROFILES["server"].values()))
-        self.assertFalse(set(variables(OPS / "env/keeper.env.example")) & set(secrets.PROFILES["keeper"].values()))
+        for profile in ("server", "keeper", "monitor"):
+            static = set(variables(OPS / f"env/{profile}.env.example"))
+            self.assertFalse(static & set(secrets.PROFILES[profile].values()), profile)
+
+    def test_the_unit_redacts_every_variable_the_loader_renders(self):
+        secrets = load("crisp-signal-secrets")
+        for profile in ("server", "keeper"):
+            redacted = re.search(r"REDACT_ENV=(\S+)", (OPS / f"systemd/crisp-signal-{profile}.service").read_text()).group(1).split(",")
+            self.assertEqual(set(secrets.PROFILES[profile].values()) - set(redacted), set(), profile)
+
+
+class Units(unittest.TestCase):
+    def test_the_secrets_file_is_an_optional_environment_file(self):
+        # systemd loads EnvironmentFile= before every command, ExecStartPre included, and the loader creates the file in
+        # ExecStartPre: a required one fails the start with "Failed to load environment files".
+        for unit in (OPS / "systemd").glob("crisp-signal-*.service"):
+            for line in unit.read_text().splitlines():
+                if line.startswith("EnvironmentFile=") and "/run/" in line and not line.startswith("EnvironmentFile=-"):
+                    self.fail(f"{unit.name}: {line} must start with EnvironmentFile=-")
+
+    def test_services_do_not_start_without_the_metadata_firewall(self):
+        for name in ("server", "keeper", "monitor"):
+            text = (OPS / f"systemd/crisp-signal-{name}.service").read_text()
+            self.assertIn("Requires=crisp-signal-firewall.service", text, name)
+            self.assertIn("After=network-online.target crisp-signal-firewall.service", text, name)
+
+    def test_the_firewall_covers_the_uids_that_the_install_steps_create(self):
+        rules, readme = (OPS / "firewall.nft").read_text(), (OPS / "README.md").read_text()
+        self.assertIn("crisp-signal:10420 crisp-signal-keeper:10421", readme)
+        self.assertRegex(rules, r"skuid \{ 10420, 10421 \} ip daddr 169\.254\.169\.254")
+
+    def test_the_caddy_site_removes_the_headers_the_server_trusts_over_x_forwarded_for(self):
+        site = (OPS / "caddy/crisp-signal-api.caddy").read_text()
+        self.assertIn("header_up -Forwarded", site)
+        self.assertIn("output discard", site)
 
 
 class SecretsLoader(unittest.TestCase):
@@ -67,12 +98,12 @@ class SecretsLoader(unittest.TestCase):
         self.assertEqual(lines, ["KEEPER_L1_PRIVATE_KEY=0xabc"])
         self.assertIn("drpc-aztec-url", missing)
 
-    def test_systemd_profiles_refuse_values_that_systemd_would_rewrite(self):
-        for value in ("a b", 'a"b', "a\\b", "a\nb"):
+    def test_values_that_systemd_would_rewrite_are_refused(self):
+        for value in ('a"b', "a'b", "a\\b", "a\nb", "a\tb"):
             with self.assertRaises(ValueError):
                 self.secrets.render("keeper", {"relayer-l1-key": value})
 
-    def test_the_server_profile_keeps_a_seed_phrase_whole(self):
+    def test_a_seed_phrase_keeps_its_spaces(self):
         lines, _ = self.secrets.render("server", {"avail-seed": "word one two three"})
         self.assertIn("AVAIL_SEED=word one two three", lines)
 
@@ -95,12 +126,60 @@ class Monitor(unittest.TestCase):
         key = self.monitor.ss58_public_key("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY")
         self.assertEqual(key.hex(), "d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d")
 
+    def test_a_restart_warns_once_and_a_later_quiet_run_does_not(self):
+        report = self.monitor.Report({"restarts": {"crisp-signal-server": 3, "crisp-signal-keeper": 0}})
+        shown = {"crisp-signal-server": "5", "crisp-signal-keeper": "0"}
+        original = self.monitor.systemctl
+        self.monitor.systemctl = lambda *args: "active" if args[0] == "is-active" else shown[args[1].removesuffix(".service")]
+        try:
+            self.monitor.check_units(report)
+            self.monitor.check_units(report)
+        finally:
+            self.monitor.systemctl = original
+        levels = [(name, level) for level, name, _ in report.results if name == "crisp-signal-server"]
+        self.assertEqual(levels, [("crisp-signal-server", "WARN"), ("crisp-signal-server", "OK")])
+
     def test_a_threshold_ranks_below_warn_then_below_crit(self):
         report = self.monitor.Report()
         report.below("x", 30, "u", 20, 5)
         report.below("x", 10, "u", 20, 5)
         report.below("x", 1, "u", 20, 5)
         self.assertEqual([level for level, _, _ in report.results], ["OK", "WARN", "CRIT"])
+
+
+class Redact(unittest.TestCase):
+    redact = load("crisp-signal-redact")
+
+    def environment(self, **extra):
+        return {"REDACT_ENV": "AZTEC_NODE_URL,AVAIL_SEED", **extra}
+
+    def test_a_provider_url_and_its_key_are_replaced_wherever_they_appear(self):
+        url = "https://lb.example.org/aztec-mainnet/0123456789abcdef0123456789abcdef"
+        secrets = self.redact.secrets_of(self.environment(AZTEC_NODE_URL=url))
+        for line in (f"error sending request for url ({url})", "path /aztec-mainnet/0123456789abcdef0123456789abcdef failed", f"{url}/"):
+            cleaned = self.redact.scrub(line, secrets)
+            self.assertNotIn("0123456789abcdef", cleaned)
+            self.assertIn("<AZTEC_NODE_URL>", cleaned)
+
+    def test_a_seed_phrase_is_replaced_whole_and_ordinary_words_are_not(self):
+        seed = "legal winner thank year wave sausage worth useful legal winner thank yellow"
+        secrets = self.redact.secrets_of(self.environment(AVAIL_SEED=seed))
+        self.assertEqual(self.redact.scrub(f"signer {seed} ready", secrets), "signer <AVAIL_SEED> ready")
+        self.assertEqual(self.redact.scrub("legal winner", secrets), "legal winner")
+
+    def test_a_short_value_is_left_alone_so_that_it_cannot_mangle_the_log(self):
+        self.assertEqual(self.redact.secrets_of(self.environment(AZTEC_NODE_URL="http://x")), [])
+
+    def test_the_command_runs_with_its_streams_kept_apart_and_its_status_returned(self):
+        script = "import os, sys; print(os.environ['AZTEC_NODE_URL']); print('e ' + os.environ['AZTEC_NODE_URL'], file=sys.stderr); sys.exit(3)"
+        url = "https://lb.example.org/key/0123456789abcdef0123456789abcdef"
+        done = subprocess.run(
+            [sys.executable, "-B", str(OPS / "bin/crisp-signal-redact"), sys.executable, "-c", script],
+            env={**self.environment(AZTEC_NODE_URL=url), "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (3, "<AZTEC_NODE_URL>\n", "e <AZTEC_NODE_URL>\n"))
 
 
 if __name__ == "__main__":

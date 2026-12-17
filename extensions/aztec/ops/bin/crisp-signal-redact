@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-3.0-only
+#
+# This file is provided WITHOUT ANY WARRANTY;
+# without even the implied warranty of MERCHANTABILITY
+# or FITNESS FOR A PARTICULAR PURPOSE.
+"""Run a command and replace the secrets of its environment in its output.
+
+    REDACT_ENV=NAME,NAME,... crisp-signal-redact COMMAND [ARGS...]
+
+Provider URLs carry the API key in their path, and libraries put the URL into error text (reqwest's `error sending request for
+url (...)`, viem's `URL: ...`, aztec.js's retry log). The journal is not the place for them. Each variable named in REDACT_ENV is
+looked up in the environment; its value, and for a URL its key (the last path segment, a password, a query), is replaced by
+`<NAME>` in every line the command writes. stdout stays stdout and stderr stderr, so the journal keeps its streams.
+
+The command is a child, not an `exec`, so the wrapper forwards SIGTERM, SIGINT and SIGHUP and exits with the child's status. Run it
+with `KillMode=mixed`: systemd signals the wrapper, which stops the child and flushes what is left.
+"""
+
+import os
+import signal
+import subprocess
+import sys
+import threading
+import urllib.parse
+
+MIN_LENGTH = 12  # a shorter fragment would also match ordinary words
+
+
+def secrets_of(environment):
+    """(needle, label) pairs, longest needle first so that a value is replaced whole before its parts."""
+    found = {}
+    for name in filter(None, (part.strip() for part in environment.get("REDACT_ENV", "").split(","))):
+        for value in filter(None, (part.strip() for part in environment.get(name, "").split(","))):
+            needles = {value, value.rstrip("/")}
+            if "://" in value:
+                parts = urllib.parse.urlsplit(value)
+                tail = parts.path.rstrip("/").rsplit("/", 1)[-1]
+                needles |= {tail, parts.query, parts.password or ""}
+            for needle in needles:
+                if len(needle) >= MIN_LENGTH:
+                    found.setdefault(needle, f"<{name}>")
+    return sorted(found.items(), key=lambda pair: -len(pair[0]))
+
+
+def scrub(line, secrets):
+    for needle, label in secrets:
+        line = line.replace(needle, label)
+    return line
+
+
+def pump(source, sink, secrets):
+    for line in iter(source.readline, b""):
+        sink.write(scrub(line.decode("utf-8", "replace"), secrets).encode())
+        sink.flush()
+
+
+def main(argv):
+    if not argv:
+        sys.exit("usage: REDACT_ENV=NAME,... crisp-signal-redact COMMAND [ARGS...]")
+    secrets = secrets_of(os.environ)
+    child = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, lambda received, _frame: child.send_signal(received))
+    pumps = [
+        threading.Thread(target=pump, args=(child.stdout, sys.stdout.buffer, secrets), daemon=True),
+        threading.Thread(target=pump, args=(child.stderr, sys.stderr.buffer, secrets), daemon=True),
+    ]
+    for thread in pumps:
+        thread.start()
+    status = child.wait()
+    for thread in pumps:  # a grandchild that outlives the child may hold the pipe open
+        thread.join(timeout=5)
+    return 128 - status if status < 0 else status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -9,12 +9,17 @@
 #   journal) when the proxy itself fails, for example while the upstream is down. A site cannot silence them. To strip the fields
 #   for every site, put this in the Caddyfile's global options (it also changes the governance site's error entries):
 #       log { format filter { wrap console; fields { request>remote_ip delete; request>client_ip delete; request>remote_port delete; request>headers delete } } }
-# - TRUST_PROXY_HEADERS=true in the server env makes the first X-Forwarded-For entry the rate-limit identity. Caddy replaces what
-#   the client sent with the client's address as long as no `trusted_proxies` is configured, which is the case here: keep it so.
-signal-api.theinterfold.com {
+# - Rate-limit identity: TRUST_PROXY_HEADERS=true makes the server take the caller from actix's `realip_remote_addr`, which reads the
+#   `Forwarded` header first and `X-Forwarded-For` second. Caddy replaces X-Forwarded-For with the client's address while no
+#   `trusted_proxies` is configured (keep it so) but forwards `Forwarded` untouched, so it is removed here: otherwise any caller
+#   picks its own identity per request.
+poll-api.theinterfold.com {
 	log {
 		output discard
 	}
 
-	reverse_proxy 127.0.0.1:4400
+	reverse_proxy 127.0.0.1:4400 {
+		header_up -Forwarded
+		header_up -X-Real-IP
+	}
 }

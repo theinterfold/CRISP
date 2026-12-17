@@ -1,32 +1,44 @@
 # CRISP Signal keeper (extensions/aztec/keeper), Ethereum and Aztec mainnet. Install as /etc/systemd/system/crisp-signal-keeper.service.
 #
-# Built on the host from the release checkout in /opt/crisp-signal/src (see the README) and run with the Node in
-# /opt/crisp-signal/node, as the unprivileged crisp-signal user. Secrets are fetched from SSM at every start into a 0600 file on
-# tmpfs in its own runtime directory (removed when it stops); systemd reads it as root after ExecStartPre and before the keeper starts.
-# The directory belongs to the keeper alone, so it cannot reach the server's secrets. The keeper keeps no state: every pass re-reads
-# L1 and Aztec, so a restart or a second keeper repeats nothing. It refuses to start with an empty Fee Juice balance.
+# Built on the host from the release checkout in /opt/crisp-signal/src (see the README) and run with the Node in /opt/crisp-signal/node
+# as its own user (uid 10421), so it cannot read the server's process environment or files. Secrets are fetched from SSM at every
+# start by the loader (root, ExecStartPre) into this unit's own tmpfs directory; `-` on EnvironmentFile because systemd loads the
+# file before each command and it does not exist until the loader wrote it. The keeper keeps no state: every pass re-reads L1 and
+# Aztec, so a restart or a second keeper repeats nothing. It refuses to start with an empty Fee Juice balance.
+#
+# The keeper proves its own transactions with Barretenberg, which needs the 2^21-point reference string (about 50 MB) on disk:
+# CacheDirectory is where it keeps it, downloaded on the first proof and reused after. Without a writable CRS_PATH every proof
+# would fail inside a pass, which the keeper only logs.
 [Unit]
 Description=CRISP Signal keeper (Aztec rounds, mainnet)
 Documentation=https://github.com/theinterfold/crisp/tree/main/extensions/aztec/ops
-After=network-online.target
+Requires=crisp-signal-firewall.service
+After=network-online.target crisp-signal-firewall.service
 Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
 Type=exec
-User=crisp-signal
-Group=crisp-signal
+User=crisp-signal-keeper
+Group=crisp-signal-keeper
 WorkingDirectory=/opt/crisp-signal/src/extensions/aztec/keeper
 Restart=always
 RestartSec=15
+KillMode=mixed
 TimeoutStopSec=30
 RuntimeDirectory=crisp-signal-keeper
 RuntimeDirectoryMode=0700
+CacheDirectory=crisp-signal-keeper
+CacheDirectoryMode=0700
+UMask=0077
 
 ExecStartPre=+/opt/crisp-signal/bin/crisp-signal-secrets keeper /run/crisp-signal-keeper/keeper.env --static /etc/crisp-signal/keeper.env
 EnvironmentFile=/etc/crisp-signal/keeper.env
-EnvironmentFile=/run/crisp-signal-keeper/keeper.env
-ExecStart=/opt/crisp-signal/node/bin/node dist/main.js
+EnvironmentFile=-/run/crisp-signal-keeper/keeper.env
+Environment=HOME=/var/cache/crisp-signal-keeper
+Environment=CRS_PATH=/var/cache/crisp-signal-keeper/bb-crs
+Environment=REDACT_ENV=KEEPER_L1_PRIVATE_KEY,AZTEC_ACCOUNT_SECRET,AZTEC_ACCOUNT_SALT,AZTEC_ACCOUNT_SIGNING_KEY,AZTEC_NODE_URL,L1_RPC_URL
+ExecStart=/opt/crisp-signal/bin/crisp-signal-redact /opt/crisp-signal/node/bin/node dist/main.js
 
 # The embedded Aztec wallet keeps its stores in /tmp; a private /tmp removes them with the process.
 PrivateTmp=true
@@ -34,10 +46,13 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 ProtectKernelTunables=true
+ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
 MemoryMax=6G
+CPUQuota=200%
+CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target
