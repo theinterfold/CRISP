@@ -9,6 +9,7 @@ import {
   createHttpDaReader,
   CrispSDK,
   readVerified,
+  registeredPreset,
   reproducesCommitment,
   slotHeadIndex,
   type DaReader,
@@ -58,6 +59,8 @@ export type SlotState = {
   head: SlotHead | undefined
   /** Index + 1 of the slot's latest committed input; 0 for a slot with none. */
   lastSeenPlusOne: number
+  /** The circuit preset the entries were judged under; `buildCast` refuses a state resolved under another one. */
+  preset: NonNullable<ReturnType<typeof registeredPreset>>
 }
 
 /**
@@ -164,6 +167,14 @@ export const slotLastSeen = async (inputs: Pick<ResolveSlotHeadInputs, 'client' 
  * {@link SlotHeadUnavailable} rather than guess. Pass the result as `buildCast`'s `slotState`.
  */
 export const resolveSlotHead = async (inputs: ResolveSlotHeadInputs): Promise<SlotState> => {
+  // Whether bytes re-commit depends on the round's BFV parameters. With no preset registered the core SDK falls back to
+  // defaults, under which every entry would look unusable and the vote would be built with no parent: committed, then dropped.
+  const preset = registeredPreset()
+  if (!preset) {
+    throw new Error(
+      "No circuit preset registered: call setCircuits(await loadCircuits()) for the round's preset before resolving a slot head",
+    )
+  }
   const logs = await slotLogs(inputs)
   const lastSeenPlusOne = lastSeenOf(logs)
   const sdk = new CrispSDK(inputs.serverUrl)
@@ -190,17 +201,21 @@ export const resolveSlotHead = async (inputs: ResolveSlotHeadInputs): Promise<Sl
     },
   )
 
-  return { head: index === undefined ? undefined : { ciphertext: usable.get(index) as Uint8Array, index }, lastSeenPlusOne }
+  return { head: index === undefined ? undefined : { ciphertext: usable.get(index) as Uint8Array, index }, lastSeenPlusOne, preset }
 }
 
-/** What became of an input after it was sent: committed on chain or not, and whether the tally counts it as the slot's head. */
-export type Selection = { committed: boolean; index?: number; selected: boolean }
+/**
+ * What became of an input after it was sent. `selected`: the tally's head of the slot is this input. `superseded`: a later input
+ * (a re-vote, or a mask, which adds zero) extends it through the chain of usable entries, so what it holds still counts. An
+ * input that is committed but neither was dropped: it named a parent other than the end of the usable chain.
+ */
+export type Selection = { committed: boolean; index?: number; selected: boolean; superseded: boolean }
 
 /**
- * After a `cast` is included, check that the input is the one the tally selects for the slot, and not merely committed: an
- * input that names a parent other than the end of the slot's usable chain is committed and then dropped (a lost race
- * reverts instead, by the `cast` guard). Put the ciphertext in `cache` first (`cast.encryptedVote`): the check reads its own
- * bytes from there. Throws {@link SlotHeadUnavailable} when a later input's bytes cannot be read, as {@link resolveSlotHead}.
+ * After a `cast` is included, check how the tally treats the input. A lost race reverts instead (the `cast` guard), so a
+ * committed input is either counted (`selected`, or `superseded` by an input built on it) or dropped. Put the ciphertext in
+ * `cache` first (`cast.encryptedVote`): the check reads its own bytes from there. Throws {@link SlotHeadUnavailable} when a
+ * later input's bytes cannot be read, as {@link resolveSlotHead}.
  */
 export const confirmSelection = async (
   inputs: ResolveSlotHeadInputs,
@@ -208,8 +223,14 @@ export const confirmSelection = async (
 ): Promise<Selection> => {
   const logs = await slotLogs(inputs)
   const own = logs.find((log) => log.encryptedVoteHash === sent.encryptedVoteHash && log.parentIndexPlusOne === sent.parentIndexPlusOne)
-  if (!own) return { committed: false, selected: false }
+  if (!own) return { committed: false, selected: false, superseded: false }
   const { head } = await resolveSlotHead(inputs)
+  if (head?.index === own.index) return { committed: true, index: own.index, selected: true, superseded: false }
 
-  return { committed: true, index: own.index, selected: head?.index === own.index }
+  // The head's chain of parents: an input on it, below the head, still counts through what was built on it.
+  const parents = new Map(logs.map((log) => [log.index, log.parentIndexPlusOne - 1]))
+  let walk = head?.index
+  while (walk !== undefined && walk >= 0 && walk !== own.index) walk = parents.get(walk)
+
+  return { committed: true, index: own.index, selected: false, superseded: walk === own.index }
 }

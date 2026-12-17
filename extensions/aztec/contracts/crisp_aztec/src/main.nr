@@ -54,13 +54,16 @@ pub contract CrispAztec {
         census_roots: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
         registered_slots: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
         // Input tree (LazyIMT): leaf count, frontier by level, the (slot, commitment) of each input for the parent
-        // rule, and the latest input of each slot (index + 1, 0 for none; usable or not). A sender states the latest
-        // input it saw, so a lost race or an unchanged replay reverts and no separate replay set is needed. Do not
-        // reorder: the fee server reads `input_count` and the census count at fixed storage slots.
+        // rule, the latest input of each slot (index + 1, 0 for none; usable or not) and the leaves committed so far.
+        // A sender states the latest input it saw, so a lost race reverts and retries with the same attestation; the
+        // guard is the sender's own argument, though, so a leaf may be committed once (`committed_leaves`): a leaf binds
+        // the bytes hash, commitment, slot and parent that the attestation covers. Do not reorder: the fee server reads
+        // `input_count` and the census count at fixed storage slots, and `committed_leaves` stays last.
         input_count: Map<Field, PublicMutable<u32, Context>, Context>,
         input_frontier: Map<Field, Map<u32, PublicMutable<Field, Context>, Context>, Context>,
         inputs: Map<Field, Map<u32, PublicMutable<InputEntry, Context>, Context>, Context>,
         slot_heads: Map<Field, Map<Field, PublicMutable<u32, Context>, Context>, Context>,
+        committed_leaves: Map<Field, Map<Field, PublicMutable<bool, Context>, Context>, Context>,
     }
 
     #[external("public")]
@@ -441,6 +444,12 @@ pub contract CrispAztec {
         // which the crisp proof opens.
         let head = self.storage.slot_heads.at(round_id).at(slot);
         assert(last_seen_plus_one == head.read(), "last seen input is not the slot head");
+        // One attestation commits one leaf: re-sending the same input with a fresh guard would otherwise add copies the
+        // tally drops but the tree, the compute guest and the cover must carry, and each copy moves the guard under the
+        // slot's owner. L1 and `CrispAztecVotes` refuse a repeated input the same way.
+        let committed = self.storage.committed_leaves.at(round_id).at(leaf);
+        assert(!committed.read(), "input already committed");
+        committed.write(true);
         if parent_index_plus_one == 0 {
             assert(prev_commitment == 0, "first ballot names a parent commitment");
         } else {

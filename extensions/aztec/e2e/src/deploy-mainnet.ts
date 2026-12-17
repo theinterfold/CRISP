@@ -115,7 +115,7 @@ export const MAINNET = {
     crisp: '0x057ee1af2d57713a105f42ae78b645861ee996ff505fbfea8671407b4dce11d7',
   },
   /** The class the apps vendor (crisp-signal and crisp-mobile `zkpassport-registry/CrispAztec.json`). */
-  crispAztecClassId: '0x242e9883bb4d49cfda2d51aecc850907671afa58ef3ef479fbb0dacd760c0e3f',
+  crispAztecClassId: '0x18936246e58e0ac4a650fe817eb35f3e481deed84782697bf29ebffe397385fc',
   maxValiditySeconds: 7n * 24n * 3600n,
 } as const
 
@@ -158,7 +158,7 @@ const OPTIONS = {
   'max-fee-per-da-gas': { env: 'MAX_FEE_PER_DA_GAS', help: 'fpc: default 3x the current price + 1e9' },
   'expect-class-id': {
     env: 'EXPECT_CLASS_ID',
-    help: 'refuse unless the artifact has this class id (crisp: default the vendored class 0x242e9883…, the override for a deliberate new class; fpc: no default)',
+    help: 'refuse unless the artifact has this class id (crisp: default the vendored class 0x18936246…, the override for a deliberate new class; fpc: no default)',
   },
   'claim-file': {
     env: 'CLAIM_FILE',

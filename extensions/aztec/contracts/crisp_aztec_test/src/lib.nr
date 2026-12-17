@@ -1108,6 +1108,31 @@ unconstrained fn the_last_seen_guard_is_per_slot() {
     assert_eq(env.execute_utility(CrispAztec::at(crisp).get_input_count(ROUND_ID)), 2);
 }
 
+// The guard is the sender's own argument, so an attested input re-sent with the guard brought up to date must still be
+// refused: one attestation commits one leaf.
+#[test(should_fail_with = "input already committed")]
+unconstrained fn an_attested_input_cannot_be_re_sent_with_a_fresh_guard() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    let mut again = FIRST_BALLOT;
+    again.last_seen_plus_one = 1;
+    cast(env, crisp, voter, again, census_root);
+}
+
+// A lost race is a reverted transaction (`an_input_naming_a_stale_last_seen_reverts`), which writes nothing: the same
+// attestation, signed once, goes through when the sender retries with the guard it read again.
+#[test]
+unconstrained fn a_lost_race_retries_with_the_same_attestation() {
+    let (env, crisp, voter, census_root) = open_for_casting(LIMIT);
+    cast(env, crisp, voter, FIRST_BALLOT, census_root);
+    cast(env, crisp, voter, REVOTE, census_root);
+    // FIRST_SIBLING was attested for "no parent"; its first try (guard 1) lost to REVOTE, and this is the retry (guard 2).
+    let mut retry = FIRST_SIBLING;
+    retry.last_seen_plus_one = 2;
+    cast(env, crisp, voter, retry, census_root);
+    assert_eq(env.execute_utility(CrispAztec::at(crisp).get_input_count(ROUND_ID)), 3);
+}
+
 #[test(should_fail_with = "parent does not exist")]
 unconstrained fn an_input_cannot_name_a_parent_that_does_not_exist() {
     let (env, crisp, voter, census_root) = open_for_casting(LIMIT);

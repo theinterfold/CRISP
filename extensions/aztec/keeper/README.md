@@ -52,7 +52,7 @@ a default and an environment variable:
 | `KEEPER_L1_MAX_FEE_GWEI` | `80` | The most per gas, base fee included. Above it nothing is sent (the step waits; it is not an error). |
 | `KEEPER_L1_MAX_REPLACEMENTS`, `KEEPER_L1_RECEIPT_TIMEOUT_SECONDS` | `5`, `90` | Replacements per pass and the wait before each. A transaction still pending when a pass ends is replaced by the next pass at the next rung, not restarted. |
 | `KEEPER_MAX_ETH_PER_ROUND` / `KEEPER_MAX_ETH_PER_DAY` | `0.05` / `0.15` | L1 gas, counted from receipts; a write whose worst case (`gas × fee cap`) would pass a bound is refused with an `ALERT` line. |
-| `KEEPER_MAX_AZTEC_TX_PER_ROUND` / `KEEPER_MAX_AZTEC_TX_PER_DAY` | `12` / `60` | Aztec transactions attempted (a failed one costs too). |
+| `KEEPER_MAX_AZTEC_TX_PER_ROUND` / `KEEPER_MAX_AZTEC_TX_PER_DAY` | `12` / `60` | Aztec transactions attempted (a failed one costs too). A step that fails waits 30 s, doubling to 15 min, before the next try, so an outage does not use the attempts up. An L1 write that mines after its pass gave up is still counted. |
 | `KEEPER_STATE_FILE` | unset | Keeps the ledger across restarts (the unit needs a writable state directory). Unset, a restart starts the bounds again. |
 | `KEEPER_OVERDUE_SECONDS` | `1800` | A step due this long is logged as `ALERT Round …: <step> has been due for …s`, every ten minutes, so a human can send the key or the root. |
 

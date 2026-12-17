@@ -110,6 +110,18 @@ export const getRoundConfig = async (
   return config
 }
 
+/**
+ * The round's committee key commitment as Interfold records it on L1: what the KEY message carries to Aztec and what a ballot
+ * must be encrypted under. Read it through an RPC the user chose, never one a server named: `buildCast`'s
+ * `committeeKeyCommitment` is only as trustworthy as its source.
+ */
+export const getL1CommitteeKeyCommitment = async (client: PublicClient, interfold: Address, e3Id: bigint): Promise<Hex> => {
+  const { committeePublicKey } = await client.readContract({ address: interfold, abi: interfoldAbi, functionName: 'getE3', args: [e3Id] })
+  if (/^0x0*$/.test(committeePublicKey)) throw new Error(`Round ${e3Id} has no committee key on L1 yet`)
+
+  return committeePublicKey
+}
+
 /** Every L1→L2 message the program sent for a round, oldest first (the ROUND message, then the KEY message). */
 export const getSentMessages = async (
   client: PublicClient,

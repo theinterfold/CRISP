@@ -62,6 +62,7 @@ export class Keeper {
   /** When each due step was first seen due, for the overdue alert. */
   private readonly dueSince = new Map<string, number>()
   private readonly alertedAt = new Map<string, number>()
+  private readonly backoff = new Map<string, { failures: number; until: number }>()
   private readonly ledger: Ledger
   /** The last L1 block whose `RoundConfigSent` logs were read. */
   private scannedTo: bigint | undefined
@@ -158,6 +159,8 @@ export class Keeper {
       this.scannedTo = head
     }
 
+    await this.reconcilePendingSends()
+
     const open = [...this.inputEnds.keys()].filter((e3Id) => !this.finished.has(e3Id))
     if (open.length === 0) return
 
@@ -190,6 +193,11 @@ export class Keeper {
       const due = dueActions(round)
       this.alertWhenOverdue(e3Id, due)
       for (const action of due) {
+        // After a failure a step waits (30 s, doubling to 15 min) before it is tried again, so an outage of the L1 RPC or the Aztec
+        // node does not use up the round's attempts in minutes.
+        const key = `${e3Id}:${action}`
+        const wait = this.backoff.get(key)
+        if (wait && Date.now() < wait.until) break
         try {
           await this.perform(
             action,
@@ -197,7 +205,12 @@ export class Keeper {
             pending,
             closed.find((l) => l.e3Id === e3Id),
           )
+          this.backoff.delete(key)
         } catch (error) {
+          if (!(error instanceof FeeCapExceeded)) {
+            const failures = (wait?.failures ?? 0) + 1
+            this.backoff.set(key, { failures, until: Date.now() + Math.min(30_000 * 2 ** (failures - 1), 900_000) })
+          }
           if (error instanceof BudgetExceeded) this.log(`ALERT Round ${e3Id}: ${action} refused, spend bound reached: ${describe(error)}`)
           else if (error instanceof FeeCapExceeded) this.log(`Round ${e3Id}: ${action} waits, L1 gas is above the cap: ${describe(error)}`)
           else this.log(`Round ${e3Id}: ${action} failed: ${describe(error)}`)
@@ -209,9 +222,33 @@ export class Keeper {
     }
   }
 
-  /** The block to read a round's L1 logs from. */
+  /**
+   * An L1 write that did not confirm within its pass stays pending, and can mine afterwards: record what it cost even if the
+   * step is no longer due, so the ledger does not undercount.
+   */
+  private async reconcilePendingSends(): Promise<void> {
+    for (const [key, holder] of this.pendingSends) {
+      if (!holder.current) continue
+      for (const hash of holder.current.hashes) {
+        const receipt = await this.l1.getTransactionReceipt({ hash }).catch(() => undefined)
+        if (!receipt) continue
+        this.ledger.recordL1(BigInt(key.split(':')[0]), receipt.gasUsed * receipt.effectiveGasPrice)
+        holder.current = undefined
+        break
+      }
+    }
+  }
+
+  /**
+   * The block to read a round's L1 logs from: where its announcement was seen, less the reorg overlap (a reorganization can
+   * move the announcement, and with it the messages and the key relay, a few blocks earlier than first seen).
+   */
   private from(e3Id: bigint): bigint {
-    return this.foundAt.get(e3Id) ?? this.config.startBlock
+    const found = this.foundAt.get(e3Id)
+    if (found === undefined) return this.config.startBlock
+    const lowest = found > this.config.reorgDepth ? found - this.config.reorgDepth : 0n
+
+    return lowest > this.config.startBlock ? lowest : this.config.startBlock
   }
 
   /**
@@ -237,7 +274,13 @@ export class Keeper {
   }
 
   private async learn(e3Id: bigint, block: bigint): Promise<void> {
-    if (this.inputEnds.has(e3Id) || this.ignored.has(e3Id)) return
+    if (this.ignored.has(e3Id)) return
+    if (this.inputEnds.has(e3Id)) {
+      // A rescan after a reorganization may see the event in another block: follow it down, never up.
+      const known = this.foundAt.get(e3Id)
+      if (known !== undefined && block < known) this.foundAt.set(e3Id, block)
+      return
+    }
     const e3 = await this.l1.readContract({ address: this.crisp.interfold, abi: interfoldAbi, functionName: 'getE3', args: [e3Id] })
     // The program's own announcement is what finds a round, but the keeper spends only for rounds Interfold registered to it.
     if (getAddress(e3.e3Program) !== this.config.program) {

@@ -4,7 +4,7 @@
 // without even the implied warranty of MERCHANTABILITY
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
-import { CrispSDK, createAvailDaReader } from '@crisp-e3/sdk'
+import { CrispSDK, createAvailDaReader, registeredPreset } from '@crisp-e3/sdk'
 import { bytesToHex, getAddress, keccak256, type Address, type Hex } from 'viem'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -24,6 +24,7 @@ vi.mock('@crisp-e3/sdk', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   reproducesCommitment: (bytes: Uint8Array) => bytes[0] !== 0xff,
   createAvailDaReader: vi.fn(),
+  registeredPreset: vi.fn(() => 'insecure-64'),
 }))
 
 const INTERFOLD = getAddress('0xdFa59d66c173A00643eBE80e172Af5a8Cf244b30')
@@ -84,7 +85,7 @@ describe('resolveSlotHead', () => {
   })
 
   it('has no head and an empty guard for a slot without inputs', async () => {
-    expect(await resolve({}, [input(1, OTHER, bytes(9), 0)])).toEqual({ head: undefined, lastSeenPlusOne: 0 })
+    expect(await resolve({}, [input(1, OTHER, bytes(9), 0)])).toEqual({ head: undefined, lastSeenPlusOne: 0, preset: 'insecure-64' })
   })
 
   it('picks the latest usable input of the slot from the cache, with the guard at its own latest input', async () => {
@@ -92,7 +93,11 @@ describe('resolveSlotHead', () => {
     await cache.set(E3_ID, first)
     await cache.set(E3_ID, second)
     const fetching = serverWith()
-    expect(await resolve({ cache, fetch: fetching })).toEqual({ head: { ciphertext: second, index: 2 }, lastSeenPlusOne: 3 })
+    expect(await resolve({ cache, fetch: fetching })).toEqual({
+      head: { ciphertext: second, index: 2 },
+      lastSeenPlusOne: 3,
+      preset: 'insecure-64',
+    })
     expect(fetching).not.toHaveBeenCalled()
     expect(previous).not.toHaveBeenCalled()
   })
@@ -102,6 +107,7 @@ describe('resolveSlotHead', () => {
     expect(await resolve({ cache: corrupt, fetch: serverWith([first, second]) })).toEqual({
       head: { ciphertext: second, index: 2 },
       lastSeenPlusOne: 3,
+      preset: 'insecure-64',
     })
   })
 
@@ -137,6 +143,7 @@ describe('resolveSlotHead', () => {
       expect(await resolve({ cache: await cacheOf(first, bad) }, chain)).toEqual({
         head: { ciphertext: first, index: 0 },
         lastSeenPlusOne: 2,
+        preset: 'insecure-64',
       })
     })
 
@@ -146,9 +153,14 @@ describe('resolveSlotHead', () => {
       expect(await resolve({ cache: await cacheOf(first, bad) }, chain)).toEqual({
         head: { ciphertext: first, index: 1 },
         lastSeenPlusOne: 2,
+        preset: 'insecure-64',
       })
       // Only the poisoned entry: nothing usable, so no head, and the guard still counts it.
-      expect(await resolve({ cache: await cacheOf(bad) }, [chain[0]])).toEqual({ head: undefined, lastSeenPlusOne: 1 })
+      expect(await resolve({ cache: await cacheOf(bad) }, [chain[0]])).toEqual({
+        head: undefined,
+        lastSeenPlusOne: 1,
+        preset: 'insecure-64',
+      })
     })
 
     it('finds the last usable entry behind an unusable one, and a sibling naming it', async () => {
@@ -157,10 +169,12 @@ describe('resolveSlotHead', () => {
       expect(await resolve({ cache: await cacheOf(first, second, bad, bytes(3)) }, chain)).toEqual({
         head: { ciphertext: bytes(3), index: 3 },
         lastSeenPlusOne: 4,
+        preset: 'insecure-64',
       })
       expect(await resolve({ cache: await cacheOf(first, second, bad) }, chain.slice(0, 3))).toEqual({
         head: { ciphertext: second, index: 1 },
         lastSeenPlusOne: 3,
+        preset: 'insecure-64',
       })
     })
   })
@@ -189,6 +203,11 @@ describe('resolveSlotHead', () => {
     const state = await resolve({ cache: memory(), fetch: serverWith([first, second]) }, chain)
     expect(state.head).toEqual({ ciphertext: second, index: 1 })
     expect(state.lastSeenPlusOne).toBe(3)
+  })
+
+  it('throws when no circuit preset is registered, instead of judging every entry unusable', async () => {
+    vi.mocked(registeredPreset).mockReturnValueOnce(null)
+    await expect(resolve({ cache: memory() })).rejects.toThrow(/No circuit preset registered/)
   })
 
   it('reads the guard from logs alone', async () => {
@@ -221,6 +240,7 @@ describe('confirmSelection', () => {
     expect(await confirmSelection(base([input(0, SLOT, first, 0)]), { encryptedVoteHash: hashOf(mine), parentIndexPlusOne: 1 })).toEqual({
       committed: false,
       selected: false,
+      superseded: false,
     })
   })
 
@@ -232,6 +252,19 @@ describe('confirmSelection', () => {
       committed: true,
       index: 1,
       selected: true,
+      superseded: false,
+    })
+  })
+
+  it('reports a vote that a later input built on, a mask for one, as superseded: it still counts', async () => {
+    const chain = [input(0, SLOT, first, 0), input(1, SLOT, mine, 1), input(2, SLOT, bytes(6), 2)]
+    expect(
+      await confirmSelection(base(chain, await stored(first, mine, bytes(6))), { encryptedVoteHash: hashOf(mine), parentIndexPlusOne: 1 }),
+    ).toEqual({
+      committed: true,
+      index: 1,
+      selected: false,
+      superseded: true,
     })
   })
 
@@ -239,6 +272,6 @@ describe('confirmSelection', () => {
     const chain = [input(0, SLOT, first, 0), input(1, SLOT, bytes(2), 1), input(2, SLOT, mine, 1)]
     expect(
       await confirmSelection(base(chain, await stored(first, bytes(2), mine)), { encryptedVoteHash: hashOf(mine), parentIndexPlusOne: 1 }),
-    ).toEqual({ committed: true, index: 2, selected: false })
+    ).toEqual({ committed: true, index: 2, selected: false, superseded: false })
   })
 })
