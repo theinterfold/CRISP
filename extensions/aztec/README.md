@@ -57,6 +57,46 @@ See `contracts/README.md` for the entry points and the nationality commitment.
   until it has one, after its round ended too, and is given up after 14 days without one (also across restarts). Posting is idempotent across restarts; see the risks below.
 - **Finality.** The ROOT message is consumable on L1 only after the Aztec epoch proof; deployments set `remoteFinalityWindow`.
 
+## Proving the availability cover
+
+A round of a program that enforces Avail availability on L1 (`availImageId() != 0`) is published only with the proof of a second
+OpenVM guest, "guest B" (`guest-avail/`), appended to the compute guest's. Proving it needs about 37 GB of RAM on a CPU (less on a
+GPU), more than the host that serves CRISP, so by default the server proves nothing: it builds the input, holds the compute
+guest's output, and **waits for a seal** that anyone may submit. In practice the operator of the prover machine that proves the
+compute guest (a GPU box behind an ssh tunnel, or a Mac Studio) runs one script per round.
+
+1. `GET {server}/availability/cover-input/{e3}` answers 425 with the indices that still lack a bridge proof until the round is
+   ready (root on L1, every input posted and proven on Avail), then the journal, its SHA-256, the ranges, the `exe_commit` the
+   executable must have, and the size and SHA-256 of the input; `.../input` is the input itself.
+2. The worker proves it: `interfold-openvm-prover prove <config> <input.bin> <journal.bin> <seal.bin>`, which checks the proof
+   against the journal before it writes the seal.
+3. `POST {server}/availability/cover-seal/{e3}` with the seal. The server rebuilds the journal of the round as it stands and keeps
+   the seal only if `availReceiptVerifier.verify(seal, availImageId, sha256(journal))` accepts it (an `eth_call`); then the held
+   output is staged. A seal for another input, round or guest, or for a root that changed, is refused (422, 409).
+
+`scripts/prove-cover.sh <server-url> <e3>` does all three, after checking that the executable in the worker configuration is the
+pinned one and that the input and journal match the digests the server announced. It exits 3 while the round is not ready, 4 when
+it cannot be covered, 6 when a pin does not match.
+
+**What the operator installs**
+
+- The availability guest's executable from the release: `guest-avail.vmexe`, whose SHA-256 and execution commitment are the
+  `guest-avail` entry of [`openvm-images.json`](../../openvm-images.json). Use the released file: a local rebuild has another
+  commitment (`scripts/repro-build.sh guest-avail` reproduces it in the pinned container).
+- `cargo-openvm` v2.0.2 and the keys of the same OpenVM setup as the compute guest's: `cargo openvm keygen` for the application key
+  and `cargo openvm setup --evm` for the Halo2 proving key, KZG parameters and verifier (`~/.openvm`). Both guests share
+  `openvm.toml`, so the VM commitment is the same and the compute guest's Halo2 setup is reused; only guest B's application key and
+  executable differ.
+- The worker `interfold-openvm-prover` (the compute guest's, CPU or CUDA) and a worker configuration for guest B: `prepare` and
+  `write-config` with guest B's application key and `.vmexe`, as `openvm-compile.sh` does for the compute guest. Its
+  `app_commit.app_exe_commit` must equal the pinned `exe_commit`. Export `OPENVM_PROVER_BIN` (or `OPENVM_PROVER_BIN_CUDA`) and
+  `OPENVM_PROVER_CONFIG` for the script; it needs `curl`, `jq` and `xxd`.
+
+The compute guest's proof and guest B's must not run at once on a machine that holds one of them: give it memory for both, or run
+them one after the other. The server alerts while a held output waits for a seal, and an error inside `AVAIL_PROOF_LEAD_SECONDS`
+plus `AVAIL_GATE_COMPUTE_MARGIN_SECONDS` of the compute deadline. A server with the memory can prove it itself: set
+`COVER_PROVER_BIN` and `COVER_PROVER_CONFIG` (see `server/.env.example`); the seal of that worker is checked the same way.
+
 ## Server
 
 The CRISP server runs Aztec rounds with `PROGRAM_KIND=aztec`. One instance serves one program: `E3_PROGRAM_ADDRESS` is the
