@@ -9,34 +9,26 @@
 //   deploy -> set-l2 -> DAO calldata (executed by the impersonated proposer Safe) -> bind -> renounce.
 // Nothing reaches the real chain: anvil only reads state from the upstream RPC. Skipped unless MAINNET_FORK_RPC_URL is set:
 //   MAINNET_FORK_RPC_URL=https://ethereum-rpc.publicnode.com pnpm test:fork
-// Optional: MAINNET_FORK_BLOCK (pin the fork), MAINNET_FORK_PORT (local anvil port, default 18545).
+// Optional: MAINNET_FORK_BLOCK (pin the fork). The deploy inputs come from deploy/mainnet-inputs.json; an environment variable of
+// the same name overrides one (OPENVM_RECEIPT_VERIFIER and OPENVM_IMAGE_ID rehearse a new verifier that exists on the upstream
+// chain). Anvil listens on a free port, so another node on the machine is never touched or reused.
 
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect } from 'chai'
 import { Contract, JsonRpcProvider, Wallet, ZeroAddress, ZeroHash } from 'ethers'
+import { MAINNET_INPUTS } from '../deploy/mainnet'
 
 const upstream = process.env.MAINNET_FORK_RPC_URL
-const port = process.env.MAINNET_FORK_PORT ?? '18545'
-const forkUrl = `http://127.0.0.1:${port}`
 
-// The mainnet values of the deployment (see the runbook in README.md); `deploy.ts` cross-checks every one of them against the chain.
-const MAINNET_ENV = {
-  INTERFOLD_ADDRESS: '0x28cF63B459e6218C69EA97ea7D90541cf648c715',
-  OPENVM_RECEIPT_VERIFIER: '0xaf286eD5248009B8291C6b4cDB5EfB663687A330',
-  OPENVM_IMAGE_ID: '0xf810ab105e2397c44571e876baf278fc55de8202d460dcc97fdbec067c9af06f',
-  DATA_AVAILABILITY_VERIFIER: '0xa80AE1D7CfcEcC4e5dE997ED6014628e6C5EBE7D',
-  AZTEC_INBOX: '0x603B06cEcC1d537Aad83f1d46651e32014c5B6aD',
-  AZTEC_OUTBOX: '0xFD2a12658A82d7156DA56c7A8d49A69fC966c8D1',
-  AZTEC_ROLLUP_VERSION: '2070860440',
-  CRISP_E3_PARAM_SET: '3',
-  MIN_VOTING_DURATION: '3600',
-  CRISP_REMOTE_FINALITY_WINDOW: '10800',
-  CRISP_OUTPUT_PIPELINE_BUDGET: '3600',
-}
+// The deploy inputs: the reviewed mainnet values, unless the environment overrides one. `deploy.ts` cross-checks them against the chain.
+const MAINNET_ENV: Record<string, string> = Object.fromEntries(
+  Object.entries(MAINNET_INPUTS).map(([name, value]) => [name, process.env[name] ?? value]),
+)
 const PROPOSER_SAFE = '0x8B43b2852fc5031D01DDfCDF702973D93A2FF593'
 /** A field element standing in for the Aztec deploy output. */
 const DUMMY_L2 = '0x0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9'
@@ -49,6 +41,18 @@ const programAbi = [
   'function allowMockDocuments() view returns (bool)',
 ]
 
+/** A port nothing listens on right now. */
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address() as { port: number }
+      server.close(() => resolve(port))
+    })
+  })
+}
+
 describe('Mainnet L1 sequence on an anvil fork', function () {
   let anvil: ChildProcess | undefined
   let provider: JsonRpcProvider
@@ -60,11 +64,18 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
   before(async function () {
     if (!upstream) this.skip()
     this.timeout(120_000)
-    const args = ['--fork-url', upstream, '--port', port, '--chain-id', '1', '--silent']
+    const port = await freePort()
+    const forkUrl = `http://127.0.0.1:${port}`
+    const args = ['--fork-url', upstream, '--port', String(port), '--chain-id', '1', '--silent']
     if (process.env.MAINNET_FORK_BLOCK) args.push('--fork-block-number', process.env.MAINNET_FORK_BLOCK)
-    anvil = spawn('anvil', args, { stdio: 'ignore' })
+    anvil = spawn('anvil', args, { stdio: ['ignore', 'ignore', 'pipe'] })
+    let stderr = ''
+    anvil.stderr!.on('data', (chunk) => (stderr = `${stderr}${chunk}`.slice(-2000)))
+    let exited: string | undefined
+    anvil.once('exit', (code, signal) => (exited = `code ${code}, signal ${signal}: ${stderr}`))
     provider = new JsonRpcProvider(forkUrl, undefined, { staticNetwork: true, batchMaxCount: 1 })
     for (let attempt = 0; ; attempt++) {
+      if (exited) throw new Error(`anvil exited before it was ready (${exited}); is it installed, and is the fork RPC reachable?`)
       try {
         await provider.getBlockNumber()
         break
@@ -112,15 +123,16 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     const dry = run('deploy')
     expect(dry.ok, dry.output).to.equal(true)
     expect(dry.output).to.contain('Mainnet cross-checks passed')
+    expect(dry.output).to.contain('For reference')
     expect(dry.output).to.contain('Dry run: nothing was sent')
 
     // Swapped Inbox and Outbox: both have code and the right version, but neither is what the canonical rollup reports.
     const swapped = run('deploy', { ...SEND, AZTEC_INBOX: MAINNET_ENV.AZTEC_OUTBOX, AZTEC_OUTBOX: MAINNET_ENV.AZTEC_INBOX })
     expect(swapped.ok).to.equal(false)
     expect(swapped.output).to.contain('Aztec Inbox is the canonical rollup inbox')
-    const otherVerifier = run('deploy', { ...SEND, DATA_AVAILABILITY_VERIFIER: MAINNET_ENV.OPENVM_RECEIPT_VERIFIER })
-    expect(otherVerifier.ok).to.equal(false)
-    expect(otherVerifier.output).to.contain('Data-availability verifier equals the live CRISPProgram verifier')
+    const otherDa = run('deploy', { ...SEND, DATA_AVAILABILITY_VERIFIER: MAINNET_ENV.OPENVM_RECEIPT_VERIFIER })
+    expect(otherDa.ok).to.equal(false)
+    expect(otherDa.output).to.contain('Data-availability verifier is the reviewed pin')
     const votes = run('deploy', { ...SEND, CRISP_AZTEC_KIND: 'votes' })
     expect(votes.ok).to.equal(false)
     expect(votes.output).to.contain('not deployed on mainnet')
@@ -146,6 +158,9 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     expect(run('wire-renounce').output).to.contain('not bound')
     expect(run('register-calldata').output).to.contain('no l2Program yet')
     expect(run('wire-set-l2', SEND).output).to.contain('CRISP_AZTEC_L2_ADDRESS is required')
+    // 31 bytes: the last byte is missing, and the call is one-shot.
+    expect(run('wire-set-l2', { ...SEND, CRISP_AZTEC_L2_ADDRESS: DUMMY_L2.slice(0, -2) }).output).to.contain('exactly 32 bytes')
+    expect(await new Contract(program, programAbi, provider).l2Program()).to.equal(ZeroHash)
 
     const dry = run('wire-set-l2', { CRISP_AZTEC_L2_ADDRESS: DUMMY_L2 })
     expect(dry.ok, dry.output).to.equal(true)

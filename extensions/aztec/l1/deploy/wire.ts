@@ -25,8 +25,8 @@ export type WireAction = 'set-l2' | 'bind' | 'renounce'
  * program owner, and per command:
  * - `set-l2`: `CRISP_AZTEC_L2_ADDRESS`, the `crisp_aztec` address the Aztec deploy printed. One shot, and the chain cannot check it:
  *   compare the address printed here with the Aztec deploy output before sending.
- * - `bind`: needs the DAO to have registered the program (`Interfold.e3Programs(program)`). `INTERFOLD_ADDRESS` (mainnet: the
- *   one in `mainnet.ts`).
+ * - `bind`: needs the DAO to have registered the program (`Interfold.e3Programs(program)`). The Interfold is the one in
+ *   `mainnet.ts` on mainnet (`INTERFOLD_ADDRESS` may only repeat it) and `INTERFOLD_ADDRESS` or the CRISP record elsewhere.
  * - `renounce`: needs the Interfold bound and `l2Program` set; afterwards nobody can change either.
  */
 export async function wire(action: WireAction): Promise<void> {
@@ -50,8 +50,7 @@ export async function wire(action: WireAction): Promise<void> {
   const interfoldAddress = (): string => {
     const given = process.env.INTERFOLD_ADDRESS
     if (mainnet) {
-      if (!given) throw new Error('INTERFOLD_ADDRESS is required on mainnet')
-      if (getAddress(given) !== MAINNET.interfold)
+      if (given && getAddress(given) !== MAINNET.interfold)
         throw new Error(`INTERFOLD_ADDRESS ${given} is not the mainnet Interfold ${MAINNET.interfold}`)
       return MAINNET.interfold
     }
@@ -69,7 +68,11 @@ export async function wire(action: WireAction): Promise<void> {
     case 'set-l2': {
       const given = process.env.CRISP_AZTEC_L2_ADDRESS
       if (!given) throw new Error('CRISP_AZTEC_L2_ADDRESS is required: the crisp_aztec address printed by the Aztec deploy')
-      const l2 = ethers.zeroPadValue(given, 32)
+      // A shorter value would be zero-padded into a different, valid-looking address, and this call is one-shot.
+      if (!ethers.isHexString(given, 32)) {
+        throw new Error(`CRISP_AZTEC_L2_ADDRESS must be exactly 32 bytes (0x and 64 hex characters), got ${given}`)
+      }
+      const l2 = given.toLowerCase()
       if (BigInt(l2) === 0n || BigInt(l2) >= FIELD_MODULUS)
         throw new Error(`${given} is not a valid Aztec address (zero or not a field element)`)
       if (l2Program !== ethers.ZeroHash) throw new Error(`setL2Program is one-shot and the program already has ${l2Program}`)

@@ -5,6 +5,7 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
 import { connect } from './context'
+import { namedConstructorArgs } from './constructor-args'
 import { crossCheckMainnet } from './mainnet'
 import { type AztecBridge, localAztecBridge, readCrispDeployment, readDeployment, SEPOLIA_AZTEC, storeDeployment } from './networks'
 import { DRY_RUN_HINT, isMainnetRules, sendEnabled } from './safety'
@@ -173,20 +174,18 @@ export async function deploy(): Promise<void> {
   if (kind !== 'zkpassport' && kind !== 'votes') throw new Error(`CRISP_AZTEC_KIND must be zkpassport or votes, got ${kind}`)
   if (mainnet && kind === 'votes') throw new Error('CRISPAztecVotesProgram is not deployed on mainnet (CRISP_AZTEC_KIND=votes)')
   if (mainnet) {
-    const passed = await crossCheckMainnet(ethers.provider, (address, abi) => new ethers.Contract(address, abi, ethers.provider), {
-      interfold: interfoldAddress,
-      verifier,
-      imageId,
-      dataAvailability,
-      bridge,
-    })
-    console.log(`Mainnet cross-checks passed:\n  ${passed.join('\n  ')}`)
+    const { passed, info } = await crossCheckMainnet(
+      ethers.provider,
+      (address, abi) => new ethers.Contract(address, abi, ethers.provider),
+      { interfold: interfoldAddress, verifier, imageId, dataAvailability, bridge },
+    )
+    console.log(`Mainnet cross-checks passed:\n  ${passed.join('\n  ')}\nFor reference:\n  ${info.join('\n  ')}`)
   }
   const contractName = kind === 'votes' ? 'CRISPAztecVotesProgram' : 'CRISPAztecProgram'
 
   const interfold = new ethers.Contract(interfoldAddress, interfoldAbi, deployer)
   const allowMockDocuments = mainnet ? false : process.env.CRISP_ALLOW_MOCK_DOCUMENTS !== 'false'
-  let expectedParamsHash = ''
+  let expectedParamsHash: string | undefined
   if (kind === 'zkpassport') {
     const paramSet = process.env.CRISP_E3_PARAM_SET ? Number(process.env.CRISP_E3_PARAM_SET) : mainnet ? undefined : INSECURE_64_PARAM_SET
     if (mainnet && paramSet !== SECURE_8192_PARAM_SET) {
@@ -203,6 +202,23 @@ export async function deploy(): Promise<void> {
     expectedParamsHash = given ?? registered
   }
 
+  // Every constructor input by name, in the order of the compiled contract: what is deployed, recorded, compared on a rerun and reported.
+  const factory = await ethers.getContractFactory(contractName, deployer)
+  const constructorArgs = namedConstructorArgs(factory.interface.deploy.inputs, {
+    initialOwner,
+    openVmVerifier: verifier,
+    imageId,
+    dataAvailabilityVerifier: dataAvailability,
+    minVotingDuration,
+    remoteFinalityWindow,
+    outputPipelineBudget,
+    inbox: bridge.inbox,
+    outbox: bridge.outbox,
+    rollupVersion: bridge.rollupVersion,
+    allowMockDocuments,
+    expectedParamsHash,
+  })
+
   const recorded = readDeployment(chain, contractName)
   let programAddress: string
   if (recorded && process.env.REDEPLOY !== 'true' && (await ethers.provider.getCode(recorded.address)) !== '0x') {
@@ -210,30 +226,13 @@ export async function deploy(): Promise<void> {
     console.log(`Reusing ${contractName} ${programAddress}`)
     // A recorded program keeps the immutables it was deployed with: refuse to wire or report it as the requested configuration
     // when they differ (redeploy with REDEPLOY=true instead).
-    const reused = new ethers.Contract(
-      programAddress,
-      [
-        'function openVmVerifier() view returns (address)',
-        'function imageId() view returns (bytes32)',
-        'function dataAvailabilityVerifier() view returns (address)',
-        'function minVotingDuration() view returns (uint256)',
-        'function remoteFinalityWindow() view returns (uint256)',
-        'function outputPipelineBudget() view returns (uint256)',
-        'function allowMockDocuments() view returns (bool)',
-        'function expectedParamsHash() view returns (bytes32)',
-        'function inbox() view returns (address)',
-        'function outbox() view returns (address)',
-        'function rollupVersion() view returns (uint256)',
-        'function interfold() view returns (address)',
-      ],
-      deployer,
-    )
+    const reused = await ethers.getContractAt(contractName, programAddress, deployer)
     const mismatches: string[] = []
     // A program deployed before a getter existed reverts on it: report that as a mismatch instead of a bare call exception.
     // Any other failure (a timeout, a rate limit) says nothing about the program and is not reported as one.
     const read = async (getter: string): Promise<unknown> => {
       try {
-        return await reused[getter]()
+        return await reused.getFunction(getter)()
       } catch (error) {
         // Through hardhat-ethers a reverting `eth_call` surfaces as the provider's error (code 3, 'execution reverted'),
         // not as ethers' CALL_EXCEPTION.
@@ -249,18 +248,9 @@ export async function deploy(): Promise<void> {
       if (String(onChain).toLowerCase() !== String(requested).toLowerCase())
         mismatches.push(`${getter}: on-chain ${onChain}, requested ${requested}`)
     }
-    await differs('openVmVerifier', verifier)
-    await differs('imageId', imageId)
-    await differs('dataAvailabilityVerifier', dataAvailability)
-    await differs('minVotingDuration', minVotingDuration)
-    await differs('remoteFinalityWindow', remoteFinalityWindow)
-    await differs('outputPipelineBudget', outputPipelineBudget)
-    await differs('inbox', bridge.inbox)
-    await differs('outbox', bridge.outbox)
-    await differs('rollupVersion', bridge.rollupVersion)
-    if (kind === 'zkpassport') {
-      await differs('allowMockDocuments', allowMockDocuments)
-      await differs('expectedParamsHash', expectedParamsHash)
+    // Each immutable has a getter of its constructor input's name; the owner is not one (it changes hands).
+    for (const [name, requested] of Object.entries(constructorArgs)) {
+      if (name !== 'initialOwner') await differs(name, requested)
     }
     // Unbound is fine (the wiring below binds it); bound to another Interfold is not.
     const bound = String(await read('interfold'))
@@ -273,21 +263,8 @@ export async function deploy(): Promise<void> {
       )
     }
   } else {
-    const common = [
-      initialOwner,
-      verifier,
-      imageId,
-      dataAvailability,
-      minVotingDuration,
-      remoteFinalityWindow,
-      outputPipelineBudget,
-      bridge.inbox,
-      bridge.outbox,
-      bridge.rollupVersion,
-    ]
-    const args = kind === 'zkpassport' ? [...common, allowMockDocuments, expectedParamsHash] : common
+    const args = Object.values(constructorArgs)
     if (mainnet && !sendEnabled(chainId)) {
-      const factory = await ethers.getContractFactory(contractName, deployer)
       const gas = await deployer.estimateGas(await factory.getDeployTransaction(...args))
       console.log(`Deploying ${contractName} from ${deployerAddress} simulates fine (${gas} gas).\n${DRY_RUN_HINT}`)
       return
@@ -300,19 +277,9 @@ export async function deploy(): Promise<void> {
       storeDeployment(chain, contractName, {
         address: programAddress,
         blockNumber: receipt!.blockNumber,
-        constructorArgs: {
-          initialOwner,
-          openVmVerifier: verifier,
-          imageId,
-          dataAvailabilityVerifier: dataAvailability,
-          minVotingDuration: minVotingDuration.toString(),
-          remoteFinalityWindow: remoteFinalityWindow.toString(),
-          outputPipelineBudget: outputPipelineBudget.toString(),
-          inbox: bridge.inbox,
-          outbox: bridge.outbox,
-          rollupVersion: bridge.rollupVersion.toString(),
-          ...(kind === 'zkpassport' ? { allowMockDocuments, expectedParamsHash } : {}),
-        },
+        constructorArgs: Object.fromEntries(
+          Object.entries(constructorArgs).map(([name, value]) => [name, typeof value === 'bigint' ? value.toString() : value]),
+        ),
       })
     }
   }

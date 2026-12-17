@@ -60,16 +60,12 @@ async function main() {
   if (chainId === 1n && l2Program === ethers.ZeroHash) {
     throw new Error('The program has no l2Program yet: run `pnpm wire:set-l2` before asking the DAO to register it')
   }
-  const programFacts = [
-    `address: ${program}`,
-    `owner: ${await programContract.owner()}`,
-    `l2Program: ${l2Program}`,
-    `openVmVerifier: ${await programContract.openVmVerifier()} (image id ${await programContract.imageId()})`,
-    `dataAvailabilityVerifier: ${await programContract.dataAvailabilityVerifier()}`,
-    `Aztec inbox ${await programContract.inbox()}, outbox ${await programContract.outbox()}, rollup version ${await programContract.rollupVersion()}`,
-    `allowMockDocuments: ${await programContract.allowMockDocuments()}, expectedParamsHash: ${await programContract.expectedParamsHash()}`,
-    `timing: min voting ${await programContract.minVotingDuration()}s, finality ${await programContract.remoteFinalityWindow()}s, pipeline ${await programContract.outputPipelineBudget()}s`,
-  ]
+  // Every immutable the program was constructed with (each has a getter named like its constructor input), so a new one cannot be left out.
+  const programFacts = [`address: ${program}`, `owner: ${await programContract.owner()}`, `l2Program: ${l2Program}`]
+  for (const input of programContract.interface.deploy.inputs) {
+    const name = input.name.replace(/^_/, '')
+    if (name !== 'initialOwner') programFacts.push(`${name}: ${await programContract.getFunction(name)()}`)
+  }
 
   const proposal = buildRegisterProgramProposal({
     chainId,
