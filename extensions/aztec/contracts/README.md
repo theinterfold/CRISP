@@ -256,7 +256,7 @@ const instance = await getContractInstanceFromInstantiationParams(artifact, { co
 // instance.address equals the deployed address; instance.currentContractClassId the published class id.
 ```
 
-Then the owner calls `setL2Program(address)` and, in the same session, renounces (the L1 deploy script does so on mainnet).
+Then the owner calls `setL2Program(address)` (`pnpm wire:set-l2` in `l1/`). Ownership is renounced only after the DAO has registered the program and the owner has bound it (`pnpm wire:bind`, then `pnpm wire:renounce`): see the mainnet runbook in [`../l1/README.md`](../l1/README.md#mainnet-deployment).
 
 ### After deploying (testnet and mainnet)
 

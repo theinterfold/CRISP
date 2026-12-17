@@ -11,6 +11,8 @@ import { connect, programAddress } from './context'
 import { buildRegisterProgramProposal } from './governance'
 import { constructorInputNames } from './constructor-args'
 import { compareWithReviewed, MAINNET, MAINNET_INPUTS } from './mainnet'
+import { readOpenVmImages } from './openvm-images'
+import { checkReceiptVerifierCode } from './receipt-code'
 import { isMainnetRules } from './safety'
 
 /**
@@ -86,6 +88,33 @@ async function main() {
       }
     } else {
       programFacts.push(`Matches deploy/mainnet-inputs.json (${matches.join(', ')})`)
+    }
+    // Both receipt verifiers must be the pinned guests' `OpenVmReceiptVerifier`, byte for byte, not merely answer like it.
+    const images = readOpenVmImages()
+    for (const [what, address, guest] of [
+      ['compute', onChain.openVmVerifier, images.guests.guest],
+      ['availability', onChain.availReceiptVerifier, images.guests['guest-avail']],
+    ] as const) {
+      const verifierAddress = String(address)
+      const exe: string = await new ethers.Contract(
+        verifierAddress,
+        ['function appExeCommit() view returns (bytes32)'],
+        ethers.provider,
+      ).appExeCommit()
+      const check = await checkReceiptVerifierCode(ethers.provider, verifierAddress, {
+        halo2Verifier: images.halo2_verifier,
+        appExeCommit: guest.exe_commit,
+        appVmCommit: guest.vm_commit,
+      })
+      const ok = check.matches && exe.toLowerCase() === guest.exe_commit.toLowerCase()
+      programFacts.push(
+        `${what} receipt verifier ${verifierAddress}: execution commitment ${exe} ${exe.toLowerCase() === guest.exe_commit.toLowerCase() ? 'equals' : 'DIFFERS FROM'} openvm-images.json; ` +
+          `runtime code ${check.matches ? 'equals' : 'DIFFERS FROM'} the OpenVmReceiptVerifier constructor output for the pins (code hash ${check.actualHash})`,
+      )
+      if (!ok)
+        throw new Error(
+          `The ${what} receipt verifier ${verifierAddress} is not the pinned guest's OpenVmReceiptVerifier; do not propose the program`,
+        )
     }
     // The program serves one BFV parameter set; the hash it pins must be what the Interfold holds for that set today.
     const paramSet = Number(MAINNET_INPUTS.CRISP_E3_PARAM_SET)

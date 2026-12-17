@@ -6,7 +6,8 @@
 
 import type { ParamType } from 'ethers'
 
-const bare = (name: string) => name.replace(/^_/, '')
+/** `_inbox` and `verifier_` are `inbox` and `verifier`: the name of the matching getter, whichever side the underscore is on. */
+const bare = (name: string) => name.replace(/^_|_$/g, '')
 
 /**
  * The names a constructor's inputs go by, in constructor order: a leading `_` is dropped (`_inbox` is `inbox`, the name of the
@@ -41,6 +42,14 @@ export function namedConstructorArgs(inputs: readonly ParamType[], settings: Rec
 /** The positional arguments `deployContract` takes for `inputs`: a struct input becomes the array of its fields' values. */
 export function positionalConstructorArgs(inputs: readonly ParamType[], named: Record<string, unknown>): unknown[] {
   return inputs.map((input) => (input.components ? positionalConstructorArgs(input.components, named) : named[bare(input.name)]))
+}
+
+/**
+ * The constructor arguments of a recorded deployment (its `constructorArgs` by name), in the order of the compiled constructor, as
+ * Etherscan verification needs them. Throws for an input the record has no value for (a record of an older constructor).
+ */
+export function recordedConstructorArgs(inputs: readonly ParamType[], recorded: Record<string, unknown>): unknown[] {
+  return positionalConstructorArgs(inputs, namedConstructorArgs(inputs, recorded))
 }
 
 /** What every program constructor takes, by the names of the getters: the one place the argument order of the tests and scripts lives. */

@@ -7,8 +7,10 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { type Contract, getAddress, type Provider } from 'ethers'
+import { type Contract, getAddress, id, type Provider } from 'ethers'
 import type { AztecBridge } from './networks'
+import { readOpenVmImages } from './openvm-images'
+import type { CodeCheck, ReceiptPins } from './receipt-code'
 
 /**
  * The reviewed mainnet deploy inputs, by the environment variable that carries each one into `deploy.ts`: the one place the
@@ -47,7 +49,8 @@ const rollupAbi = [
   'function getVersion() view returns (uint256)',
 ]
 const versionedAbi = ['function VERSION() view returns (uint256)']
-const interfoldAbi = ['function owner() view returns (address)']
+const interfoldAbi = ['function owner() view returns (address)', 'function getCiphertextVerifier(bytes32) view returns (address)']
+const protocolVerifierAbi = ['function openVmVerifier() view returns (address)', 'function imageId() view returns (bytes32)']
 const crispProgramAbi = [
   'function openVmVerifier() view returns (address)',
   'function imageId() view returns (bytes32)',
@@ -56,6 +59,7 @@ const crispProgramAbi = [
 ]
 const receiptVerifierAbi = [
   'function verifier() view returns (address)',
+  'function appExeCommit() view returns (bytes32)',
   'function appVmCommit() view returns (bytes32)',
   'function imageId() view returns (bytes32)',
 ]
@@ -71,6 +75,8 @@ export interface MainnetInputs {
   imageId: string
   dataAvailability: string
   bridge: AztecBridge
+  /** Whether the code at an address is what `OpenVmReceiptVerifier` builds for the pins of a guest of `openvm-images.json` (see `receipt-code.ts`). */
+  receiptCode: (address: string, pins: ReceiptPins) => Promise<CodeCheck>
   /** The availability guest's receipt verifier and image id, and the Avail bridge and VectorX a cover is checked against. */
   avail: { verifier: string; imageId: string; bridge: string; vectorx: string }
 }
@@ -143,7 +149,52 @@ export async function crossCheckMainnet(
     await computeReceipt.appVmCommit(),
   )
   expect('Availability image id is the one its receipt verifier accepts', avail.imageId, await availReceipt.imageId())
+  // `openvm-images.json` pins both guests and the Halo2 verifier: the receipt verifiers must be built from exactly those pins.
+  const images = readOpenVmImages()
+  expect(
+    'The compute receipt verifier wraps the Halo2 verifier of openvm-images.json',
+    await computeReceipt.verifier(),
+    images.halo2_verifier,
+  )
+  expect('The compute image id is the compute guest of openvm-images.json', input.imageId, images.guests.guest.image_id)
+  expect(
+    'The compute receipt verifier checks the compute guest of openvm-images.json',
+    await computeReceipt.appExeCommit(),
+    images.guests.guest.exe_commit,
+  )
+  expect('The availability image id is the availability guest of openvm-images.json', avail.imageId, images.guests['guest-avail'].image_id)
+  expect(
+    'The availability receipt verifier checks the availability guest of openvm-images.json',
+    await availReceipt.appExeCommit(),
+    images.guests['guest-avail'].exe_commit,
+  )
   if (same(avail.imageId, input.imageId) || same(avail.verifier, input.verifier)) failed.push('The availability guest is the compute guest')
+  // Getters are not code: both receipt verifiers must run exactly what `OpenVmReceiptVerifier` builds for the pins (every byte, the
+  // immutables at all their offsets), so that one that answers like it but accepts any proof is refused.
+  for (const [what, address, guest] of [
+    ['compute', input.verifier, images.guests.guest],
+    ['availability', avail.verifier, images.guests['guest-avail']],
+  ] as const) {
+    const check = await input.receiptCode(address, {
+      halo2Verifier: images.halo2_verifier,
+      appExeCommit: guest.exe_commit,
+      appVmCommit: guest.vm_commit,
+    })
+    expect(
+      `The ${what} receipt verifier code equals the OpenVmReceiptVerifier constructor output for the pins, byte for byte`,
+      check.actualHash,
+      check.expectedHash,
+    )
+  }
+  // Interfold freezes the scheme's protocol ciphertext verifier for each round and runs it on the same compute seal as the program:
+  // it must check this program's receipt verifier and image (the program's `validate` refuses a round otherwise).
+  const protocolVerifier: string = await interfold.getCiphertextVerifier(id('fhe.rs:BFV'))
+  if ((await provider.getCode(protocolVerifier)) === '0x') failed.push(`The protocol ciphertext verifier ${protocolVerifier} has no code`)
+  else {
+    const protocol = newContract(protocolVerifier, protocolVerifierAbi)
+    expect('The protocol ciphertext verifier checks the compute receipt verifier', await protocol.openVmVerifier(), input.verifier)
+    expect('The protocol ciphertext verifier checks the compute image id', await protocol.imageId(), input.imageId)
+  }
   const da = newContract(MAINNET.dataAvailabilityVerifier, daVerifierAbi)
   expect('AVAIL_BRIDGE is the bridge of the data-availability verifier', avail.bridge, await da.bridge())
   expect('AVAIL_VECTORX is the VectorX of the data-availability verifier', avail.vectorx, await da.vectorx())

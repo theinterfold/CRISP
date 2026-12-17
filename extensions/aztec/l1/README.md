@@ -54,15 +54,15 @@ crisp_aztec.close_round ──ROOT──▶ Outbox ─ submitInputRoot ─▶ ve
   between the end of voting and a deliverable root (Aztec must close the round and an epoch proof
   containing it must reach the Outbox); `outputPipelineBudget` is what the compute side needs after
   the root is on L1 (re-ingest, FHE sum, OpenVM proof, DA attestation, `publishCiphertextOutput`).
-  Deploy defaults: 10800 s and 3600 s on Sepolia, 0 locally (`CRISP_REMOTE_FINALITY_WINDOW`,
+  Deploy defaults: 10800 s and 86400 s on Sepolia, 0 locally (`CRISP_REMOTE_FINALITY_WINDOW`,
   `CRISP_OUTPUT_PIPELINE_BUDGET`). The availability inputs are `OPENVM_AVAIL_RECEIPT_VERIFIER`,
   `AVAIL_BRIDGE` and `AVAIL_VECTORX` (required on Sepolia and mainnet; the local deploy records
   stand-in contracts that accept only what a test configures, so a local round with inputs needs a
   server that appends the cover). `deploy/mainnet-inputs.json` pins the bridge and VectorX; the
-  availability receipt verifier and image id are listed but empty until the guest's image exists,
-  and mainnet refuses while they are. The availability and Aztec constructor inputs are one struct
-  each (`AvailConfig`, `AztecBridgeConfig`); their fields keep the getter names, and
-  `deploy/constructor-args.ts` flattens them.
+  availability image id is pinned, and the receipt verifier address stays empty until
+  `pnpm deploy:avail-verifier` has deployed it; mainnet refuses while it is. The availability and
+  Aztec constructor inputs are one struct each (`AvailConfig`, `AztecBridgeConfig`); their fields
+  keep the getter names, and `deploy/constructor-args.ts` flattens them.
 - **Availability cover.** For a round with `numInputs > 0`, `verify` also checks a second OpenVM
   receipt (the availability guest, image `availImageId`, verifier `availReceiptVerifier`) proving
   every leaf of the delivered root has its ciphertext hash under a VectorX data-root commitment. The
@@ -120,7 +120,9 @@ pnpm test               # unit tests: real Aztec Inbox and Outbox bytecode (v6.0
 pnpm check:network      # needs `aztec start --local-network`: sends ROUND and KEY through the live Inbox
 pnpm deploy:localhost   # CRISPAztecProgram (CRISP_AZTEC_KIND=votes: CRISPAztecVotesProgram) next to the Interfold + CRISP stack already on the local anvil
 pnpm deploy:sepolia     # Aztec testnet bridge, Interfold + CRISP from packages/crisp-contracts/deployed_contracts.json
+pnpm deploy:avail-verifier  # guest B's receipt verifier; dry run unless CRISP_SEND=true; see "Mainnet deployment" below
 pnpm deploy:mainnet     # dry run unless CRISP_SEND=true; see "Mainnet deployment" below
+pnpm verify:etherscan   # Etherscan source verification of the recorded mainnet contracts
 pnpm test:fork          # needs MAINNET_FORK_RPC_URL and anvil: rehearses the mainnet sequence on a fork
 pnpm typecheck
 ```
@@ -175,19 +177,77 @@ sending command is signed by `PRIVATE_KEY` or `MNEMONIC` (never the public Hardh
 program owner, `CRISP_INITIAL_OWNER`. Run the
 [mainnet checklist](../contracts/README.md#mainnet-checklist) first.
 
-| #   | Step                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Command                                                                                                                                             |
-| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | Deploy the program. Load the reviewed inputs from `deploy/mainnet-inputs.json` (`set -a; eval "$(jq -r 'to_entries[] \| "\(.key)=\(.value)"' deploy/mainnet-inputs.json)"; set +a`), and set `MAINNET_RPC_URL`, the signer and `CRISP_INITIAL_OWNER`. The image id (`OPENVM_IMAGE_ID`) is the pin of the compute guest; a new guest means a new verifier and image id in that file. Before sending, the script cross-checks the Interfold and its owner, the Inbox, Outbox and version against the Aztec registry's canonical rollup, that the receipt verifier wraps the same Halo2 verifier as the live `CRISPProgram`'s, and the data-availability verifier against the reviewed pin; it reports (does not require) whether the verifier, image id and DA verifier equal the live `CRISPProgram`'s. It only deploys: it never registers, binds or renounces. | `pnpm deploy:mainnet`, review, then again with `CRISP_SEND=true CRISP_CONFIRM_CHAIN_ID=1`. Commit the `mainnet` entry of `deployed_contracts.json`. |
-| 2   | Deploy `crisp_aztec` on Aztec mainnet with the L1 address, then recompute its address from the class id and constructor arguments ([order and recomputing the address](../contracts/README.md#order-and-recomputing-the-address)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `pnpm deploy:aztec-mainnet` in `extensions/aztec/e2e` (added separately)                                                                            |
-| 3   | Set the L2 address, once and unchangeable. Compare the address the command prints with the Aztec deploy output.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `CRISP_AZTEC_L2_ADDRESS=0x… pnpm wire:set-l2`                                                                                                       |
-| 4   | Write the DAO proposal: a Safe Transaction Builder file for the proposer Safe, which calls the Aragon Admin plugin to execute `Interfold.registerE3Program(program)`, plus a decoded summary with the raw `to`/`value`/`data`. Give both to the Interfold foundation. It refuses a program without an L2 address.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | `pnpm governance:register-calldata` (files in `governance-out/`)                                                                                    |
-| 5   | Wait for the DAO to execute it, then bind. It requires `Interfold.e3Programs(program)`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `pnpm wire:bind`                                                                                                                                    |
-| 6   | Renounce ownership. It requires a bound Interfold and an L2 address; nothing can be changed afterwards.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `pnpm wire:renounce`                                                                                                                                |
-| 7   | Continue with `CrispFpc`, the board, server and keeper, then [After deploying](../contracts/README.md#after-deploying-testnet-and-mainnet).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |                                                                                                                                                     |
+Only step 3 needs the reviewed inputs in the shell: load them with
+`set -a; eval "$(jq -r 'to_entries[] | "\(.key)=\(.value)"' deploy/mainnet-inputs.json)"; set +a`,
+**after the step-2 pin** (a shell loaded earlier still holds the empty verifier address). Every L1
+step needs `MAINNET_RPC_URL` and the signer (`PRIVATE_KEY` or `MNEMONIC`), step 3 also
+`CRISP_INITIAL_OWNER`. The other steps read the file themselves. A value that differs from the file
+is refused on mainnet: change the file in a reviewed commit instead.
 
-`pnpm test:fork` runs steps 1 and 3 to 6 on an anvil fork of mainnet
-(`MAINNET_FORK_RPC_URL=<public mainnet RPC>`; optional `MAINNET_FORK_BLOCK`; any variable of
-`deploy/mainnet-inputs.json` overrides its value, for a new verifier): the scripts run as they would
-on mainnet (`--network mainnetFork`), the proposer Safe is impersonated and sends the emitted
-transaction exactly as written. Nothing reaches the real chain. Rehearse after any change to these
-scripts and before the real deploy.
+1. **Deploy the availability guest's receipt verifier** (`pnpm deploy:avail-verifier`). The receipt
+   identity is bound inside `OpenVmReceiptVerifier` (`imageId` = hash of the Halo2 verifier and both
+   commitments), so the compute guest's live verifier `0xaf28…A330` cannot serve guest B: this
+   deploys one from `openvm-images.json` (`guests["guest-avail"]`, image id `0x52ea…3705`) on the
+   same Halo2 verifier. It checks that the Halo2 verifier has the recorded code and is the one the
+   live verifier wraps, that guest B shares the compute guest's VM commitment, that the derived
+   image id equals the file's and `OPENVM_AVAIL_IMAGE_ID`, and that the compiled constructor, run in
+   an `eth_call` with the compute guest's pins, returns the live verifier's runtime code byte for
+   byte. After the send it reads all four immutables back, requires the deployed code to equal the
+   constructor's output for guest B's pins byte for byte (every offset of every immutable: getters
+   alone prove nothing, and blanking the immutables hides a changed `verify`), and records the
+   deployment.
+2. **Pin it**: set `OPENVM_AVAIL_RECEIPT_VERIFIER` in `deploy/mainnet-inputs.json` to the printed
+   address in a reviewed commit. `deploy.ts` refuses chain id 1 while it is empty, and from then on
+   requires the pinned address to hold exactly that code.
+3. **Deploy the program** (`pnpm deploy:mainnet`). Before sending it cross-checks the Interfold and
+   its owner, the Inbox, Outbox and version against the Aztec registry's canonical rollup, both
+   receipt verifiers and image ids against `openvm-images.json` and each other (same Halo2 verifier
+   and VM commitment, different guests), both verifiers' code byte for byte, the protocol ciphertext
+   verifier the Interfold has for `fhe.rs:BFV` (it must check the compute receipt verifier and image
+   id: the program's `validate` refuses a round otherwise), the data-availability verifier, the
+   Avail bridge and VectorX against the reviewed pins, and the live `CRISPProgram` as a reference;
+   it prints the constructor arguments in force before the gas estimate. It only deploys: it never
+   registers, binds or renounces. Commit the `mainnet` entries of `deployed_contracts.json`.
+4. **Deploy `crisp_aztec` on Aztec mainnet** with the L1 address, then recompute its address from
+   the class id and constructor arguments
+   ([order and recomputing the address](../contracts/README.md#order-and-recomputing-the-address)):
+   `pnpm deploy:aztec-mainnet` in `extensions/aztec/e2e`.
+5. **Set the L2 address**, once and unchangeable (`CRISP_AZTEC_L2_ADDRESS=0x… pnpm wire:set-l2`).
+   Compare the address the command prints with the Aztec deploy output.
+6. **Write the DAO proposal** (`pnpm governance:register-calldata`, files in `governance-out/`): a
+   Safe Transaction Builder file for the proposer Safe, which calls the Aragon Admin plugin to
+   execute `Interfold.registerE3Program(program)`, plus a decoded summary with the raw
+   `to`/`value`/`data`. Give both to the Interfold foundation. It refuses a program without an L2
+   address or one whose immutables differ from the reviewed inputs.
+7. **Bind** once the DAO has executed it (`pnpm wire:bind`; it requires
+   `Interfold.e3Programs(program)`), then **renounce** ownership (`pnpm wire:renounce`; it requires
+   a bound Interfold and an L2 address, and nothing can be changed afterwards).
+8. **Verify the sources on Etherscan** (`ETHERSCAN_API_KEY=… pnpm verify:etherscan`): every contract
+   recorded for the network in `deployed_contracts.json` (the program and guest B's receipt
+   verifier); `VERIFY_CONTRACT=<record name>` picks one, `VERIFY_DRY_RUN=true` prints the plan. The
+   key is read from the environment and never printed.
+9. Continue with `CrispFpc`, the board, server and keeper, then
+   [After deploying](../contracts/README.md#after-deploying-testnet-and-mainnet).
+
+Before the first poll (not a step of ours): the mainnet VRF subscription of the Interfold holds
+about 1.5 ETH and each pending randomness draw reserves 1 ETH, so a second concurrent request
+reverts `InsufficientSubscriptionBalance` until the Interfold team tops the subscription up.
+
+`CRISP_OUTPUT_PIPELINE_BUDGET` is 86400 s (with the 10800 s finality window, 97200 s of the
+Interfold's 604800 s compute window). It is what `validate` reserves for the compute side after the
+input root is on L1: Avail bridge proofs of the last inputs (`AVAIL_PROOF_LEAD_SECONDS` 10800, the
+VectorX lag), the FHE sum and guest A's proof (`AVAIL_GATE_COMPUTE_MARGIN_SECONDS`, 7200 by
+default), guest B's proof on a separate prover, the held output waiting for its seal, and
+`publishCiphertextOutput`. A larger value refuses rounds only if the DAO shortens the compute window
+below it; a smaller one lets a round through with too little time for a queued prover and ends it as
+a requester-paid compute timeout. It is an immutable of the program: a change is a redeploy and a
+second DAO registration.
+
+`pnpm test:fork` runs steps 1 and 3 to 7 on an anvil fork of mainnet
+(`MAINNET_FORK_RPC_URL=<public mainnet RPC>`; optional `MAINNET_FORK_BLOCK` and `MAINNET_FORK_PORT`;
+any variable of `deploy/mainnet-inputs.json` overrides its value): the scripts run as they would on
+mainnet (`--network mainnetFork`), the proposer Safe is impersonated and sends the emitted
+transaction exactly as written, the state is read back and quoted, and a real proof of guest B for
+three inputs (`tests/fixtures/guest-avail-n3.json`) must verify on the deployed verifier while a
+tampered one must not. Nothing reaches the real chain. Rehearse after any change to these scripts
+and before the real deploy.
