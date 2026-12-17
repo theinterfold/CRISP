@@ -9,6 +9,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { type Contract, getAddress, type Provider } from 'ethers'
 import type { AztecBridge } from './networks'
+import { readOpenVmImages } from './openvm-images'
 
 /**
  * The reviewed mainnet deploy inputs, by the environment variable that carries each one into `deploy.ts`: the one place the
@@ -56,6 +57,7 @@ const crispProgramAbi = [
 ]
 const receiptVerifierAbi = [
   'function verifier() view returns (address)',
+  'function appExeCommit() view returns (bytes32)',
   'function appVmCommit() view returns (bytes32)',
   'function imageId() view returns (bytes32)',
 ]
@@ -143,6 +145,25 @@ export async function crossCheckMainnet(
     await computeReceipt.appVmCommit(),
   )
   expect('Availability image id is the one its receipt verifier accepts', avail.imageId, await availReceipt.imageId())
+  // `openvm-images.json` pins both guests and the Halo2 verifier: the receipt verifiers must be built from exactly those pins.
+  const images = readOpenVmImages()
+  expect(
+    'The compute receipt verifier wraps the Halo2 verifier of openvm-images.json',
+    await computeReceipt.verifier(),
+    images.halo2_verifier,
+  )
+  expect('The compute image id is the compute guest of openvm-images.json', input.imageId, images.guests.guest.image_id)
+  expect(
+    'The compute receipt verifier checks the compute guest of openvm-images.json',
+    await computeReceipt.appExeCommit(),
+    images.guests.guest.exe_commit,
+  )
+  expect('The availability image id is the availability guest of openvm-images.json', avail.imageId, images.guests['guest-avail'].image_id)
+  expect(
+    'The availability receipt verifier checks the availability guest of openvm-images.json',
+    await availReceipt.appExeCommit(),
+    images.guests['guest-avail'].exe_commit,
+  )
   if (same(avail.imageId, input.imageId) || same(avail.verifier, input.verifier)) failed.push('The availability guest is the compute guest')
   const da = newContract(MAINNET.dataAvailabilityVerifier, daVerifierAbi)
   expect('AVAIL_BRIDGE is the bridge of the data-availability verifier', avail.bridge, await da.bridge())

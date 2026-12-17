@@ -43,6 +43,14 @@ export function positionalConstructorArgs(inputs: readonly ParamType[], named: R
   return inputs.map((input) => (input.components ? positionalConstructorArgs(input.components, named) : named[bare(input.name)]))
 }
 
+/**
+ * The constructor arguments of a recorded deployment (its `constructorArgs` by name), in the order of the compiled constructor, as
+ * Etherscan verification needs them. Throws for an input the record has no value for (a record of an older constructor).
+ */
+export function recordedConstructorArgs(inputs: readonly ParamType[], recorded: Record<string, unknown>): unknown[] {
+  return positionalConstructorArgs(inputs, namedConstructorArgs(inputs, recorded))
+}
+
 /** What every program constructor takes, by the names of the getters: the one place the argument order of the tests and scripts lives. */
 export interface ProgramSettings {
   initialOwner: string

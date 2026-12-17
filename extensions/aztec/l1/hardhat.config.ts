@@ -68,6 +68,8 @@ const config: HardhatUserConfig = {
       timeout: 120000,
     },
   },
+  // Source verification (`pnpm verify:etherscan`); the key is read from the environment and only used there.
+  verify: { etherscan: { apiKey: process.env.ETHERSCAN_API_KEY?.trim() ?? '' } },
   paths: {
     artifacts: './artifacts',
     cache: './cache',

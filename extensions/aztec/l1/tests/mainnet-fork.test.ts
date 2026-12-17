@@ -6,12 +6,13 @@
 
 // Rehearses the mainnet L1 sequence on an anvil fork of Ethereum mainnet, through the real command-line scripts and with the
 // governance calldata sent exactly as emitted:
-//   deploy -> set-l2 -> DAO calldata (executed by the impersonated proposer Safe) -> bind -> renounce.
+//   deploy guest B's receipt verifier -> deploy the program -> set-l2 -> DAO calldata (executed by the impersonated proposer Safe
+//   through the Aragon Admin plugin) -> bind -> renounce -> read back the state, the quote and the real-proof checks.
 // Nothing reaches the real chain: anvil only reads state from the upstream RPC. Skipped unless MAINNET_FORK_RPC_URL is set:
 //   MAINNET_FORK_RPC_URL=https://ethereum-rpc.publicnode.com pnpm test:fork
-// Optional: MAINNET_FORK_BLOCK (pin the fork). The deploy inputs come from deploy/mainnet-inputs.json; an environment variable of
-// the same name overrides one (OPENVM_RECEIPT_VERIFIER and OPENVM_IMAGE_ID rehearse a new verifier that exists on the upstream
-// chain). Anvil listens on a free port, so another node on the machine is never touched or reused.
+// Optional: MAINNET_FORK_BLOCK (pin the fork), MAINNET_FORK_PORT (anvil's port; default a free one, and a port that is taken is an
+// error, so another node on the machine is never touched or reused). The deploy inputs come from deploy/mainnet-inputs.json; an
+// environment variable of the same name overrides one.
 
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -20,8 +21,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect } from 'chai'
-import { Contract, ContractFactory, JsonRpcProvider, Wallet, ZeroAddress, ZeroHash } from 'ethers'
+import { AbiCoder, Contract, JsonRpcProvider, sha256, Wallet, ZeroAddress, ZeroHash } from 'ethers'
 import { MAINNET_INPUTS } from '../deploy/mainnet'
+import { readOpenVmImages } from '../deploy/openvm-images'
 
 const upstream = process.env.MAINNET_FORK_RPC_URL
 
@@ -39,14 +41,41 @@ const programAbi = [
   'function interfold() view returns (address)',
   'function l2Program() view returns (bytes32)',
   'function allowMockDocuments() view returns (bool)',
+  'function openVmVerifier() view returns (address)',
+  'function imageId() view returns (bytes32)',
+  'function availReceiptVerifier() view returns (address)',
+  'function availImageId() view returns (bytes32)',
+  'function dataAvailabilityVerifier() view returns (address)',
+  'function outputPipelineBudget() view returns (uint256)',
+  'function remoteFinalityWindow() view returns (uint256)',
+  'function expectedParamsHash() view returns (bytes32)',
+]
+const receiptAbi = [
+  'function verify(bytes seal, bytes32 imageId, bytes32 journalDigest) view',
+  'function verifier() view returns (address)',
+  'function appExeCommit() view returns (bytes32)',
+  'function appVmCommit() view returns (bytes32)',
+  'function imageId() view returns (bytes32)',
+]
+// A real proof of guest B for three inputs, made with the pinned executable: see the file.
+const proofN3 = JSON.parse(readFileSync(new URL('./fixtures/guest-avail-n3.json', import.meta.url), 'utf8')) as {
+  appExeCommit: string
+  journal: string
+  proofData: string
+}
+const sealOf = (proofData: string) => AbiCoder.defaultAbiCoder().encode(['uint8', 'bytes'], [1, proofData])
+const interfoldQuoteAbi = [
+  'function getE3Quote((uint8 committeeSize, uint256[2] inputWindow, address e3Program, uint8 paramSet, bytes computeProviderParams, bytes customParams, address expectedFeeToken, bytes32 expectedCryptoConfigId, uint256 maxFee) params) view returns (uint256)',
+  'function getTimeoutConfig() view returns ((uint256 dkgWindow, uint256 computeWindow, uint256 decryptionWindow))',
+  'function feeToken() view returns (address)',
 ]
 
-/** A port nothing listens on right now. */
-function freePort(): Promise<number> {
+/** `wanted`, or a port nothing listens on right now: a taken `wanted` is an error, never a node to reuse. */
+function freePort(wanted = 0): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = createServer()
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => {
+    server.once('error', (error) => reject(new Error(`Port ${wanted} is not free: ${error.message}`)))
+    server.listen(wanted, '127.0.0.1', () => {
       const { port } = server.address() as { port: number }
       server.close(() => resolve(port))
     })
@@ -67,7 +96,7 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
   before(async function () {
     if (!upstream) this.skip()
     this.timeout(120_000)
-    const port = await freePort()
+    const port = await freePort(Number(process.env.MAINNET_FORK_PORT ?? 0))
     const forkUrl = `http://127.0.0.1:${port}`
     const args = ['--fork-url', upstream, '--port', String(port), '--chain-id', '1', '--silent']
     if (process.env.MAINNET_FORK_BLOCK) args.push('--fork-block-number', process.env.MAINNET_FORK_BLOCK)
@@ -89,35 +118,9 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     await provider.send('anvil_setBalance', [owner.address, '0x8AC7230489E80000'])
     outDir = mkdtempSync(path.join(tmpdir(), 'crisp-aztec-fork-'))
 
-    // The availability guest's receipt verifier is not deployed on mainnet yet: rehearse with one built from the live Halo2 verifier
-    // and VM commit and a stand-in executable commit, the shape the real one will have.
-    const live = new Contract(
-      MAINNET_ENV.OPENVM_RECEIPT_VERIFIER,
-      ['function verifier() view returns (address)', 'function appVmCommit() view returns (bytes32)'],
-      provider,
-    )
-    const artifact = JSON.parse(
-      readFileSync(
-        new URL(
-          '../artifacts/@interfold/contracts/contracts/verifiers/OpenVmReceiptVerifier.sol/OpenVmReceiptVerifier.json',
-          import.meta.url,
-        ),
-        'utf8',
-      ),
-    )
-    const availVerifier = await new ContractFactory(artifact.abi, artifact.bytecode, owner.connect(provider)).deploy(
-      await live.verifier(),
-      `0x${'00'.repeat(31)}01`,
-      await live.appVmCommit(),
-    )
-    await availVerifier.waitForDeployment()
-    const availAddress = await availVerifier.getAddress()
-
     env = {
       ...process.env,
       ...MAINNET_ENV,
-      OPENVM_AVAIL_RECEIPT_VERIFIER: availAddress,
-      OPENVM_AVAIL_IMAGE_ID: await new Contract(availAddress, ['function imageId() view returns (bytes32)'], provider).imageId(),
       PRIVATE_KEY: owner.privateKey,
       CRISP_INITIAL_OWNER: owner.address,
       LOCAL_FORK_URL: forkUrl,
@@ -149,6 +152,64 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     return { ok: result.status === 0, output }
   }
   const SEND = { CRISP_SEND: 'true', CRISP_CONFIRM_CHAIN_ID: '1' }
+
+  it("deploys the availability guest's receipt verifier from the pins, and only when told to send", async function () {
+    this.timeout(600_000)
+    const guest = readOpenVmImages().guests['guest-avail']
+    const nonce = await provider.getTransactionCount(owner.address)
+    const dry = run('deploy-receipt-verifier')
+    expect(dry.ok, dry.output).to.equal(true)
+    expect(dry.output).to.contain('Cross-checks passed')
+    expect(dry.output).to.contain('compiled runtime code (immutables zeroed) hashes like the live compute verifier')
+    expect(dry.output).to.contain('Dry run: nothing was sent')
+    expect(await provider.getTransactionCount(owner.address)).to.equal(nonce)
+    expect(run('deploy-receipt-verifier', { CRISP_SEND: 'true' }).output).to.contain('CRISP_CONFIRM_CHAIN_ID=1')
+
+    const sent = run('deploy-receipt-verifier', SEND)
+    expect(sent.ok, sent.output).to.equal(true)
+    const address = /OPENVM_AVAIL_RECEIPT_VERIFIER=(0x[0-9a-fA-F]{40})/.exec(sent.output)![1]
+    const deployed = new Contract(address, receiptAbi, provider)
+    expect(await deployed.imageId()).to.equal(guest.image_id)
+    expect(await deployed.appExeCommit()).to.equal(guest.exe_commit)
+    expect(await deployed.appVmCommit()).to.equal(guest.vm_commit)
+    expect(await deployed.verifier()).to.equal(readOpenVmImages().halo2_verifier)
+    env.OPENVM_AVAIL_RECEIPT_VERIFIER = address
+
+    // A rerun finds it, and an address that is not guest B's verifier (here the compute guest's) is refused.
+    expect(run('deploy-receipt-verifier').output).to.contain('Already deployed and correct')
+    const wrong = run('deploy-receipt-verifier', { OPENVM_AVAIL_RECEIPT_VERIFIER: MAINNET_ENV.OPENVM_RECEIPT_VERIFIER })
+    expect(wrong.ok).to.equal(false)
+    expect(wrong.output).to.contain("is not the availability guest's receipt verifier")
+  })
+
+  it('verifies a real proof of guest B for three inputs on the new verifier, and nothing tampered', async function () {
+    const guest = readOpenVmImages().guests['guest-avail']
+    expect(proofN3.appExeCommit).to.equal(guest.exe_commit)
+    const verifier = new Contract(env.OPENVM_AVAIL_RECEIPT_VERIFIER, receiptAbi, provider)
+    const digest = sha256(proofN3.journal)
+    const seal = sealOf(proofN3.proofData)
+    const reverts = async (call: Promise<unknown>) => {
+      let failed = false
+      try {
+        await call
+      } catch {
+        failed = true
+      }
+      expect(failed, 'the call should revert').to.equal(true)
+    }
+
+    await verifier.verify.staticCall(seal, guest.image_id, digest)
+    // One flipped bit in the middle of the proof, then the journal digest of another round, then the wrong identities.
+    const bytes = Buffer.from(proofN3.proofData.slice(2), 'hex')
+    bytes[bytes.length >> 1] ^= 1
+    await reverts(verifier.verify.staticCall(sealOf(`0x${bytes.toString('hex')}`), guest.image_id, digest))
+    await reverts(verifier.verify.staticCall(seal, guest.image_id, sha256(`${proofN3.journal}00`)))
+    await reverts(verifier.verify.staticCall(seal, readOpenVmImages().guests.guest.image_id, digest))
+    // The compute guest's live verifier cannot be made to accept guest B's proof, under either identity.
+    const compute = new Contract(MAINNET_ENV.OPENVM_RECEIPT_VERIFIER, receiptAbi, provider)
+    await reverts(compute.verify.staticCall(seal, guest.image_id, digest))
+    await reverts(compute.verify.staticCall(seal, MAINNET_ENV.OPENVM_IMAGE_ID, digest))
+  })
 
   it('deploys only when told to send, and refuses inputs that disagree with the chain or the program kind', async function () {
     this.timeout(600_000)
@@ -265,5 +326,47 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     expect(await done.owner()).to.equal(ZeroAddress)
     expect(await done.l2Program()).to.equal(DUMMY_L2)
     expect(await done.interfold()).to.equal(MAINNET_ENV.INTERFOLD_ADDRESS)
+
+    // Read the whole configuration back from the chain.
+    const images = readOpenVmImages()
+    const state = {
+      registered: await new Contract(MAINNET_ENV.INTERFOLD_ADDRESS, interfoldAbi, provider).e3Programs(program),
+      openVmVerifier: await done.openVmVerifier(),
+      imageId: await done.imageId(),
+      availReceiptVerifier: await done.availReceiptVerifier(),
+      availImageId: await done.availImageId(),
+      dataAvailabilityVerifier: await done.dataAvailabilityVerifier(),
+      expectedParamsHash: await done.expectedParamsHash(),
+    }
+    expect(state.registered).to.equal(true)
+    expect(state.openVmVerifier).to.equal(MAINNET_ENV.OPENVM_RECEIPT_VERIFIER)
+    expect(state.imageId).to.equal(images.guests.guest.image_id)
+    expect(state.availReceiptVerifier).to.equal(env.OPENVM_AVAIL_RECEIPT_VERIFIER)
+    expect(state.availImageId).to.equal(images.guests['guest-avail'].image_id)
+    expect(state.dataAvailabilityVerifier).to.equal(MAINNET_ENV.DATA_AVAILABILITY_VERIFIER)
+    expect(await done.outputPipelineBudget()).to.equal(BigInt(MAINNET_INPUTS.CRISP_OUTPUT_PIPELINE_BUDGET))
+    console.log(`\nProgram ${program}: ${JSON.stringify(state)}`)
+
+    // The compute window the Interfold grants covers finality plus the pipeline budget, so `validate` accepts a round of this program,
+    // and the Interfold quotes one (a request itself would need the fee token and a committee: not rehearsed).
+    const interfold = new Contract(MAINNET_ENV.INTERFOLD_ADDRESS, interfoldQuoteAbi, provider)
+    const { computeWindow } = await interfold.getTimeoutConfig()
+    expect(computeWindow).to.be.gte(
+      BigInt(MAINNET_INPUTS.CRISP_REMOTE_FINALITY_WINDOW) + BigInt(MAINNET_INPUTS.CRISP_OUTPUT_PIPELINE_BUDGET),
+    )
+    const now = (await provider.getBlock('latest'))!.timestamp
+    const quote = await interfold.getE3Quote({
+      committeeSize: 2,
+      inputWindow: [now + 25_800 + 3600, now + 25_800 + 3600 + 4 * 3600],
+      e3Program: program,
+      paramSet: Number(MAINNET_INPUTS.CRISP_E3_PARAM_SET),
+      computeProviderParams: '0x',
+      customParams: '0x',
+      expectedFeeToken: await interfold.feeToken(),
+      expectedCryptoConfigId: '0x41d2f2a41bfb17dfb292332d8283b3a9238f9fa8fdc4eecf87de4d777f95c891',
+      maxFee: 10n ** 30n,
+    })
+    console.log(`getE3Quote (Small, param set 3, 4 h window): ${quote} (${Number(quote / 10n ** 16n) / 100} USDS)`)
+    expect(quote > 0n).to.equal(true)
   })
 })

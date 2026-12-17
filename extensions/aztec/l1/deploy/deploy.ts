@@ -128,7 +128,8 @@ async function availabilityInputs(ethers: any, chain: string, mainnet: boolean, 
  *   is on L1. Default: 0 on localhost, 3600 on Sepolia.
  * - `OPENVM_AVAIL_RECEIPT_VERIFIER`, `OPENVM_AVAIL_IMAGE_ID` (must equal that verifier's `imageId()`; required on mainnet, optional elsewhere), `AVAIL_BRIDGE`,
  *   `AVAIL_VECTORX`: the availability guest's receipt verifier and the Avail bridge and VectorX a round's cover is checked against
- *   (`CRISPRemoteProgram.verify`). Required on Sepolia and mainnet, where the first two are not pinned in `mainnet-inputs.json` yet, so mainnet refuses; the localhost default deploys stand-ins
+ *   (`CRISPRemoteProgram.verify`). Required on Sepolia and mainnet; on mainnet the receipt verifier is the one `pnpm deploy:avail-verifier` deployed,
+ *   pinned in `mainnet-inputs.json` (mainnet refuses while that value is empty). the localhost default deploys stand-ins
  *   (`StrictOpenVmReceiptVerifier`, `MockVectorx`, `MockAvailBridge`), which accept only the receipt a test configured, so a
  *   localhost round with inputs needs a proof tail that its server does not produce yet.
  * - `CRISP_ALLOW_MOCK_DOCUMENTS` (`zkpassport` only): whether rounds may accept ZKPassport mock documents. Default: true on
@@ -350,6 +351,7 @@ export async function deploy(): Promise<void> {
     await program.waitForDeployment()
     programAddress = await program.getAddress()
     const receipt = await program.deploymentTransaction()!.wait()
+    console.log(`${contractName} deployed in ${receipt!.hash} (block ${receipt!.blockNumber}, ${receipt!.gasUsed} gas)`)
     if (chain !== 'mainnetFork') {
       storeDeployment(chain, contractName, {
         address: programAddress,
