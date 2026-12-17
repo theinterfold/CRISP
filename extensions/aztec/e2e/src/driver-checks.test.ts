@@ -9,7 +9,9 @@ import { test } from 'node:test'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import {
   SIGNER_CHECK_MAX_AGE_DAYS,
+  cachedVkHashes,
   completeSignatureText,
+  newlyModifiedFiles,
   reviewedValue,
   sameNumber,
   signerCheckEvidence,
@@ -94,4 +96,33 @@ test('completeSignatureText: only a finished 64 or 65 byte hex counts', () => {
   assert.equal(completeSignatureText(`${rs}1`), undefined)
   assert.equal(completeSignatureText(`${rs}1b1b`), undefined)
   assert.equal(completeSignatureText(`${rs.slice(0, 126)}zz`), undefined)
+})
+
+test('cachedVkHashes: only the exact key (sources, preset, compilers) reuses a derivation', () => {
+  const key = { digest: 'd1', preset: 'secure-8192', bb: 'bb 6.0.0', nargo: 'nargo 1.0.0-rc.3' }
+  const hashes = { encryption: `0x${'a'.repeat(64)}`, crisp: `0x${'b'.repeat(64)}` }
+  const text = JSON.stringify({ key, hashes, derivedAt: '2026-12-17T00:00:00Z' })
+  assert.deepEqual(cachedVkHashes(text, key), { ...hashes, derivedAt: '2026-12-17T00:00:00Z' })
+  assert.equal(cachedVkHashes(text, { ...key, digest: 'd2' }), undefined)
+  assert.equal(cachedVkHashes(text, { ...key, preset: 'insecure-64' }), undefined)
+  assert.equal(cachedVkHashes(text, { ...key, bb: 'bb 6.0.1' }), undefined)
+  assert.equal(cachedVkHashes(text, { ...key, nargo: 'nargo 2' }), undefined)
+  assert.equal(cachedVkHashes(undefined, key), undefined)
+  assert.equal(cachedVkHashes('not json', key), undefined)
+  assert.equal(cachedVkHashes(JSON.stringify({ key, hashes: { encryption: '0x1', crisp: hashes.crisp } }), key), undefined)
+  // Unknown compilers never match: there is nothing to say the same tools made it.
+  const unknown = { ...key, bb: 'unavailable' }
+  assert.equal(cachedVkHashes(JSON.stringify({ key: unknown, hashes }), unknown), undefined)
+})
+
+test('newlyModifiedFiles: what the derivation changed, not what was already dirty or untracked', () => {
+  const before = ' M extensions/aztec/e2e/src/a.ts\n?? scratch.txt\n'
+  const after =
+    ' M extensions/aztec/e2e/src/a.ts\n M circuits/lib/src/preset.nr\n M packages/crisp-contracts/contracts/verifiers/CRISPVerifier.sol\n?? other.txt\n D gone.nr\n'
+  assert.deepEqual(newlyModifiedFiles(before, after), [
+    'circuits/lib/src/preset.nr',
+    'packages/crisp-contracts/contracts/verifiers/CRISPVerifier.sol',
+    'gone.nr',
+  ])
+  assert.deepEqual(newlyModifiedFiles(after, after), [])
 })
