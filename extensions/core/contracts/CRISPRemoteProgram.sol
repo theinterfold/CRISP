@@ -15,6 +15,7 @@ import { E3 } from "@interfold/contracts/contracts/interfaces/IE3.sol";
 import { OpenVmComputeProof } from "@interfold/contracts/contracts/lib/OpenVmComputeProof.sol";
 import { IDataAvailabilityVerifier, IE3ProgramDataAvailability } from "@interfold/contracts/contracts/interfaces/IDataAvailabilityVerifier.sol";
 import { CRISPRemoteMessages } from "./CRISPRemoteMessages.sol";
+import { AvailCover } from "./AvailCover.sol";
 
 interface IInterfoldProgramRegistry {
   function e3Programs(IE3Program e3Program) external view returns (bool);
@@ -22,6 +23,26 @@ interface IInterfoldProgramRegistry {
 
 interface IInterfoldRegistryView {
   function ciphernodeRegistry() external view returns (ICiphernodeRegistry);
+}
+
+/// @notice The part of Avail's VectorX contract `verify` reads.
+interface IVectorxCommitments {
+  function dataRootCommitments(bytes32 rangeHash) external view returns (bytes32);
+}
+
+/// @notice The part of Avail's bridge contract that names the VectorX it trusts.
+interface IAvailBridgeVectorx {
+  function vectorx() external view returns (address);
+}
+
+/// @notice The availability guest's receipt verifier and identity, and the Avail bridge and VectorX a cover is checked against.
+/// @dev One constructor input (the legacy code generator cannot decode the constructors of the programs with these as four more
+/// inputs); the fields are named like the public getters of {CRISPRemoteProgram}, which the deploy tooling reads by name.
+struct AvailConfig {
+  IOpenVmReceiptVerifier availReceiptVerifier;
+  bytes32 availImageId;
+  IAvailBridgeVectorx availBridge;
+  IVectorxCommitments vectorx;
 }
 
 /// @notice The BFV parameter blob Interfold passes to `validate` as `e3ProgramParams`.
@@ -42,7 +63,8 @@ struct BfvParameters {
 /// - when the L2 closes the round it reports the root of the input tree back, and the adapter delivers it to
 ///   {_acceptInputRoot} after authenticating it through the L2's own bridge;
 /// - `verify` checks the OpenVM compute proof against that delivered root, exactly as `CRISPProgram.verify` does
-///   against its on-chain tree.
+///   against its on-chain tree, and, when the round has inputs, a second OpenVM receipt (the availability guest) proving
+///   that every leaf of that tree has its ciphertext hash under a VectorX data-root commitment ({AvailCover}).
 ///
 /// The tree the L2 builds MUST be byte-identical to `CRISPProgram`'s input tree, because the compute side (OpenVM
 /// guest, program server) is shared; see `extensions/README.md`. This contract has no input tree and takes no
@@ -101,6 +123,15 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   /// requires `computeWindow >= remoteFinalityWindow + outputPipelineBudget`, so a round that only just clears finality
   /// is refused instead of ending as a requester-paid compute timeout.
   uint256 public immutable outputPipelineBudget;
+  /// @notice Receipt verifier for the availability guest. A different verifier and image than the compute guest's, so a
+  /// compute receipt never satisfies the availability check or the reverse.
+  IOpenVmReceiptVerifier public immutable availReceiptVerifier;
+  /// @notice The receipt identity `availReceiptVerifier` accepts.
+  bytes32 public immutable availImageId;
+  /// @notice The Avail bridge and the VectorX it must keep pointing at; the pair the pinned data-availability verifier uses.
+  IAvailBridgeVectorx public immutable availBridge;
+  /// @notice VectorX, the source of the data-root commitments a cover is checked against.
+  IVectorxCommitments public immutable vectorx;
 
   mapping(uint256 e3Id => Round) internal rounds;
 
@@ -115,6 +146,22 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   error ProgramNotRegistered();
   error OpenVmVerifierAddressZero();
   error InvalidImageId();
+  error AvailReceiptVerifierAddressZero();
+  /// @notice The availability image id is not the one its receipt verifier accepts.
+  error AvailImageIdMismatch();
+  /// @notice The availability guest reuses the compute guest's image id or receipt verifier.
+  error AvailGuestNotDistinct();
+  error InvalidAvailBridge();
+  /// @notice VectorX has no code, or is not the one the bridge points at.
+  error InvalidVectorX();
+  /// @notice The cover names no range or more than {AvailCover.MAX_RANGES}.
+  error TooManyRanges(uint256 count);
+  /// @notice Commitments must be non-zero and strictly ascending, which also rules out duplicates.
+  error RangesNotAscending();
+  /// @notice VectorX holds another commitment for `rangeHash` (zero when it holds none).
+  error RangeNotCommitted(bytes32 rangeHash, bytes32 commitment);
+  /// @notice The bridge no longer points at the pinned VectorX.
+  error BridgeVectorXChanged();
   error InvalidDataAvailabilityVerifier();
   error InvalidMinVotingDuration(uint256 minVotingDuration);
   /// @notice The compute window leaves no budget for the remote chain to finalize the round's input root.
@@ -157,6 +204,9 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   /// @param _minVotingDuration 0 or {MIN_VOTING_DURATION}-or-more seconds; see {minVotingDuration}.
   /// @param _remoteFinalityWindow Seconds; see {remoteFinalityWindow}.
   /// @param _outputPipelineBudget Seconds; see {outputPipelineBudget}.
+  /// @param _avail The availability guest and Avail contracts: `availReceiptVerifier` (its `imageId()` must be `availImageId`),
+  /// `availImageId` (refused when it, or its verifier, is the compute guest's), `availBridge` (its `vectorx()` must be
+  /// `vectorx`) and `vectorx` (where the cover's data-root commitments are read from).
   constructor(
     address _initialOwner,
     IOpenVmReceiptVerifier _openVmVerifier,
@@ -164,11 +214,19 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
     IDataAvailabilityVerifier _dataAvailabilityVerifier,
     uint256 _minVotingDuration,
     uint256 _remoteFinalityWindow,
-    uint256 _outputPipelineBudget
+    uint256 _outputPipelineBudget,
+    AvailConfig memory _avail
   ) Ownable(_initialOwner) {
     if (address(_openVmVerifier) == address(0)) revert OpenVmVerifierAddressZero();
     if (_imageId != _openVmVerifier.imageId()) revert InvalidImageId();
     if (address(_dataAvailabilityVerifier).code.length == 0) revert InvalidDataAvailabilityVerifier();
+    if (address(_avail.availReceiptVerifier) == address(0)) revert AvailReceiptVerifierAddressZero();
+    if (_avail.availImageId != _avail.availReceiptVerifier.imageId()) revert AvailImageIdMismatch();
+    if (_avail.availImageId == _imageId || address(_avail.availReceiptVerifier) == address(_openVmVerifier)) {
+      revert AvailGuestNotDistinct();
+    }
+    if (address(_avail.availBridge).code.length == 0) revert InvalidAvailBridge();
+    if (address(_avail.vectorx).code.length == 0 || _avail.availBridge.vectorx() != address(_avail.vectorx)) revert InvalidVectorX();
     if (_minVotingDuration != 0 && _minVotingDuration < MIN_VOTING_DURATION) revert InvalidMinVotingDuration(_minVotingDuration);
     // Zero switches the timing checks off, which is for local networks only.
     if (block.chainid == 1 && (_minVotingDuration == 0 || _remoteFinalityWindow == 0 || _outputPipelineBudget == 0)) {
@@ -181,6 +239,10 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
     minVotingDuration = _minVotingDuration;
     remoteFinalityWindow = _remoteFinalityWindow;
     outputPipelineBudget = _outputPipelineBudget;
+    availReceiptVerifier = _avail.availReceiptVerifier;
+    availImageId = _avail.availImageId;
+    availBridge = _avail.availBridge;
+    vectorx = _avail.vectorx;
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -347,7 +409,46 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
     );
 
     openVmVerifier.verify(computeProof.seal, imageId, sha256(journal));
+
+    // A round without inputs has nothing to cover.
+    if (round.numInputs != 0) _verifyCover(e3Id, round, proof);
     return true;
+  }
+
+  /// @notice Check the availability cover that follows the compute tuple in `proof`.
+  /// @dev Every journal field comes from chain state or the supplied ranges, never from the proof: the receipt is
+  /// valid only for this chain, this program, this round, this root and count, and exactly these commitments. The ranges are
+  /// `(rangeHash, commitment)` pairs, strictly ascending by commitment; `rangeHash` is only the key VectorX is asked
+  /// with, and `commitment` is what the guest used.
+  function _verifyCover(uint256 e3Id, Round storage round, bytes memory proof) internal view {
+    // Reverts `CoverMissing` for a proof that ends after the compute tuple, `NonCanonicalProof` for another layout.
+    (bytes memory sealB, AvailCover.Range[] memory ranges) = AvailCover.decode(proof);
+    uint256 count = ranges.length;
+    if (count == 0 || count > AvailCover.MAX_RANGES) revert TooManyRanges(count);
+    if (availBridge.vectorx() != address(vectorx)) revert BridgeVectorXChanged();
+
+    bytes memory packed = new bytes(32 * count);
+    bytes32 previous;
+    for (uint256 i = 0; i < count; ++i) {
+      bytes32 commitment = ranges[i].commitment;
+      if (commitment == bytes32(0) || commitment <= previous) revert RangesNotAscending();
+      if (vectorx.dataRootCommitments(ranges[i].rangeHash) != commitment) revert RangeNotCommitted(ranges[i].rangeHash, commitment);
+      previous = commitment;
+      assembly ("memory-safe") {
+        mstore(add(packed, shl(5, add(i, 1))), commitment)
+      }
+    }
+
+    bytes memory journal = AvailCover.journal(
+      block.chainid,
+      address(this),
+      e3Id,
+      round.numInputs,
+      round.inputRoot,
+      keccak256(packed),
+      count
+    );
+    availReceiptVerifier.verify(sealB, availImageId, sha256(journal));
   }
 
   /// @notice Verify availability of an aggregate ciphertext for Interfold.

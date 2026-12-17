@@ -12,8 +12,9 @@ import { IOpenVmReceiptVerifier } from "@interfold/contracts/contracts/interface
 import { IDataAvailabilityVerifier } from "@interfold/contracts/contracts/interfaces/IDataAvailabilityVerifier.sol";
 import { E3 } from "@interfold/contracts/contracts/interfaces/IE3.sol";
 import { CRISPRemoteMessages } from "@crisp-e3/extension-core/contracts/CRISPRemoteMessages.sol";
+import { AvailConfig } from "@crisp-e3/extension-core/contracts/CRISPRemoteProgram.sol";
 import { CRISPAztecTransport } from "./CRISPAztecTransport.sol";
-import { IAztecInbox, IAztecOutbox } from "./interfaces/IAztecMessageBridge.sol";
+import { AztecBridgeConfig } from "./interfaces/IAztecMessageBridge.sol";
 
 /// @title CRISPAztecVotesProgram
 /// @notice Token-weighted CRISP E3 program whose ballots are cast on Aztec (`crisp_aztec_votes`).
@@ -62,9 +63,8 @@ contract CRISPAztecVotesProgram is CRISPAztecTransport {
     uint256 _minVotingDuration,
     uint256 _remoteFinalityWindow,
     uint256 _outputPipelineBudget,
-    IAztecInbox _inbox,
-    IAztecOutbox _outbox,
-    uint256 _rollupVersion
+    AvailConfig memory _avail,
+    AztecBridgeConfig memory _aztec
   )
     CRISPAztecTransport(
       _initialOwner,
@@ -74,9 +74,8 @@ contract CRISPAztecVotesProgram is CRISPAztecTransport {
       _minVotingDuration,
       _remoteFinalityWindow,
       _outputPipelineBudget,
-      _inbox,
-      _outbox,
-      _rollupVersion
+      _avail,
+      _aztec
     )
   {}
 

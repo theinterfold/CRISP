@@ -5,7 +5,7 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
 import { connect } from './context'
-import { namedConstructorArgs } from './constructor-args'
+import { namedConstructorArgs, positionalConstructorArgs } from './constructor-args'
 import { assertReviewedInputs, crossCheckMainnet } from './mainnet'
 import { type AztecBridge, localAztecBridge, readCrispDeployment, readDeployment, SEPOLIA_AZTEC, storeDeployment } from './networks'
 import { DRY_RUN_HINT, isMainnetRules, sendEnabled } from './safety'
@@ -23,6 +23,8 @@ const SEPOLIA_REMOTE_FINALITY_WINDOW = 10_800n
  * attestation, `publishCiphertextOutput`. `validate` requires `computeWindow >= finality window + this`.
  */
 const SEPOLIA_OUTPUT_PIPELINE_BUDGET = 3_600n
+/** The identity of the stand-in availability receipt verifier a local network gets (it checks nothing a real one would not). */
+const LOCAL_AVAIL_IMAGE_ID = '0x' + Buffer.from('CRISP_AVAIL_COVER_LOCAL').toString('hex').padEnd(64, '0')
 /** `BfvProtocol` param set indices of Interfold: insecure-64 is the dev preset, secure-8192 the production one. */
 const INSECURE_64_PARAM_SET = 4
 const SECURE_8192_PARAM_SET = 3
@@ -33,6 +35,13 @@ const interfoldAbi = [
   'function getCiphertextVerifier(bytes32) view returns (address)',
   'function paramSetRegistry(uint8) view returns (bytes)',
 ]
+
+interface AvailabilityInputs {
+  verifier: string
+  imageId: string
+  bridge: string
+  vectorx: string
+}
 
 /** The first of `names` the CRISP deploy recorded for `chain` that has code on this chain. */
 async function recordedContract(ethers: any, chain: string, names: string[], what: string): Promise<string> {
@@ -57,6 +66,56 @@ function required(name: string): string {
 }
 
 /**
+ * The availability guest's receipt verifier (with its image id), the Avail bridge and VectorX. Mainnet and Sepolia take them from
+ * the environment only (a stand-in must never be picked by omission); a local network deploys stand-ins when they are unset.
+ */
+async function availabilityInputs(ethers: any, chain: string, mainnet: boolean, deployer: unknown): Promise<AvailabilityInputs> {
+  const given = (name: string): string | undefined => {
+    const value = process.env[name]
+    if (value) return ethers.getAddress(value)
+    if (chain !== 'localhost') throw new Error(`${name} is required on ${chain}`)
+    return undefined
+  }
+  let verifier = given('OPENVM_AVAIL_RECEIPT_VERIFIER')
+  let bridge = given('AVAIL_BRIDGE')
+  let vectorx = given('AVAIL_VECTORX')
+  if (!verifier && !bridge && !vectorx) {
+    // Recorded like the program, so that a rerun (the L2 address is set in a second run) reuses them instead of
+    // deploying new ones the recorded program was not built with.
+    const standIn = async (name: string, args: unknown[] = []): Promise<string> => {
+      const recorded = readDeployment(chain, name)
+      if (recorded && (await ethers.provider.getCode(recorded.address)) !== '0x') return recorded.address
+      const contract = await ethers.deployContract(name, args, deployer)
+      await contract.waitForDeployment()
+      const address: string = await contract.getAddress()
+      const receipt = await contract.deploymentTransaction().wait()
+      storeDeployment(chain, name, { address, blockNumber: receipt.blockNumber })
+      return address
+    }
+    verifier = await standIn('StrictOpenVmReceiptVerifier', [LOCAL_AVAIL_IMAGE_ID])
+    vectorx = await standIn('MockVectorx')
+    bridge = await standIn('MockAvailBridge', [vectorx])
+  } else if (!verifier || !bridge || !vectorx) {
+    throw new Error('Set all of OPENVM_AVAIL_RECEIPT_VERIFIER, AVAIL_BRIDGE and AVAIL_VECTORX, or none (localhost deploys stand-ins)')
+  }
+  if (mainnet) {
+    for (const [what, address] of [
+      ['availability receipt verifier', verifier],
+      ['Avail bridge', bridge],
+      ['VectorX', vectorx],
+    ]) {
+      if ((await ethers.provider.getCode(address)) === '0x') throw new Error(`The ${what} ${address} has no code on mainnet`)
+    }
+  }
+  const imageId: string = await new ethers.Contract(verifier, ['function imageId() view returns (bytes32)'], deployer).imageId()
+  const pinned = mainnet ? required('OPENVM_AVAIL_IMAGE_ID') : process.env.OPENVM_AVAIL_IMAGE_ID
+  if (pinned && pinned.toLowerCase() !== imageId.toLowerCase()) {
+    throw new Error(`The availability verifier accepts image id ${imageId}, not OPENVM_AVAIL_IMAGE_ID ${pinned}`)
+  }
+  return { verifier, imageId, bridge, vectorx }
+}
+
+/**
  * Deploys `CRISPAztecProgram` (or, with `CRISP_AZTEC_KIND=votes`, `CRISPAztecVotesProgram`) next to an existing Interfold + CRISP stack and registers it with Interfold.
  *
  * Environment (all optional unless stated; `mainnet` is stricter, see below):
@@ -67,6 +126,11 @@ function required(name: string): string {
  *   (`validate` reverts below it); 0 disables the check. Default: 0 on localhost, 10800 on Sepolia.
  * - `CRISP_OUTPUT_PIPELINE_BUDGET`: seconds the compute window must cover on top of that, for the compute side after the root
  *   is on L1. Default: 0 on localhost, 3600 on Sepolia.
+ * - `OPENVM_AVAIL_RECEIPT_VERIFIER`, `OPENVM_AVAIL_IMAGE_ID` (must equal that verifier's `imageId()`; required on mainnet, optional elsewhere), `AVAIL_BRIDGE`,
+ *   `AVAIL_VECTORX`: the availability guest's receipt verifier and the Avail bridge and VectorX a round's cover is checked against
+ *   (`CRISPRemoteProgram.verify`). Required on Sepolia and mainnet, where the first two are not pinned in `mainnet-inputs.json` yet, so mainnet refuses; the localhost default deploys stand-ins
+ *   (`StrictOpenVmReceiptVerifier`, `MockVectorx`, `MockAvailBridge`), which accept only the receipt a test configured, so a
+ *   localhost round with inputs needs a proof tail that its server does not produce yet.
  * - `CRISP_ALLOW_MOCK_DOCUMENTS` (`zkpassport` only): whether rounds may accept ZKPassport mock documents. Default: true on
  *   localhost and Sepolia. The contract refuses true on mainnet.
  * - `CRISP_E3_PARAM_SET` (`zkpassport` only): the Interfold param set the program serves (default 4, insecure-64; secure-8192
@@ -162,6 +226,7 @@ export async function deploy(): Promise<void> {
   if (mainnet && (remoteFinalityWindow === 0n || outputPipelineBudget === 0n)) {
     throw new Error('CRISP_REMOTE_FINALITY_WINDOW and CRISP_OUTPUT_PIPELINE_BUDGET must be non-zero on mainnet')
   }
+  const avail = await availabilityInputs(ethers, chain, mainnet, deployer)
   const initialOwner = mainnet
     ? ethers.getAddress(required('CRISP_INITIAL_OWNER'))
     : process.env.CRISP_INITIAL_OWNER
@@ -181,7 +246,7 @@ export async function deploy(): Promise<void> {
     const { passed, info } = await crossCheckMainnet(
       ethers.provider,
       (address, abi) => new ethers.Contract(address, abi, ethers.provider),
-      { interfold: interfoldAddress, verifier, imageId, dataAvailability, bridge },
+      { interfold: interfoldAddress, verifier, imageId, dataAvailability, bridge, avail },
     )
     console.log(`Mainnet cross-checks passed:\n  ${passed.join('\n  ')}\nFor reference:\n  ${info.join('\n  ')}`)
   }
@@ -216,6 +281,10 @@ export async function deploy(): Promise<void> {
     minVotingDuration,
     remoteFinalityWindow,
     outputPipelineBudget,
+    availReceiptVerifier: avail.verifier,
+    availImageId: avail.imageId,
+    availBridge: avail.bridge,
+    vectorx: avail.vectorx,
     inbox: bridge.inbox,
     outbox: bridge.outbox,
     rollupVersion: bridge.rollupVersion,
@@ -267,7 +336,7 @@ export async function deploy(): Promise<void> {
       )
     }
   } else {
-    const args = Object.values(constructorArgs)
+    const args = positionalConstructorArgs(factory.interface.deploy.inputs, constructorArgs)
     if (mainnet) {
       const shown = Object.entries(constructorArgs).map(([name, value]) => `${name}: ${value}`)
       console.log(`Constructor arguments:\n  ${shown.join('\n  ')}`)

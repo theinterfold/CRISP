@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { network } from 'hardhat'
 import type { HardhatEthers } from '@nomicfoundation/hardhat-ethers/types'
+import { type ProgramSettings, programArgs } from '../deploy/constructor-args'
 
 const connection = await network.connect()
 export const ethers: HardhatEthers = connection.ethers
@@ -94,10 +95,25 @@ export interface Fixture {
   outbox: any
   interfold: any
   receiptVerifier: any
+  /** The availability guest's receipt verifier, VectorX and bridge (`StrictOpenVmReceiptVerifier`, `MockVectorx`, `MockAvailBridge`). */
+  availVerifier: any
+  vectorx: any
+  availBridge: any
   dataAvailability: any
   /** Plays the Aztec rollup: the only account the real Outbox lets insert epoch roots. */
   rollup: any
   l2Program: string
+}
+
+/** The image id the availability test verifier accepts; any value but the compute verifier's. */
+export const AVAIL_IMAGE_ID = ethers.id('CRISP_AVAIL_COVER_TEST_RECEIPT')
+
+/** Deploy the availability guest's receipt verifier, VectorX and bridge stand-ins (on `eth`'s network). */
+export async function deployAvailMocks(eth: HardhatEthers = ethers) {
+  const availVerifier = await eth.deployContract('StrictOpenVmReceiptVerifier', [AVAIL_IMAGE_ID])
+  const vectorx = await eth.deployContract('MockVectorx')
+  const availBridge = await eth.deployContract('MockAvailBridge', [await vectorx.getAddress()])
+  return { availVerifier, vectorx, availBridge }
 }
 
 export const L2_PROGRAM = '0x1c0a1f5b3a8bd1a8f6bd3d7e0c7d5c0bd1d6d9c3d6a3b6e4f3a2b1c0d9e8f7a6'
@@ -130,27 +146,47 @@ export async function deployFixture(
 
   const receiptVerifier = await ethers.deployContract('MockOpenVmReceiptVerifier')
   const dataAvailability = await ethers.deployContract('MockDataAvailabilityVerifier')
+  const { availVerifier, vectorx, availBridge } = await deployAvailMocks()
   const interfold = await ethers.deployContract('MockInterfold')
-  const program = await ethers.deployContract(contract, [
-    await owner.getAddress(),
-    await receiptVerifier.getAddress(),
-    await receiptVerifier.imageId(),
-    await dataAvailability.getAddress(),
+  const settings: ProgramSettings = {
+    initialOwner: await owner.getAddress(),
+    openVmVerifier: await receiptVerifier.getAddress(),
+    imageId: await receiptVerifier.imageId(),
+    dataAvailabilityVerifier: await dataAvailability.getAddress(),
     minVotingDuration,
     remoteFinalityWindow,
     outputPipelineBudget,
-    await inbox.getAddress(),
-    await outbox.getAddress(),
-    ROLLUP_VERSION,
-    // The ZKPassport program also pins the parameter set Interfold passes and gates mock documents.
-    ...(contract === 'CRISPAztecProgram' ? [allowMockDocuments, MOCK_PARAMS_HASH] : []),
-  ])
+    availReceiptVerifier: await availVerifier.getAddress(),
+    availImageId: await availVerifier.imageId(),
+    availBridge: await availBridge.getAddress(),
+    vectorx: await vectorx.getAddress(),
+    inbox: await inbox.getAddress(),
+    outbox: await outbox.getAddress(),
+    rollupVersion: ROLLUP_VERSION,
+  }
+  // The ZKPassport program also pins the parameter set Interfold passes and gates mock documents.
+  const program = await ethers.deployContract(
+    contract,
+    programArgs(settings, contract === 'CRISPAztecProgram' ? { allowMockDocuments, expectedParamsHash: MOCK_PARAMS_HASH } : undefined),
+  )
 
   await (await interfold.registerE3Program(await program.getAddress())).wait()
   if (bind) await (await program.bindInterfold(await interfold.getAddress())).wait()
   if (setL2Program) await (await program.setL2Program(L2_PROGRAM)).wait()
 
-  return { program, inbox, outbox, interfold, receiptVerifier, dataAvailability, rollup, l2Program: L2_PROGRAM }
+  return {
+    program,
+    inbox,
+    outbox,
+    interfold,
+    receiptVerifier,
+    availVerifier,
+    vectorx,
+    availBridge,
+    dataAvailability,
+    rollup,
+    l2Program: L2_PROGRAM,
+  }
 }
 
 export interface CustomParamsInput {

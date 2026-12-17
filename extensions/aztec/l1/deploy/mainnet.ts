@@ -54,7 +54,14 @@ const crispProgramAbi = [
   'function dataAvailabilityVerifier() view returns (address)',
   'function interfold() view returns (address)',
 ]
-const receiptVerifierAbi = ['function verifier() view returns (address)']
+const receiptVerifierAbi = [
+  'function verifier() view returns (address)',
+  'function appVmCommit() view returns (bytes32)',
+  'function imageId() view returns (bytes32)',
+]
+const daVerifierAbi = ['function bridge() view returns (address)', 'function vectorx() view returns (address)']
+const availBridgeAbi = ['function vectorx() view returns (address)']
+const vectorxAbi = ['function frozen() view returns (bool)']
 const registeredAbi = ['function e3Programs(address) view returns (bool)']
 
 export interface MainnetInputs {
@@ -64,6 +71,8 @@ export interface MainnetInputs {
   imageId: string
   dataAvailability: string
   bridge: AztecBridge
+  /** The availability guest's receipt verifier and image id, and the Avail bridge and VectorX a cover is checked against. */
+  avail: { verifier: string; imageId: string; bridge: string; vectorx: string }
 }
 
 const same = (a: unknown, b: unknown) => String(a).toLowerCase() === String(b).toLowerCase()
@@ -118,6 +127,27 @@ export async function crossCheckMainnet(
     await newContract(MAINNET.interfold, registeredAbi).e3Programs(MAINNET.crispProgram),
     true,
   )
+  // The availability guest shares the Halo2 verifier and the VM commit with the compute guest (the identical `openvm.toml`), and
+  // differs in the image; the bridge and VectorX are the ones the pinned data-availability verifier reads.
+  const { avail } = input
+  const availReceipt = newContract(avail.verifier, receiptVerifierAbi)
+  const computeReceipt = newContract(input.verifier, receiptVerifierAbi)
+  expect(
+    "Availability receipt verifier wraps the compute receipt verifier's Halo2 verifier",
+    await availReceipt.verifier(),
+    await computeReceipt.verifier(),
+  )
+  expect(
+    "Availability receipt verifier has the compute receipt verifier's VM commit",
+    await availReceipt.appVmCommit(),
+    await computeReceipt.appVmCommit(),
+  )
+  expect('Availability image id is the one its receipt verifier accepts', avail.imageId, await availReceipt.imageId())
+  if (same(avail.imageId, input.imageId) || same(avail.verifier, input.verifier)) failed.push('The availability guest is the compute guest')
+  const da = newContract(MAINNET.dataAvailabilityVerifier, daVerifierAbi)
+  expect('AVAIL_BRIDGE is the bridge of the data-availability verifier', avail.bridge, await da.bridge())
+  expect('AVAIL_VECTORX is the VectorX of the data-availability verifier', avail.vectorx, await da.vectorx())
+  expect('The Avail bridge points at AVAIL_VECTORX', await newContract(avail.bridge, availBridgeAbi).vectorx(), avail.vectorx)
   const liveImageId: string = await crisp.imageId()
   const liveDa: string = await crisp.dataAvailabilityVerifier()
   info.push(
@@ -133,6 +163,8 @@ export async function crossCheckMainnet(
     if ((await provider.getCode(address)) === '0x') failed.push(`${what} ${address} has no code`)
   }
   if (failed.length > 0) throw new Error(`Mainnet cross-checks failed:\n  ${failed.join('\n  ')}`)
+  // Read only once VectorX is the pinned one: an address that is not VectorX would revert here and hide the failed checks.
+  info.push(`VectorX frozen: ${await newContract(input.avail.vectorx, vectorxAbi).frozen()}`)
   return { passed, info }
 }
 
@@ -144,6 +176,10 @@ const CONSTRUCTOR_INPUT_ENV: Record<string, string> = {
   minVotingDuration: 'MIN_VOTING_DURATION',
   remoteFinalityWindow: 'CRISP_REMOTE_FINALITY_WINDOW',
   outputPipelineBudget: 'CRISP_OUTPUT_PIPELINE_BUDGET',
+  availReceiptVerifier: 'OPENVM_AVAIL_RECEIPT_VERIFIER',
+  availImageId: 'OPENVM_AVAIL_IMAGE_ID',
+  availBridge: 'AVAIL_BRIDGE',
+  vectorx: 'AVAIL_VECTORX',
   inbox: 'AZTEC_INBOX',
   outbox: 'AZTEC_OUTBOX',
   rollupVersion: 'AZTEC_ROLLUP_VERSION',
@@ -156,6 +192,13 @@ export function overriddenInputs(env: Record<string, string | undefined>, review
     .map(([name, value]) => `${name}=${env[name] ?? '<unset>'} (reviewed: ${value})`)
 }
 
+/** The pins of `mainnet-inputs.json` that are still empty: values that exist once the availability guest's image is built. */
+export function unpinnedInputs(reviewed: Record<string, string> = MAINNET_INPUTS): string[] {
+  return Object.entries(reviewed)
+    .filter(([, value]) => value === '')
+    .map(([name]) => name)
+}
+
 /**
  * On `mainnet` the environment may only carry the reviewed values: a change of a verifier, image id or timing is a reviewed
  * change of `mainnet-inputs.json`, not an environment variable that nothing else would show. On `mainnetFork` an override is
@@ -165,8 +208,14 @@ export function assertReviewedInputs(
   chain: string,
   env: Record<string, string | undefined>,
   log: (line: string) => void = console.log,
+  reviewed: Record<string, string> = MAINNET_INPUTS,
 ): void {
-  const overridden = overriddenInputs(env)
+  // The availability guest's verifier and image id are required but not pinned yet: mainnet refuses until a reviewed change sets them.
+  const unpinned = unpinnedInputs(reviewed)
+  if (chain === 'mainnet' && unpinned.length > 0) {
+    throw new Error(`deploy/mainnet-inputs.json has no reviewed value for ${unpinned.join(', ')} yet; pin them in a reviewed commit first`)
+  }
+  const overridden = overriddenInputs(env, reviewed)
   if (overridden.length === 0) return
   if (chain === 'mainnet') {
     throw new Error(
@@ -176,15 +225,19 @@ export function assertReviewedInputs(
   log(`Overriding reviewed inputs (fork rehearsal only):\n  ${overridden.join('\n  ')}`)
 }
 
-/** Compares a deployed program's immutables (constructor input name -> on-chain value) with the reviewed inputs. */
-export function compareWithReviewed(onChain: Record<string, unknown>): { matches: string[]; mismatches: string[] } {
+/** Compares a deployed program's immutables (constructor input name -> on-chain value) with the reviewed inputs; an unpinned input is a mismatch. */
+export function compareWithReviewed(
+  onChain: Record<string, unknown>,
+  reviewed: Record<string, string> = MAINNET_INPUTS,
+): { matches: string[]; mismatches: string[] } {
   const matches: string[] = []
   const mismatches: string[] = []
   for (const [input, envName] of Object.entries(CONSTRUCTOR_INPUT_ENV)) {
     if (!(input in onChain)) {
-      mismatches.push(`${input}: not read from the program (reviewed ${envName}: ${MAINNET_INPUTS[envName]})`)
-    } else if (same(onChain[input], MAINNET_INPUTS[envName])) matches.push(input)
-    else mismatches.push(`${input}: ${onChain[input]}, reviewed ${envName}: ${MAINNET_INPUTS[envName]}`)
+      mismatches.push(`${input}: not read from the program (reviewed ${envName}: ${reviewed[envName]})`)
+    } else if (reviewed[envName] === '') mismatches.push(`${input}: ${onChain[input]}, ${envName} is not pinned yet`)
+    else if (same(onChain[input], reviewed[envName])) matches.push(input)
+    else mismatches.push(`${input}: ${onChain[input]}, reviewed ${envName}: ${reviewed[envName]}`)
   }
   return { matches, mismatches }
 }

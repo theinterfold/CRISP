@@ -8,10 +8,11 @@ pragma solidity >=0.8.27;
 import { Strings } from "@openzeppelin/contracts/utils/Strings.sol";
 import { IOpenVmReceiptVerifier } from "@interfold/contracts/contracts/interfaces/IOpenVmReceiptVerifier.sol";
 import { IDataAvailabilityVerifier } from "@interfold/contracts/contracts/interfaces/IDataAvailabilityVerifier.sol";
+import { AvailConfig } from "@crisp-e3/extension-core/contracts/CRISPRemoteProgram.sol";
 import { CRISPAztecTransport } from "./CRISPAztecTransport.sol";
 import { CRISPRemoteMessages } from "@crisp-e3/extension-core/contracts/CRISPRemoteMessages.sol";
 import { E3 } from "@interfold/contracts/contracts/interfaces/IE3.sol";
-import { IAztecInbox, IAztecOutbox } from "./interfaces/IAztecMessageBridge.sol";
+import { AztecBridgeConfig } from "./interfaces/IAztecMessageBridge.sol";
 
 /// @title CRISPAztecProgram
 /// @notice CRISP E3 program whose ballots are cast on Aztec (see `extensions/aztec/contracts`).
@@ -72,9 +73,7 @@ contract CRISPAztecProgram is CRISPAztecTransport {
     uint256 nationalityCommitment
   );
 
-  /// @param _inbox Aztec Inbox of the target rollup.
-  /// @param _outbox Aztec Outbox of the target rollup.
-  /// @param _rollupVersion Rollup version; refused unless both bridge contracts report it.
+  /// @param _aztec `inbox` and `outbox` of the target rollup and its `rollupVersion`; refused unless both bridge contracts report it.
   /// @param _allowMockDocuments See {allowMockDocuments}; must be false on Ethereum mainnet.
   /// @param _expectedParamsHash See {expectedParamsHash}; non-zero.
   /// @dev Remaining parameters: see {CRISPRemoteProgram}.
@@ -86,23 +85,23 @@ contract CRISPAztecProgram is CRISPAztecTransport {
     uint256 _minVotingDuration,
     uint256 _remoteFinalityWindow,
     uint256 _outputPipelineBudget,
-    IAztecInbox _inbox,
-    IAztecOutbox _outbox,
-    uint256 _rollupVersion,
+    AvailConfig memory _avail,
+    AztecBridgeConfig memory _aztec,
     bool _allowMockDocuments,
     bytes32 _expectedParamsHash
-  ) CRISPAztecTransport(
-    _initialOwner,
-    _openVmVerifier,
-    _imageId,
-    _dataAvailabilityVerifier,
-    _minVotingDuration,
-    _remoteFinalityWindow,
-    _outputPipelineBudget,
-    _inbox,
-    _outbox,
-    _rollupVersion
-  ) {
+  )
+    CRISPAztecTransport(
+      _initialOwner,
+      _openVmVerifier,
+      _imageId,
+      _dataAvailabilityVerifier,
+      _minVotingDuration,
+      _remoteFinalityWindow,
+      _outputPipelineBudget,
+      _avail,
+      _aztec
+    )
+  {
     if (_allowMockDocuments && block.chainid == 1) revert MockDocumentsOnMainnet();
     if (_expectedParamsHash == bytes32(0)) revert InvalidExpectedParamsHash();
 
@@ -129,14 +128,7 @@ contract CRISPAztecProgram is CRISPAztecTransport {
     CRISPRemoteMessages.RoundConfig memory config = _roundConfig(e3Id, e3, params, plaintextModulus);
     censusLimitOf[e3Id] = config.censusLimit;
 
-    emit RoundRules(
-      e3Id,
-      params.minAge,
-      params.allowMockDocuments,
-      params.nationalityMode,
-      params.countries,
-      params.nationalityCommitment
-    );
+    emit RoundRules(e3Id, params.minAge, params.allowMockDocuments, params.nationalityMode, params.countries, params.nationalityCommitment);
 
     return (CRISPRemoteMessages.round(config), config.numOptions, MAX_INPUTS_PER_ROUND);
   }

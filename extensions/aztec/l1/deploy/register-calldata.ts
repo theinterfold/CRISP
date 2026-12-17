@@ -9,6 +9,7 @@ import path from 'node:path'
 import { getAddress } from 'ethers'
 import { connect, programAddress } from './context'
 import { buildRegisterProgramProposal } from './governance'
+import { constructorInputNames } from './constructor-args'
 import { compareWithReviewed, MAINNET, MAINNET_INPUTS } from './mainnet'
 import { isMainnetRules } from './safety'
 
@@ -70,8 +71,7 @@ async function main() {
   // Every immutable the program was constructed with (each has a getter named like its constructor input), so a new one cannot be left out.
   const programFacts = [`address: ${program}`, `owner: ${await programContract.owner()}`, `l2Program: ${l2Program}`]
   const onChain: Record<string, unknown> = {}
-  for (const input of programContract.interface.deploy.inputs) {
-    const name = input.name.replace(/^_/, '')
+  for (const name of constructorInputNames(programContract.interface.deploy.inputs)) {
     if (name === 'initialOwner') continue
     onChain[name] = await programContract.getFunction(name)()
     programFacts.push(`${name}: ${onChain[name]}`)
