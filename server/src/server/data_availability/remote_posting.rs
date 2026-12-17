@@ -41,10 +41,14 @@ const MAX_UNPROVEN_PAGES: usize = 64;
 /// does not hold the signers while the others wait.
 const BATCHES_PER_ROUND_PASS: usize = 4;
 /// A failed post waits `POST_RETRY_BASE_SECONDS * 2^(attempts - 1)`, at most `POST_RETRY_MAX_SECONDS`.
+/// This is the whole policy for a failure before the extrinsic was submitted (an unreachable
+/// endpoint, a refusal, an unfunded signer): it costs no fee, so it never reaches the cap.
 const POST_RETRY_BASE_SECONDS: u64 = 30;
 const POST_RETRY_MAX_SECONDS: u64 = 1_800;
-/// From this many failed attempts a post is retried only every `POST_CAPPED_RETRY_SECONDS`, with an
-/// error alert on every pass: each attempt can cost an Avail fee whether or not it succeeds.
+/// From this many attempts that may have been paid (a failure at or after the submission, or a
+/// process that stopped during the call) a post is retried only every `POST_CAPPED_RETRY_SECONDS`,
+/// and once after each process start, with an error alert on every pass: each of those attempts can
+/// cost an Avail fee whether or not it succeeds.
 const POST_ATTEMPT_CAP: u32 = 8;
 const POST_CAPPED_RETRY_SECONDS: u64 = 6 * 3_600;
 /// How long a recovery read from Avail may take.
@@ -86,8 +90,13 @@ enum PostState {
     /// Recorded before the broadcast. A record that stays here across a restart may or may not
     /// have been paid for: the call can have reached Avail before the process stopped.
     Intent {
+        /// Every attempt, for the backoff.
         attempts: u32,
-        /// Wall-clock seconds of the last attempt.
+        /// The attempts that may have cost a fee: counted when the call starts, and taken back when
+        /// it fails before the submission. A process that stops during the call leaves it counted.
+        #[serde(default)]
+        paid_attempts: u32,
+        /// Wall-clock seconds of the end of the last attempt (its start, until it ends).
         #[serde(default)]
         last_attempt: u64,
     },
@@ -111,6 +120,10 @@ struct PostRecord {
     /// Wall-clock seconds of the last change of `state`.
     #[serde(default)]
     updated_at: u64,
+    /// The bridge gave no proof for `PROOF_GIVE_UP_SECONDS`: the post is not asked again, also
+    /// after a restart.
+    #[serde(default)]
+    gave_up: bool,
 }
 
 impl PostRecord {
@@ -139,12 +152,20 @@ fn decode_leaf(bytes: &[u8]) -> anyhow::Result<LeafRecord> {
 
 /// How long to wait after `attempts` failed attempts before the next one.
 fn retry_delay_seconds(attempts: u32) -> u64 {
-    if attempts >= POST_ATTEMPT_CAP {
-        return POST_CAPPED_RETRY_SECONDS;
-    }
     POST_RETRY_BASE_SECONDS
         .saturating_mul(1u64 << attempts.saturating_sub(1).min(20))
         .min(POST_RETRY_MAX_SECONDS)
+}
+
+/// Whether a failed `publish` may have cost a fee: it failed at or after the submission, in the
+/// finality wait or the check of the finalized block. A failure to connect, to submit or to sign
+/// costs nothing. The publisher reports the stage only in its error text (`e3-data-availability`'s
+/// `AvailPublisher`: "while waiting for Avail finality", "expired before finalization", "while
+/// checking the finalized Avail transaction", "failed in finalized block"), so a stage it does not
+/// name counts as before the submission.
+fn may_have_been_paid(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_lowercase();
+    text.contains("finaliz") || text.contains("finality")
 }
 
 /// When the compute gate gives up waiting for posts.
@@ -191,6 +212,9 @@ pub(super) struct RemotePosting {
     /// record, so the scan of newer blocks starts there.
     proven_scan: Mutex<HashMap<U256, String>>,
     released: Mutex<HashSet<U256>>,
+    /// Capped posts already tried since this process started: each gets one attempt per start, so a
+    /// restart after the operator fixed the cause is a remedy.
+    capped_tried: Mutex<HashSet<[u8; 32]>>,
     polled: Mutex<HashMap<[u8; 32], Instant>>,
 }
 
@@ -210,6 +234,7 @@ impl RemotePosting {
             tracked: Mutex::default(),
             proven_scan: Mutex::default(),
             released: Mutex::default(),
+            capped_tried: Mutex::default(),
             polled: Mutex::default(),
         };
         posting.rebuild_awaiting_proof()?;
@@ -254,7 +279,7 @@ impl RemotePosting {
         self.posts
             .insert(record.content_hash, serde_json::to_vec(record)?)?;
         match record.state {
-            PostState::Posted { .. } => {
+            PostState::Posted { .. } if !record.gave_up => {
                 self.awaiting_proof
                     .insert(record.content_hash, record.e3_id.as_bytes())?;
             }
@@ -268,12 +293,39 @@ impl RemotePosting {
         Ok(())
     }
 
+    /// Note the end of a failed attempt: the backoff counts from here, not from the start of the
+    /// call, which a finality wait can outlast. A failure before the submission cost nothing, so it
+    /// is not counted toward the cap.
+    fn stamp_failure(&self, hash: &[u8; 32], may_have_been_paid: bool) {
+        let result = self.post(hash).and_then(|held| {
+            let Some(mut record) = held else {
+                return Ok(());
+            };
+            if let PostState::Intent {
+                paid_attempts,
+                last_attempt,
+                ..
+            } = &mut record.state
+            {
+                *last_attempt = wall_clock_seconds();
+                if !may_have_been_paid {
+                    *paid_attempts = paid_attempts.saturating_sub(1);
+                }
+                self.save_post(&record)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            warn!("Could not record a failed Avail post: {error:#}");
+        }
+    }
+
     /// Index the posts without a proof. Run at startup, so that the index covers whatever an older
     /// process left, whatever it was doing when it stopped.
     fn rebuild_awaiting_proof(&self) -> anyhow::Result<()> {
         for entry in self.posts.iter() {
             let record = PostRecord::decode(&entry?.1)?;
-            if matches!(record.state, PostState::Posted { .. }) {
+            if matches!(record.state, PostState::Posted { .. }) && !record.gave_up {
                 self.awaiting_proof
                     .insert(record.content_hash, record.e3_id.as_bytes())?;
             }
@@ -294,6 +346,12 @@ impl AvailabilityService {
         if let Some(remote) = self.remote_posting() {
             lock(&remote.tracked).insert(e3_id, input_deadline);
         }
+    }
+
+    /// Whether this instance posts inputs to Avail (a remote program on a backend that is Avail).
+    pub fn posts_inputs_to_avail(&self) -> bool {
+        self.remote_posting()
+            .is_some_and(|posting| posting.posts_to_avail())
     }
 
     pub fn is_remote_round_tracked(&self, e3_id: U256) -> bool {
@@ -359,17 +417,17 @@ impl AvailabilityService {
             return Ok(0);
         };
         let mut added = 0;
-        for (index, (ciphertext, _)) in snapshot.ciphertexts.iter().enumerate() {
-            let key = leaf_key(e3_id, index as u64);
+        for (position, (ciphertext, index)) in snapshot.ciphertexts.iter().enumerate() {
+            let key = leaf_key(e3_id, *index);
             if remote.leaves.contains_key(key)? {
                 continue;
             }
             let record = LeafRecord {
                 schema_version: LEAF_SCHEMA_VERSION,
                 ct_hash: keccak256(ciphertext).0,
-                commitment: snapshot.commitments[index],
-                slot: snapshot.slots[index],
-                parent_index_plus_one: snapshot.parents[index],
+                commitment: snapshot.commitments[position],
+                slot: snapshot.slots[position],
+                parent_index_plus_one: snapshot.parents[position],
             };
             remote.leaves.insert(key, serde_json::to_vec(&record)?)?;
             added += 1;
@@ -452,32 +510,33 @@ impl AvailabilityService {
         let now = wall_clock_seconds();
         let budget = remote.publishers.len() * BATCHES_PER_ROUND_PASS;
         let mut work = Vec::new();
+        let mut capped = 0usize;
         for (hash, proven) in self.accepted_hashes(&remote, source, e3_id).await? {
             if work.len() == budget {
                 break;
             }
-            let attempts = match remote.post(&hash.0)? {
-                None => 0,
+            let (attempts, paid_attempts) = match remote.post(&hash.0)? {
+                None => (0, 0),
                 Some(PostRecord {
                     state:
                         PostState::Intent {
                             attempts,
+                            paid_attempts,
                             last_attempt,
                         },
                     ..
                 }) => {
-                    if attempts >= POST_ATTEMPT_CAP {
-                        error!(
-                            "[e3_id={e3_id}] Posting input ciphertext {hash} to Avail failed {attempts} \
-                             times; retrying only every {} hours. Check the Avail endpoint, the signer \
-                             balances and AVAIL_APP_ID; the round cannot compute until it is posted",
-                            POST_CAPPED_RETRY_SECONDS / 3_600
-                        );
-                    }
-                    if now < last_attempt.saturating_add(retry_delay_seconds(attempts)) {
+                    if paid_attempts >= POST_ATTEMPT_CAP {
+                        capped += 1;
+                        // One attempt per process start, then one every few hours.
+                        let tried = lock(&remote.capped_tried).contains(&hash.0);
+                        if tried && now < last_attempt.saturating_add(POST_CAPPED_RETRY_SECONDS) {
+                            continue;
+                        }
+                    } else if now < last_attempt.saturating_add(retry_delay_seconds(attempts)) {
                         continue;
                     }
-                    attempts
+                    (attempts, paid_attempts)
                 }
                 Some(_) => continue,
             };
@@ -491,14 +550,23 @@ impl AvailabilityService {
             if proven {
                 self.keep_remote_object(e3_id, hash)?;
             }
-            work.push((hash, attempts));
+            work.push((hash, attempts, paid_attempts));
+        }
+        if capped > 0 {
+            error!(
+                "[e3_id={e3_id}] {capped} accepted input(s) failed to post to Avail {POST_ATTEMPT_CAP} \
+                 times after the submission; each is retried once per process start and every {} \
+                 hours. Check the Avail endpoint, the signer balances and AVAIL_APP_ID; the round \
+                 cannot compute until they are posted",
+                POST_CAPPED_RETRY_SECONDS / 3_600
+            );
         }
 
         let mut posted = 0;
         let mut failure: Option<anyhow::Error> = None;
         for batch in work.chunks(remote.publishers.len()) {
             let mut tasks = JoinSet::new();
-            for (signer, (hash, attempts)) in batch.iter().enumerate() {
+            for (signer, (hash, attempts, paid_attempts)) in batch.iter().enumerate() {
                 let prepared = (|| {
                     // Recorded before the broadcast, so a restart that finds an intent knows the
                     // call may have been made.
@@ -508,10 +576,15 @@ impl AvailabilityService {
                         e3_id: e3_id.to_string(),
                         state: PostState::Intent {
                             attempts: attempts + 1,
+                            paid_attempts: paid_attempts + 1,
                             last_attempt: now,
                         },
                         updated_at: now,
+                        gave_up: false,
                     })?;
+                    if *paid_attempts >= POST_ATTEMPT_CAP {
+                        lock(&remote.capped_tried).insert(hash.0);
+                    }
                     self.remote_object(e3_id, *hash)?
                         .ok_or_else(|| anyhow::anyhow!("the staged object disappeared"))
                 })();
@@ -559,12 +632,18 @@ impl AvailabilityService {
                             }
                         }
                     }
-                    Ok(_) => warn!(
-                        "[e3_id={e3_id}] Avail returned another content hash for {hash}; will retry"
-                    ),
-                    Err(error) => warn!(
-                        "[e3_id={e3_id}] Could not post {hash} to Avail: {error:#}; will retry"
-                    ),
+                    Ok(_) => {
+                        warn!("[e3_id={e3_id}] Avail returned another content hash for {hash}; will retry");
+                        remote.stamp_failure(&hash.0, true);
+                    }
+                    Err(error) => {
+                        let paid = may_have_been_paid(&error);
+                        warn!(
+                            "[e3_id={e3_id}] Could not post {hash} to Avail{}: {error:#}; will retry",
+                            if paid { " after the submission" } else { "" }
+                        );
+                        remote.stamp_failure(&hash.0, paid);
+                    }
                 }
             }
             if failure.is_some() {
@@ -611,7 +690,9 @@ impl AvailabilityService {
                     hex::encode(hash),
                     PROOF_GIVE_UP_SECONDS / 86_400
                 );
-                remote.awaiting_proof.remove(hash)?;
+                let mut record = record;
+                record.gave_up = true;
+                remote.save_post(&record)?;
                 continue;
             }
             if lock(&remote.polled)
@@ -692,6 +773,9 @@ impl AvailabilityService {
         if unposted == 0 {
             return GateState::Open;
         }
+        if lock(&posting.released).contains(&e3_id) {
+            return GateState::Released;
+        }
         let needed = posting
             .gate
             .proof_lead_seconds
@@ -722,6 +806,16 @@ impl AvailabilityService {
         content_hash: B256,
     ) -> anyhow::Result<bool> {
         if self.has_remote_object(e3_id, content_hash)? {
+            return Ok(false);
+        }
+        // Without a recorded post of this server there is nothing to recover from.
+        let posted = self
+            .remote_posting()
+            .map(|posting| posting.post(&content_hash.0))
+            .transpose()?
+            .flatten()
+            .is_some_and(|post| post.is_posted());
+        if !posted {
             return Ok(false);
         }
         let bytes = tokio::time::timeout(RECOVERY_TIMEOUT, self.read_back_input(content_hash))
@@ -827,6 +921,9 @@ pub(super) mod tests {
         pub(in crate::server::data_availability) paid: Mutex<Vec<[u8; 32]>>,
         bodies: Mutex<HashMap<Coordinates, Vec<u8>>>,
         pub(in crate::server::data_availability) fail_next: AtomicUsize,
+        /// Fail as the real publisher does when the finality wait times out: after the submission.
+        pub(in crate::server::data_availability) fail_after_submission:
+            std::sync::atomic::AtomicBool,
         pub(in crate::server::data_availability) proofs_ready: Mutex<bool>,
     }
 
@@ -849,7 +946,10 @@ pub(super) mod tests {
                 }
             };
             if failing {
-                anyhow::bail!("Avail is down");
+                if self.fail_after_submission.load(Ordering::SeqCst) {
+                    anyhow::bail!("timed out while waiting for Avail finality");
+                }
+                anyhow::bail!("timed out while connecting to Avail");
             }
             let hash = keccak256(bytes).0;
             let mut paid = lock(&self.paid);
@@ -874,7 +974,7 @@ pub(super) mod tests {
                     block_number: publication.block_number,
                     leaf_index: 0,
                 },
-                // The fake verifier of the finalizer tests accepts a proof that is the content hash.
+                // A proof that is the content hash, for the tests that read it back.
                 abi_proof: publication.content_hash.to_vec(),
             })
         }
@@ -981,17 +1081,10 @@ pub(super) mod tests {
             .post(&keccak256(bytes_of(index)).0)
             .unwrap()
             .unwrap();
-        let PostState::Intent {
-            attempts,
-            last_attempt: _,
-        } = record.state
-        else {
+        let PostState::Intent { last_attempt, .. } = &mut record.state else {
             panic!("not an intent");
         };
-        record.state = PostState::Intent {
-            attempts,
-            last_attempt: wall_clock_seconds().saturating_sub(seconds),
-        };
+        *last_attempt = wall_clock_seconds().saturating_sub(seconds);
         posting.save_post(&record).unwrap();
     }
 
@@ -1199,13 +1292,25 @@ pub(super) mod tests {
         assert_eq!(service.poll_proofs().await.unwrap(), 4);
     }
 
-    /// A failed post waits before the next attempt, so an Avail outage does not repay every input on
-    /// every pass; at the cap it waits for hours.
+    fn intent_of(service: &AvailabilityService, index: u64) -> (u32, u32) {
+        match post_of(service, index) {
+            Some(PostState::Intent {
+                attempts,
+                paid_attempts,
+                ..
+            }) => (attempts, paid_attempts),
+            other => panic!("not an intent: {other:?}"),
+        }
+    }
+
+    /// A failed post waits before the next attempt, so an outage does not repay every input on every
+    /// pass. Failures before the submission cost nothing: they back off to half an hour and never
+    /// park the post.
     #[tokio::test]
-    async fn a_failed_post_backs_off_and_is_capped() {
+    async fn a_failure_before_the_submission_backs_off_but_never_caps() {
         let db = temporary_db();
         let avail = Arc::new(FakeAvail::default());
-        avail.fail_next.store(100, Ordering::SeqCst);
+        avail.fail_next.store(1_000, Ordering::SeqCst);
         let service = posting_service(&db, &[&avail]);
         record(&service, 1);
         stage(&service, 0);
@@ -1216,32 +1321,142 @@ pub(super) mod tests {
         service.post_round(E3, &source).await.unwrap();
         assert_eq!(
             avail.fail_next.load(Ordering::SeqCst),
-            99,
+            999,
             "one attempt, not three"
         );
+        assert_eq!(intent_of(&service, 0), (1, 0));
 
-        // Past the delay it tries again, and the attempts count.
-        set_intent_age(&service, 0, 3_600);
+        // Far past the cap in attempts, the delay is still at most half an hour.
+        for _ in 0..POST_ATTEMPT_CAP + 4 {
+            set_intent_age(&service, 0, POST_RETRY_MAX_SECONDS + 1);
+            service.post_round(E3, &source).await.unwrap();
+        }
+        let (attempts, paid) = intent_of(&service, 0);
+        assert_eq!(attempts, POST_ATTEMPT_CAP + 5);
+        assert_eq!(paid, 0);
+
+        // The outage ends: the next due attempt posts it.
+        avail.fail_next.store(0, Ordering::SeqCst);
+        set_intent_age(&service, 0, POST_RETRY_MAX_SECONDS + 1);
         service.post_round(E3, &source).await.unwrap();
         assert!(matches!(
             post_of(&service, 0),
-            Some(PostState::Intent { attempts: 2, .. })
+            Some(PostState::Posted { .. })
         ));
+    }
 
-        // At the cap the delay is hours, not minutes.
-        let posting = service.remote_posting().unwrap();
-        let mut record = posting.post(&keccak256(bytes_of(0)).0).unwrap().unwrap();
-        record.state = PostState::Intent {
-            attempts: POST_ATTEMPT_CAP,
-            last_attempt: wall_clock_seconds().saturating_sub(3_600),
-        };
-        posting.save_post(&record).unwrap();
-        let before = avail.fail_next.load(Ordering::SeqCst);
+    /// Failures at or after the submission may have cost a fee. At the cap the post waits hours, and
+    /// each process start gives it one attempt: a restart after the cause was fixed is a remedy.
+    #[tokio::test]
+    async fn failures_after_the_submission_cap_and_a_restart_retries_once() {
+        let db = temporary_db();
+        let avail = Arc::new(FakeAvail::default());
+        avail.fail_after_submission.store(true, Ordering::SeqCst);
+        avail.fail_next.store(1_000, Ordering::SeqCst);
+        let service = posting_service(&db, &[&avail]);
+        record(&service, 1);
+        stage(&service, 0);
+        let source = source(1, &[]);
+
         service.post_round(E3, &source).await.unwrap();
-        assert_eq!(avail.fail_next.load(Ordering::SeqCst), before);
-        set_intent_age(&service, 0, POST_CAPPED_RETRY_SECONDS + 1);
+        for _ in 1..POST_ATTEMPT_CAP {
+            set_intent_age(&service, 0, POST_RETRY_MAX_SECONDS + 1);
+            service.post_round(E3, &source).await.unwrap();
+        }
+        assert_eq!(intent_of(&service, 0).1, POST_ATTEMPT_CAP);
+
+        // Capped: this process still gets one attempt at once, and then waits hours.
+        let before = avail.fail_next.load(Ordering::SeqCst);
+        set_intent_age(&service, 0, 60);
         service.post_round(E3, &source).await.unwrap();
         assert_eq!(avail.fail_next.load(Ordering::SeqCst), before - 1);
+        set_intent_age(&service, 0, 3_600);
+        service.post_round(E3, &source).await.unwrap();
+        assert_eq!(avail.fail_next.load(Ordering::SeqCst), before - 1, "parked");
+        set_intent_age(&service, 0, POST_CAPPED_RETRY_SECONDS + 1);
+        service.post_round(E3, &source).await.unwrap();
+        assert_eq!(avail.fail_next.load(Ordering::SeqCst), before - 2);
+
+        // A restart gives it one attempt at once, with the cause fixed here.
+        let restarted = posting_service(&db, &[&avail]);
+        avail.fail_next.store(0, Ordering::SeqCst);
+        restarted.post_round(E3, &source).await.unwrap();
+        assert!(matches!(
+            post_of(&restarted, 0),
+            Some(PostState::Posted { .. })
+        ));
+    }
+
+    /// The stage of a failure is read from the publisher's error text.
+    #[test]
+    fn only_failures_at_or_after_the_submission_may_have_been_paid() {
+        for text in [
+            "timed out while waiting for Avail finality",
+            "Avail transaction expired before finalization",
+            "timed out while checking the finalized Avail transaction",
+            "Avail submit_data transaction failed in finalized block",
+        ] {
+            assert!(may_have_been_paid(&anyhow::anyhow!(text)), "{text}");
+        }
+        for text in [
+            "timed out while connecting to Avail",
+            "timed out while submitting data to Avail",
+            "RPC error: insufficient balance",
+        ] {
+            assert!(!may_have_been_paid(&anyhow::anyhow!(text)), "{text}");
+        }
+    }
+
+    /// Every post that could not get its bridge proof for two weeks is not asked again, also after a
+    /// restart.
+    #[tokio::test]
+    async fn a_post_without_a_proof_for_two_weeks_is_given_up_for_good() {
+        let db = temporary_db();
+        let avail = Arc::new(FakeAvail::default());
+        let service = posting_service(&db, &[&avail]);
+        record(&service, 1);
+        stage(&service, 0);
+        service.post_round(E3, &source(1, &[])).await.unwrap();
+        let posting = service.remote_posting().unwrap();
+        let mut post = posting.post(&keccak256(bytes_of(0)).0).unwrap().unwrap();
+        post.updated_at = wall_clock_seconds() - PROOF_GIVE_UP_SECONDS - 1;
+        posting.save_post(&post).unwrap();
+        *lock(&avail.proofs_ready) = true;
+
+        assert_eq!(service.poll_proofs().await.unwrap(), 0);
+        let restarted = posting_service(&db, &[&avail]);
+        assert_eq!(restarted.remote_posting().unwrap().awaiting_proof.len(), 0);
+        assert_eq!(restarted.poll_proofs().await.unwrap(), 0);
+    }
+
+    /// A round whose gate was released raises no further lateness alert.
+    #[test]
+    fn a_released_gate_stays_released_without_new_alerts() {
+        let db = temporary_db();
+        let mut service = test_service_on(&db, 1 << 20, default_relay());
+        service.remote_posting = Some(Arc::new(
+            RemotePosting::new(&db, Vec::new(), None)
+                .unwrap()
+                .with_gate(GatePolicy {
+                    release_at_deadline: true,
+                    margin_seconds: 0,
+                    proof_lead_seconds: 100,
+                }),
+        ));
+        assert_eq!(service.assess_gate(E3, 1, 50), GateState::Released);
+        assert_eq!(service.assess_gate(E3, 1, 40), GateState::Released);
+    }
+
+    /// Recovery has nothing to do for an input this server never posted.
+    #[tokio::test]
+    async fn recovery_is_silent_for_an_input_without_a_post() {
+        let db = temporary_db();
+        let avail = Arc::new(FakeAvail::default());
+        let service = posting_service(&db, &[&avail]);
+        assert!(!service
+            .recover_staged_input(E3, keccak256(bytes_of(9)))
+            .await
+            .unwrap());
     }
 
     /// Without the ingest's position the scan of newer blocks does not start: it would read the

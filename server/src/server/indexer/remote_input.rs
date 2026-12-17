@@ -503,7 +503,8 @@ impl RemoteInputSource for RecordingSource<'_> {
                 .map_err(report)?;
         }
         // Every proven log before this position is a leaf record now.
-        if let Some(scanned_to) = &page.scanned_to {
+        // An empty page scanned nothing new, so the position it resumed from still holds.
+        if let Some(scanned_to) = page.scanned_to.as_deref().or(after) {
             self.availability.note_proven_scan(e3_id, scanned_to);
         }
         Ok(page)
@@ -539,8 +540,12 @@ async fn backfill_leaves<S: DataStore>(
     store: SharedStore<S>,
     availability: &AvailabilityService,
 ) -> eyre::Result<()> {
+    // Only a backend that posts has a gate to feed: read nothing for the others.
+    if !availability.posts_inputs_to_avail() {
+        return Ok(());
+    }
     let e3_value = e3_id_to_u256(e3_id).map_err(report)?;
-    let mut repo = CrispE3Repository::new(store, e3_id);
+    let repo = CrispE3Repository::new(store, e3_id);
     let Some(round) = repo.try_get_crisp().await? else {
         return Ok(());
     };
