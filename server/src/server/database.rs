@@ -187,7 +187,9 @@ pub(crate) fn sync_files_since(
 /// crash (a staged ciphertext before its attestation is signed, the ingest's copy, a held output)
 /// is followed by `sync_new`. sled does not say which file it wrote, so the files changed since
 /// the last sync are the ones synced; that scan costs the directory's size (about 0.6 s for 30,000
-/// files), runs outside any lock of the stores, and one scan at a time.
+/// files) and runs one at a time. The staged ciphertext and the held output sync outside the
+/// storage locks; the ingest's copy syncs inside `DataStore::insert`, that is under the store's
+/// write lock, one scan for each ciphertext the ingest stores.
 pub struct BlobSync {
     dir: PathBuf,
     /// Files last changed before this were synced already.

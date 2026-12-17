@@ -454,6 +454,31 @@ async fn compute_if_ready<S: DataStore>(
     outcome
 }
 
+/// How soon a resubmission that met a busy program server is tried again: the server is computing
+/// something (this round, or another), and asking again in half an hour costs nothing, where the
+/// full retry interval would leave a lost proof waiting for another day.
+const BUSY_BACKOFF: Duration = Duration::from_secs(30 * 60);
+
+fn busy_rounds() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static ROUNDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    ROUNDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Note that a resubmission of the round met a busy program server.
+pub(super) fn note_program_server_busy(e3_id: &str) {
+    busy_rounds().insert(e3_id.to_owned());
+}
+
+/// The instant to count a round's retry interval from, so that it is due in `BUSY_BACKOFF`.
+fn since_after_busy(now: Instant, retry: Duration) -> Instant {
+    now.checked_sub(retry.saturating_sub(BUSY_BACKOFF))
+        .unwrap_or(now)
+}
+
 /// Rounds whose stalled computation was reset for another submission: a program server that answers
 /// 429 to one of them is still computing it.
 fn lock_resubmitting() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
@@ -768,6 +793,17 @@ pub(super) async fn run_ingest<S: DataStore>(
                 // The program server has the request. If it failed, or its callback was lost, nothing
                 // else asks again until a restart: after `COMPUTE_RETRY_SECONDS` without an output,
                 // the round is submitted again (a repeat can redo proof work, never publish twice).
+                // A resubmission that met a busy program server asks again soon, not after the
+                // whole retry interval.
+                if busy_rounds().remove(&e3_id) {
+                    submitted_since.insert(
+                        e3_id.clone(),
+                        since_after_busy(
+                            Instant::now(),
+                            Duration::from_secs(CONFIG.compute_retry_seconds),
+                        ),
+                    );
+                }
                 let since = *submitted_since
                     .entry(e3_id.clone())
                     .or_insert_with(Instant::now);
@@ -1532,5 +1568,19 @@ mod tests {
         // Interfold sets the deadline at key publication: zero means not set yet, not passed.
         assert!(!is_over(&E3Stage::Requested, 0, 1_794_000_000));
         assert!(!is_over(&E3Stage::CommitteeFinalized, 0, 1_794_000_000));
+    }
+
+    /// After a 429 on a resubmission the round is asked about again in half an hour, not after the
+    /// whole retry interval; a short interval is not stretched.
+    #[test]
+    fn a_busy_resubmission_is_due_again_in_half_an_hour() {
+        let now = Instant::now();
+        let day = Duration::from_secs(30 * 3_600);
+        let since = since_after_busy(now, day);
+        let due_in = day.saturating_sub(since.elapsed());
+        assert!(due_in <= BUSY_BACKOFF && due_in + Duration::from_secs(5) >= BUSY_BACKOFF);
+        // A retry interval already shorter than the backoff is left as it is.
+        let short = Duration::from_secs(60);
+        assert!(since_after_busy(now, short).elapsed() < Duration::from_secs(5));
     }
 }

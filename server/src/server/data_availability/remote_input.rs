@@ -497,26 +497,48 @@ impl AvailabilityService {
         expires_at: u64,
     ) -> anyhow::Result<()> {
         let key = staging_key(e3_id, content_hash);
-        {
-            let _storage = lock(&self.storage);
-            self.ensure_remote_capacity(e3_id, content_hash, ciphertext.len())?;
-            self.ensure_census_capacity(e3_id, content_hash, ciphertext.len())?;
-            if !self.remote_objects.contains_key(key)? {
-                self.remote_objects.insert(key, ciphertext)?;
-                lock(&self.staged_bytes).add(e3_id, ciphertext.len() as u64);
-                self.remote_objects.flush()?;
-            }
-        }
-        // Outside the storage lock: the scan of the blob directory must not hold up every other
-        // staging, and the bytes are stored and counted already.
-        self.make_staged_durable()?;
+        self.store_remote_object(e3_id, content_hash, ciphertext, expires_at)?;
+        self.confirm_staged(key)
+    }
+
+    /// The bytes and their expiry, stored and counted under the storage lock, together: a release
+    /// takes the same lock, so it sees both or neither.
+    fn store_remote_object(
+        &self,
+        e3_id: U256,
+        content_hash: B256,
+        ciphertext: &[u8],
+        expires_at: u64,
+    ) -> anyhow::Result<()> {
+        let key = staging_key(e3_id, content_hash);
         let _storage = lock(&self.storage);
+        self.ensure_remote_capacity(e3_id, content_hash, ciphertext.len())?;
+        self.ensure_census_capacity(e3_id, content_hash, ciphertext.len())?;
+        if !self.remote_objects.contains_key(key)? {
+            self.remote_objects.insert(key, ciphertext)?;
+            lock(&self.staged_bytes).add(e3_id, ciphertext.len() as u64);
+            self.remote_objects.flush()?;
+        }
         // A later attestation for the same bytes extends their life; an accepted input keeps them.
         self.staging_expiry.update_and_fetch(key, |held| {
             let held = held.and_then(expiry_of).unwrap_or(0);
             Some(held.max(expires_at).to_be_bytes().to_vec())
         })?;
         self.staging_expiry.flush()?;
+        Ok(())
+    }
+
+    /// Put the stored bytes on the disk, outside the storage lock (the scan of the blob directory
+    /// must not hold up every other staging), and check that they are still there before the
+    /// caller signs: a release that landed during the scan removed them and their expiry, and an
+    /// attestation for deleted bytes is the loss this exists to prevent.
+    fn confirm_staged(&self, key: [u8; 64]) -> anyhow::Result<()> {
+        self.make_staged_durable()?;
+        let _storage = lock(&self.storage);
+        anyhow::ensure!(
+            self.remote_objects.contains_key(key)?,
+            "the staged bytes were released while they were put on the disk; stage them again"
+        );
         Ok(())
     }
 
@@ -1205,5 +1227,39 @@ mod tests {
         drop(service);
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A release that lands while the bytes are being put on the disk removes them and their
+    /// expiry: the admission then refuses to go on, so no attestation is signed for bytes that are
+    /// gone.
+    #[test]
+    fn a_release_during_the_sync_stops_the_attestation_for_deleted_bytes() {
+        use crate::server::data_availability::tests::{default_relay, test_service_on};
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let service = test_service_on(&db, 1 << 30, default_relay());
+        let round = U256::from(3);
+        let bytes = vec![0x42; 5_000];
+        let hash = keccak256(&bytes);
+        let key = staging_key(round, hash);
+
+        // The first part of the admission is done; the sync is about to start.
+        service
+            .store_remote_object(round, hash, &bytes, 100)
+            .unwrap();
+        assert!(service.remote_object(round, hash).unwrap().is_some());
+        // The round's cleanup lands in the window.
+        assert_eq!(service.release_remote_objects(round).unwrap(), 1);
+        let refused = service.confirm_staged(key).unwrap_err();
+        assert!(refused.to_string().contains("released"), "{refused}");
+        // Nothing of the staged bytes or their expiry is left behind.
+        assert!(service.remote_object(round, hash).unwrap().is_none());
+        assert!(service.staging_expiry.get(key).unwrap().is_none());
+
+        // Without a release the same two steps admit the object, and its expiry is kept.
+        service
+            .store_remote_object(round, hash, &bytes, 100)
+            .unwrap();
+        service.confirm_staged(key).unwrap();
+        assert!(service.staging_expiry.get(key).unwrap().is_some());
     }
 }

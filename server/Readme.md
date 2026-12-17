@@ -396,8 +396,8 @@ The prover host needs memory for the body and its parse (about twice the body). 
 raises `compute_request_too_large` (page) every 15 minutes and is retried every minute until the limits are raised. A computation
 that has been submitted for `COMPUTE_RETRY_SECONDS` (30 h, above the prover's `OPENVM_PROVE_TIMEOUT_SECS` of 24 h, so a
 proof within its budget is never proved twice) with no output from the program server is submitted again (`compute_retried`); a
-program server that answers 429 to that (its one proof slot is taken) is taken to be still computing, and the round keeps its
-status. An output already held, or a round found too large a moment ago, is not read and built again. Not done: a cap on the number of leaves a round takes (it needs the size a rehearsal has actually computed),
+program server that answers 429 to that (its one proof slot is taken) is taken to be still computing: the round keeps its
+status and is asked about again in 30 minutes, not after the whole interval. An output already held, or a round found too large a moment ago, is not read and built again. Not done: a cap on the number of leaves a round takes (it needs the size a rehearsal has actually computed),
 and the prover fetching inputs by hash instead of one body.
 
 ## Alerts
@@ -413,8 +413,10 @@ The line is `[timestamp] [file:line] - CRISP_ALERT {...}`: search for the marker
 (`message` can quote text of a worker or a caller; keys may be added). The lines written before stay.
 
 Large values (a staged ciphertext, the ingest's copy of an input, a held output) are files that sled does not sync. The server syncs
-the files written since its last sync after each of those writes, outside the stores' locks, one scan at a time; sled does not say
-which file it wrote, so the scan costs the size of `blobs/`.
+the files written since its last sync after each of those writes, one scan at a time. A staged ciphertext and a held output sync
+outside the storage locks (a staged one is checked to be still there before it is attested); the ingest's copy syncs under the
+store's write lock, once for each input the ingest stores. sled does not say which file it wrote, so a scan costs the size of
+`blobs/`.
 
 ## Availability cover (programs that enforce Avail availability on L1)
 

@@ -902,6 +902,7 @@ async fn compute_snapshot<S: DataStore>(
             {
                 warn!("[e3_id={e3_id}] The program server is busy; assuming it is still computing this round");
                 repo.mark_compute_submitted().await?;
+                remote_input::note_program_server_busy(e3_id);
                 return Ok(());
             }
             if let Err(release_error) = repo.release_compute_claim().await {
