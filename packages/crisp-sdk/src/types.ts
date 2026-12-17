@@ -247,8 +247,22 @@ type SlotHeadInputs =
       previousCiphertext: Uint8Array
       /** The tree index of `previousCiphertext`, which this input names as its parent. */
       previousIndex: number
+      previousCommitment?: undefined
     }
-  | { previousCiphertext?: undefined; previousIndex?: undefined }
+  | {
+      /**
+       * A VOTE (never a mask) that extends an entry whose bytes the caller cannot read: the entry's
+       * commitment, as the chain records it. A vote adds to nothing and opens nothing (the circuit
+       * asserts the parent commitment only for a mask), so the commitment is all the proof needs
+       * and the witness carries a zero parent. The caller still has to know that the entry is the
+       * one the Secure Process will count as the slot's head, or hedge.
+       */
+      previousCommitment: `0x${string}`
+      /** The tree index of the entry `previousCommitment` belongs to, which this input names as its parent. */
+      previousIndex: number
+      previousCiphertext?: undefined
+    }
+  | { previousCiphertext?: undefined; previousIndex?: undefined; previousCommitment?: undefined }
 
 type PrepareBallotInputsBase = {
   publicKey: Uint8Array
@@ -313,7 +327,7 @@ export type PrepareBallotRequest = {
   programAddress?: string
   /** The chain the program is on. Read from the server when omitted and the instance has one. */
   chainId?: number
-} & DistributiveOmit<PrepareBallotInputs, 'previousCiphertext' | 'previousIndex'>
+} & DistributiveOmit<PrepareBallotInputs, 'previousCiphertext' | 'previousIndex' | 'previousCommitment'>
 
 /**
  * The end of a slot's chain of usable entries: what a new input extends.

@@ -66,8 +66,16 @@ export const prepareCircuitInputsImpl = async (inputs: PrepareBallotInputs): Pro
     keepPrevious,
   )
 
+  // A vote may name a parent it only knows by commitment: the witness keeps the zero parent the generator
+  // built, and the public `prev_ct_commitment` is the parent's. The circuit opens that commitment for a mask only.
+  const byCommitment = inputs.previousCommitment !== undefined
+  if (byCommitment && inputs.isMaskVote) {
+    throw new Error('A mask adds to its parent, so it needs the parent ciphertext (previousCiphertext), not only its commitment')
+  }
+
   circuitInputs.slot_address = inputs.slotAddress.toLowerCase()
-  circuitInputs.is_first_vote = !inputs.previousCiphertext
+  circuitInputs.is_first_vote = !inputs.previousCiphertext && !byCommitment
+  if (byCommitment) circuitInputs.prev_ct_commitment = BigInt(inputs.previousCommitment as string).toString()
   circuitInputs.is_mask_vote = inputs.isMaskVote
   circuitInputs.num_options = numOptions.toString()
 
@@ -102,20 +110,19 @@ export const prepareCircuitInputsImpl = async (inputs: PrepareBallotInputs): Pro
   // JavaScript or a widened object gets no type error. Defaulting a missing index to zero would
   // name the slot's first entry as the parent, and the proof would be built against one commitment
   // while the contract supplied another — visible only as a rejected proof.
-  if (inputs.previousCiphertext !== undefined) {
+  const names = inputs.previousCiphertext !== undefined || byCommitment
+  if (names) {
     const index = inputs.previousIndex
     // Non-negative and safe, not merely an integer. `-1` would come back out as zero, which the
     // contract reads as "extends nothing" — a re-vote silently published as a first vote against a
     // slot that already holds one. Anything at or above `MAX_SAFE_INTEGER` cannot represent
     // `index + 1` exactly, so the parent it names is not the parent it meant.
     if (!Number.isSafeInteger(index) || (index as number) < 0 || (index as number) + 1 > Number.MAX_SAFE_INTEGER) {
-      throw new Error(
-        `previousCiphertext needs a non-negative safe integer previousIndex; got ${String(index)}. Pass the slot head as a pair.`,
-      )
+      throw new Error(`a parent needs a non-negative safe integer previousIndex; got ${String(index)}. Pass the slot head as a pair.`)
     }
   }
 
-  const parentIndexPlusOne = inputs.previousCiphertext !== undefined ? (inputs.previousIndex as number) + 1 : 0
+  const parentIndexPlusOne = names ? (inputs.previousIndex as number) + 1 : 0
 
   return { circuitInputs, encryptedVote, ctCommitment, parentIndexPlusOne, censusMode: inputs.censusMode }
 }

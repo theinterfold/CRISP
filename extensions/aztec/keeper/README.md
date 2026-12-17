@@ -20,8 +20,9 @@ consumes the 6-word ROUND message, and one more step runs:
 | -------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
 | `enroll` | an L1 `Enrolled` event of an open round has no matching slot in Aztec's census, window open | consumes each pending ENROLL message (`enroll`), permissionless |
 
-State is never kept on disk: every pass re-reads L1 and the Aztec logs, so a restart or a second keeper repeats nothing. A failed
-step is retried on the next pass.
+Every pass re-reads L1 and the Aztec logs, so a restart or a second keeper repeats nothing. A failed step is retried on the next pass.
+The only state the keeper can keep is its spend ledger (`KEEPER_STATE_FILE`, below). It acts only for rounds whose Interfold E3 belongs
+to `CRISP_AZTEC_PROGRAM`.
 
 ## Run
 
@@ -39,6 +40,26 @@ pnpm -C extensions/aztec/keeper start
 `CRISP_AZTEC_PROGRAM` is `CRISPAztecProgram` (`CRISPAztecVotesProgram` for `CRISP_AZTEC_KIND=votes`) on L1 and `CRISP_AZTEC_CONTRACT`
 is `crisp_aztec` (`crisp_aztec_votes`) on Aztec. `KEEPER_START_BLOCK` (default `0`) is the first L1 block to look for rounds in: set it to the
 program's deployment block on a public network. `KEEPER_POLL_INTERVAL_MS` defaults to `10000`.
+
+### L1 fees and spend bounds
+
+The keeper pays for two L1 writes per round (`publishCommitteeKey`, `submitInputRoot`) and for its Aztec transactions. Every bound has
+a default and an environment variable:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `KEEPER_L1_MIN_TIP_GWEI` / `KEEPER_L1_MAX_TIP_GWEI` | `0.1` / `3` | The priority fee starts at the node's `eth_maxPriorityFeePerGas` (not below the floor) and climbs 50% per replacement to the ceiling. |
+| `KEEPER_L1_MAX_FEE_GWEI` | `80` | The most per gas, base fee included. Above it nothing is sent (the step waits; it is not an error). |
+| `KEEPER_L1_MAX_REPLACEMENTS`, `KEEPER_L1_RECEIPT_TIMEOUT_SECONDS` | `5`, `90` | Replacements per pass and the wait before each. A transaction still pending when a pass ends is replaced by the next pass at the next rung, not restarted. |
+| `KEEPER_MAX_ETH_PER_ROUND` / `KEEPER_MAX_ETH_PER_DAY` | `0.05` / `0.15` | L1 gas, counted from receipts; a write whose worst case (`gas × fee cap`) would pass a bound is refused with an `ALERT` line. |
+| `KEEPER_MAX_AZTEC_TX_PER_ROUND` / `KEEPER_MAX_AZTEC_TX_PER_DAY` | `12` / `60` | Aztec transactions attempted (a failed one costs too). |
+| `KEEPER_STATE_FILE` | unset | Keeps the ledger across restarts (the unit needs a writable state directory). Unset, a restart starts the bounds again. |
+| `KEEPER_OVERDUE_SECONDS` | `1800` | A step due this long is logged as `ALERT Round …: <step> has been due for …s`, every ten minutes, so a human can send the key or the root. |
+
+Rounds are requested by anyone who pays Interfold's fee, so the bounds, not the round count, set what the relayer's ETH and Fee Juice are
+worth. Log scans start at `KEEPER_START_BLOCK` (required on Ethereum mainnet: the program's deploy block), in windows of
+`KEEPER_LOG_WINDOW` blocks (`5000`), and each pass rescans the last `KEEPER_REORG_DEPTH` blocks (`64`) so a round that a reorganization moves
+is still found. Everything about a round is read from the block it was announced in.
 
 ### Fees on a network without a SponsoredFPC
 

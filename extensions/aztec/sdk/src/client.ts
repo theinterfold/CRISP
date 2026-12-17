@@ -13,7 +13,7 @@ import { CrispAztecContract } from './bindings/CrispAztec'
 import type { CastArguments } from './cast'
 import type { L1ToL2Message } from './l1'
 import type { RoundConfig } from './messages'
-import { castCallArguments, RoundClient, sharedDeployArguments, type SentTx, type SharedDeployParams } from './roundClient'
+import { castGuardedCallArguments, RoundClient, sharedDeployArguments, type SentTx, type SharedDeployParams } from './roundClient'
 import type { AztecSession } from './session'
 import { registrationSubproofs } from './rules'
 import { type CompressedProofResult, registrationCapsule } from './zkpassport'
@@ -221,7 +221,7 @@ export class CrispAztec extends RoundClient {
 
   /** Commit a ballot (a vote or a mask) built by `buildCast`. */
   async cast(args: CastArguments): Promise<SentTx> {
-    return this.send(this.contract.methods.cast(...castCallArguments(this.roundIdFor(args.e3Id), args)))
+    return this.send(this.contract.methods.cast(...castGuardedCallArguments(this.roundIdFor(args.e3Id), args)))
   }
 
   /** Seal the round and send its input root to L1. Possible once the input window has ended. */

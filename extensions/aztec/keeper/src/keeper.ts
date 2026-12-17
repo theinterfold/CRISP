@@ -7,11 +7,14 @@
 import {
   type AztecSession,
   type EnrolledMessage,
+  type PendingSend,
+  type SendOptions,
   type RoundClosed,
   type WithOrigin,
   CrispAztecVotes,
   accountKeysFromHex,
   connectAztec,
+  FeeCapExceeded,
   feeJuiceBalance,
   getEnrolledMessages,
   getL1Round,
@@ -25,6 +28,7 @@ import {
   publishCommitteeKey,
   roundContent,
   roundIdOf,
+  scanInWindows,
   submitInputRoot,
   votesRoundContent,
 } from '@crisp-e3/aztec'
@@ -32,6 +36,7 @@ import type { CrispAztec } from '@crisp-e3/aztec/passport'
 import { createPublicClient, createWalletClient, getAddress, hexToBigInt, http, type Hex, type PublicClient, type WalletClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 
+import { BudgetExceeded, Ledger } from './budget'
 import type { KeeperConfig } from './config'
 import { type Action, dueActions, isFinished, type RoundState } from './plan'
 
@@ -46,8 +51,20 @@ export type Log = (message: string) => void
 export class Keeper {
   /** The end of each known round's input window. */
   private readonly inputEnds = new Map<bigint, bigint>()
+  /** The L1 block each round's `RoundConfigSent` is in: nothing about the round is older, so every later read starts there. */
+  private readonly foundAt = new Map<bigint, bigint>()
   private readonly finished = new Set<bigint>()
-  private nextScanBlock: bigint
+  private readonly ignored = new Set<bigint>()
+  private readonly l2Opened = new Set<bigint>()
+  private readonly l2Keyed = new Set<bigint>()
+  /** What an L1 write left pending when it did not confirm, so the next pass replaces it at a higher fee instead of starting over. */
+  private readonly pendingSends = new Map<string, { current?: PendingSend }>()
+  /** When each due step was first seen due, for the overdue alert. */
+  private readonly dueSince = new Map<string, number>()
+  private readonly alertedAt = new Map<string, number>()
+  private readonly ledger: Ledger
+  /** The last L1 block whose `RoundConfigSent` logs were read. */
+  private scannedTo: bigint | undefined
 
   private constructor(
     private readonly config: KeeperConfig,
@@ -57,7 +74,7 @@ export class Keeper {
     private readonly l1Wallet: WalletClient,
     private readonly log: Log,
   ) {
-    this.nextScanBlock = config.startBlock
+    this.ledger = new Ledger(config.limits, Date.now, config.stateFile)
   }
 
   static async start(config: KeeperConfig, log: Log): Promise<Keeper> {
@@ -84,6 +101,10 @@ export class Keeper {
         ? await CrispAztecVotes.connect(session, config.contract)
         : await (await import('@crisp-e3/aztec/passport')).CrispAztec.connect(session, config.contract)
     const l1 = createPublicClient({ transport: http(config.l1RpcUrl) })
+    if (config.startBlock === 0n && (await l1.getChainId()) === 1) {
+      await session.stop()
+      throw new Error("KEEPER_START_BLOCK is 0 on Ethereum mainnet: set it to the program's deploy block")
+    }
     const l1Wallet = createWalletClient({ account: privateKeyToAccount(config.l1PrivateKey), transport: http(config.l1RpcUrl) })
     const interfold = await l1.readContract({ address: config.program, abi: programAbi, functionName: 'interfold' })
     if (getAddress(interfold) !== crisp.interfold) {
@@ -117,34 +138,48 @@ export class Keeper {
   /** One pass: find the rounds, read where each stands, and take the steps that are due. */
   async tick(): Promise<void> {
     const head = await this.l1.getBlockNumber()
-    // An idle L1 has no new block since the last pass: `fromBlock > toBlock` is an invalid range for the node.
-    if (this.nextScanBlock <= head) {
-      const sent = await this.l1.getContractEvents({
-        address: this.config.program,
-        abi: programAbi,
-        eventName: 'RoundConfigSent',
-        fromBlock: this.nextScanBlock,
-        toBlock: head,
-      })
-      for (const { args } of sent) await this.learn(args.e3Id as bigint)
-      this.nextScanBlock = head + 1n
+    // Rescan the last `reorgDepth` blocks: a `RoundConfigSent` that a reorganization moves into a block at or below the
+    // last scanned head would never be seen otherwise. `learn` is idempotent.
+    const from =
+      this.scannedTo === undefined
+        ? this.config.startBlock
+        : this.scannedTo + 1n > this.config.reorgDepth
+          ? this.scannedTo + 1n - this.config.reorgDepth
+          : 0n
+    if (from <= head) {
+      const sent = await scanInWindows(
+        from < this.config.startBlock ? this.config.startBlock : from,
+        head,
+        (fromBlock, toBlock) =>
+          this.l1.getContractEvents({ address: this.config.program, abi: programAbi, eventName: 'RoundConfigSent', fromBlock, toBlock }),
+        this.config.logWindow,
+      )
+      for (const { args, blockNumber } of sent) await this.learn(args.e3Id as bigint, blockNumber)
+      this.scannedTo = head
     }
 
     const open = [...this.inputEnds.keys()].filter((e3Id) => !this.finished.has(e3Id))
     if (open.length === 0) return
 
+    // `RoundOpened` and `KeyPublished` never come undone, so once seen for a round they are not read again (a failed step of the
+    // round forgets them, in case an Aztec reorganization removed the block). Each read covers every round of the contract and
+    // grows with them: skip a kind when every open round has it.
+    const needOpened = open.some((e3Id) => !this.l2Opened.has(e3Id))
+    const needKeyed = open.some((e3Id) => !this.l2Keyed.has(e3Id))
     const [opened, keyed, closed, latest] = await Promise.all([
-      this.crisp.logs('RoundOpened'),
-      this.crisp.logs('KeyPublished'),
+      needOpened ? this.crisp.logs('RoundOpened') : [],
+      needKeyed ? this.crisp.logs('KeyPublished') : [],
       this.crisp.logs('RoundClosed'),
       this.session.node.getBlock('latest'),
     ])
+    for (const log of opened) this.l2Opened.add(log.e3Id)
+    for (const log of keyed) this.l2Keyed.add(log.e3Id)
     const l2Now = latest ? BigInt(latest.header.globalVariables.timestamp) : 0n
 
     for (const e3Id of open) {
       const { round, pending } = await this.read(e3Id, {
-        l2Opened: opened.some((l) => l.e3Id === e3Id),
-        l2KeyPublished: keyed.some((l) => l.e3Id === e3Id),
+        l2Opened: this.l2Opened.has(e3Id),
+        l2KeyPublished: this.l2Keyed.has(e3Id),
         l2Closed: closed.some((l) => l.e3Id === e3Id),
         l2Now,
       })
@@ -152,7 +187,9 @@ export class Keeper {
         this.finished.add(e3Id)
         continue
       }
-      for (const action of dueActions(round)) {
+      const due = dueActions(round)
+      this.alertWhenOverdue(e3Id, due)
+      for (const action of due) {
         try {
           await this.perform(
             action,
@@ -161,17 +198,55 @@ export class Keeper {
             closed.find((l) => l.e3Id === e3Id),
           )
         } catch (error) {
-          this.log(`Round ${e3Id}: ${action} failed: ${describe(error)}`)
+          if (error instanceof BudgetExceeded) this.log(`ALERT Round ${e3Id}: ${action} refused, spend bound reached: ${describe(error)}`)
+          else if (error instanceof FeeCapExceeded) this.log(`Round ${e3Id}: ${action} waits, L1 gas is above the cap: ${describe(error)}`)
+          else this.log(`Round ${e3Id}: ${action} failed: ${describe(error)}`)
+          this.l2Opened.delete(e3Id)
+          this.l2Keyed.delete(e3Id)
           break
         }
       }
     }
   }
 
-  private async learn(e3Id: bigint): Promise<void> {
-    if (this.inputEnds.has(e3Id)) return
+  /** The block to read a round's L1 logs from. */
+  private from(e3Id: bigint): bigint {
+    return this.foundAt.get(e3Id) ?? this.config.startBlock
+  }
+
+  /**
+   * A step that has been due for `overdueSeconds` and is still not done gets an ALERT line (repeated every ten minutes): a late
+   * KEY shortens or prevents voting, a late ROOT after the E3 left `KeyPublished` is refused, and a human can send either.
+   */
+  private alertWhenOverdue(e3Id: bigint, due: Action[]) {
+    const now = Date.now()
+    for (const action of ['openRound', 'relayKey', 'publishKey', 'closeRound', 'submitRoot'] as const) {
+      const key = `${e3Id}:${action}`
+      if (!due.includes(action)) {
+        this.dueSince.delete(key)
+        continue
+      }
+      const since = this.dueSince.get(key) ?? now
+      this.dueSince.set(key, since)
+      const late = Math.floor((now - since) / 1000)
+      if (late >= this.config.overdueSeconds && now - (this.alertedAt.get(key) ?? 0) > 600_000) {
+        this.alertedAt.set(key, now)
+        this.log(`ALERT Round ${e3Id}: ${action} has been due for ${late}s`)
+      }
+    }
+  }
+
+  private async learn(e3Id: bigint, block: bigint): Promise<void> {
+    if (this.inputEnds.has(e3Id) || this.ignored.has(e3Id)) return
     const e3 = await this.l1.readContract({ address: this.crisp.interfold, abi: interfoldAbi, functionName: 'getE3', args: [e3Id] })
+    // The program's own announcement is what finds a round, but the keeper spends only for rounds Interfold registered to it.
+    if (getAddress(e3.e3Program) !== this.config.program) {
+      this.ignored.add(e3Id)
+      this.log(`Round ${e3Id}: announced by program ${this.config.program}, but Interfold's E3 belongs to ${e3.e3Program}; ignored`)
+      return
+    }
     this.inputEnds.set(e3Id, e3.inputWindow[1])
+    this.foundAt.set(e3Id, block)
     this.log(`Round ${e3Id}: found; its input window ends at ${e3.inputWindow[1]}`)
   }
 
@@ -189,7 +264,7 @@ export class Keeper {
     let pending: EnrolledMessage[] = []
     if (this.crisp instanceof CrispAztecVotes && l2.l2Opened && !l2.l2Closed && l2.l2Now < inputEnd) {
       const enrolled = new Set((await this.crisp.logs('MemberRegistered', { e3Id })).map((log) => log.slot.toLowerCase()))
-      const messages = await getEnrolledMessages(this.l1, this.config.program, e3Id, { fromBlock: this.config.startBlock })
+      const messages = await getEnrolledMessages(this.l1, this.config.program, e3Id, { fromBlock: this.from(e3Id), window: this.config.logWindow })
       pending = messages.filter(({ slot }) => !enrolled.has(slot.toLowerCase()))
     }
     const round: RoundState = {
@@ -210,24 +285,26 @@ export class Keeper {
     const program = this.config.program
     switch (action) {
       case 'openRound': {
+        this.spendAztec(e3Id)
         let txHash
         if (this.crisp instanceof CrispAztecVotes) {
           const config = await getVotesRound(this.l1, program, e3Id)
           ;({ txHash } = await this.crisp.openRound(config, await this.sentMessage(e3Id, votesRoundContent(config), 'ROUND')))
         } else {
-          const config = await getRoundConfig(this.l1, program, e3Id)
+          const config = await getRoundConfig(this.l1, program, e3Id, this.from(e3Id), this.config.logWindow)
           ;({ txHash } = await this.crisp.openRound(config, await this.sentMessage(e3Id, roundContent(config), 'ROUND')))
         }
         this.log(`Round ${e3Id}: opened on Aztec in ${txHash}`)
         return
       }
       case 'relayKey': {
-        const hash = await publishCommitteeKey(this.l1Wallet, this.l1, program, e3Id)
+        const hash = await publishCommitteeKey(this.l1Wallet, this.l1, program, e3Id, this.sendOptions(e3Id, 'relayKey'))
         await this.l1.waitForTransactionReceipt({ hash })
         this.log(`Round ${e3Id}: committee key relayed to Aztec in ${hash}`)
         return
       }
       case 'publishKey': {
+        this.spendAztec(e3Id)
         const key = await this.relayedKey(e3Id)
         const message = await this.sentMessage(e3Id, keyContent(roundIdOf(e3Id), key), 'KEY')
         const { txHash } = await this.crisp.publishKey(e3Id, key, message)
@@ -238,6 +315,7 @@ export class Keeper {
         if (!(this.crisp instanceof CrispAztecVotes)) throw new Error('only token-weighted rounds enroll slots')
         for (const enrollment of pending) {
           // Each message is a separate transaction, so one that fails (consumed by another keeper meanwhile) does not stop the rest.
+          this.spendAztec(e3Id)
           try {
             const { txHash } = await this.crisp.enroll({ e3Id, ...enrollment })
             this.log(`Round ${e3Id}: slot ${enrollment.slot} enrolled on Aztec in ${txHash}`)
@@ -248,6 +326,7 @@ export class Keeper {
         return
       }
       case 'closeRound': {
+        this.spendAztec(e3Id)
         const { txHash } = await this.crisp.closeRound(e3Id)
         this.log(`Round ${e3Id}: closed on Aztec in ${txHash}`)
         return
@@ -268,21 +347,42 @@ export class Keeper {
           this.log(`Round ${e3Id}: waiting for the epoch's proof to reach the Outbox`)
           return
         }
-        const hash = await submitInputRoot(this.l1Wallet, this.l1, program, {
-          e3Id,
-          inputRoot: closeLog.inputRoot,
-          numInputs: BigInt(closeLog.numInputs),
-          witness,
-        })
+        const hash = await submitInputRoot(
+          this.l1Wallet,
+          this.l1,
+          program,
+          { e3Id, inputRoot: closeLog.inputRoot, numInputs: BigInt(closeLog.numInputs), witness },
+          this.sendOptions(e3Id, 'submitRoot'),
+        )
         await this.l1.waitForTransactionReceipt({ hash })
         this.log(`Round ${e3Id}: input root delivered to L1 in ${hash}`)
       }
     }
   }
 
+  /** Count one Aztec transaction of the round against the bounds before it is sent (a failed one costs too). */
+  private spendAztec(e3Id: bigint) {
+    this.ledger.authorizeAztec(e3Id)
+    this.ledger.recordAztec(e3Id)
+  }
+
+  /** The fee policy, the pending-send memory of this write and the spend bounds for one L1 write of a round. */
+  private sendOptions(e3Id: bigint, action: Action): SendOptions {
+    const key = `${e3Id}:${action}`
+    let pending = this.pendingSends.get(key)
+    if (!pending) this.pendingSends.set(key, (pending = {}))
+
+    return {
+      policy: this.config.feePolicy,
+      pending,
+      authorize: (worstCase) => this.ledger.authorizeL1(e3Id, worstCase),
+      onSpent: (wei) => this.ledger.recordL1(e3Id, wei),
+    }
+  }
+
   /** The Inbox message the program sent with `content`, which Aztec consumes. */
   private async sentMessage(e3Id: bigint, content: bigint, name: 'ROUND' | 'KEY') {
-    const message = (await getSentMessages(this.l1, this.config.program, e3Id)).find((m) => hexToBigInt(m.content) === content)
+    const message = (await getSentMessages(this.l1, this.config.program, e3Id, this.from(e3Id), this.config.logWindow)).find((m) => hexToBigInt(m.content) === content)
     if (!message) throw new Error(`the program has not sent the ${name} message`)
 
     return message
@@ -290,13 +390,13 @@ export class Keeper {
 
   /** The key the program relayed, as it announced it. */
   private async relayedKey(e3Id: bigint): Promise<Hex> {
-    const [relayed] = await this.l1.getContractEvents({
-      address: this.config.program,
-      abi: programAbi,
-      eventName: 'CommitteeKeyRelayed',
-      args: { e3Id },
-      fromBlock: this.config.startBlock,
-    })
+    const [relayed] = await scanInWindows(
+      this.from(e3Id),
+      await this.l1.getBlockNumber(),
+      (fromBlock, toBlock) =>
+        this.l1.getContractEvents({ address: this.config.program, abi: programAbi, eventName: 'CommitteeKeyRelayed', args: { e3Id }, fromBlock, toBlock }),
+      this.config.logWindow,
+    )
     if (!relayed) throw new Error('the program has not relayed the committee key')
 
     return relayed.args.committeePublicKey as Hex

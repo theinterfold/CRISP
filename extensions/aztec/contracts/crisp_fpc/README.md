@@ -267,6 +267,8 @@ move with it; gas does not. From the receipts of the live testnet `CrispAztec` (
 | registration (`register*`) | ~0.79M (up to ~1.06M when the census insert folds more nodes) | **~1.0 Fee Juice** |
 | ballot (`cast`) | ~0.79M (up to ~1.07M) | **~1.0 Fee Juice** |
 
+The `cast` row was measured on the first `CrispAztec`. The class that takes an explicit parent and a last-seen guard (`0x242e9883…`) reads and writes the same storage in `_append_input` (the guard reads the `slot_heads` entry the old head check read; the parent read is unchanged; one comparison and one calldata field are added) and has not been re-measured on a network: confirm with `pnpm fpc costs` after the first live ballot, the worst index keeps ~1.3M of headroom under the 6.5M cap.
+
 `pnpm fpc costs <CrispAztec>` prints L2 gas (fee / price) and DA gas (the tx effect's blob fields × 32 + 96) per registration and ballot.
 
 The public part dominates (a LeanIMT / LazyIMT insert, ~270k gas per Poseidon hash, up to 16 hashes: ~5.13M gas at the last leaf of a

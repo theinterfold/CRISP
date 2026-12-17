@@ -130,7 +130,7 @@ export const getSlotEntries = async ({
  * this when it indexes an entry (`compute_ct_commitment`); the Secure Process decides it again
  * for the tally. Bytes that do not deserialize into a ciphertext are simply unusable.
  */
-const reproducesCommitment = (bytes: Uint8Array, commitment: Hex): boolean => {
+export const reproducesCommitment = (bytes: Uint8Array, commitment: Hex): boolean => {
   try {
     return bytesToHex(getZkInputsGenerator().computeCtCommitment(bytes), { size: 32 }) === commitment.toLowerCase()
   } catch {

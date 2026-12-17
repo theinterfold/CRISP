@@ -12,6 +12,9 @@ import {
   NATIONALITY_MODE,
   getRemoteInputConfig,
   buildCast,
+  ciphertextStore,
+  confirmSelection,
+  resolveSlotHead,
   connectAztec,
   destroyStagingPassProver,
   encodeCustomParams,
@@ -351,10 +354,16 @@ const runRound = async (): Promise<void> => {
       maxRequests: stagingMaxRequests,
       counter: stagingCounters[index]++,
     })
+    // The bytes of every input this run sent, so a re-vote or a mask reads its parent without waiting for the server.
+    const kept = new Map<string, string>()
+    const ciphertexts = ciphertextStore({ get: (key) => kept.get(key), set: (key, value) => void kept.set(key, value) })
     const castOne = async (index: number, ballot: number[] | undefined, label: string) => {
       const voter = voters[index]
       const started = Date.now()
-      const args = await withRetries(`${voter.name} ${label}: building the ballot proof`, () => buildCast({
+      const resolve = () => ({ client: clients[index], e3Id, slot: slotOf(voter), cache: ciphertexts, serverUrl: SERVER_URL })
+      const args = await withRetries(`${voter.name} ${label}: building the ballot proof`, async () => buildCast({
+        committeeKeyCommitment,
+        slotState: await resolveSlotHead(resolve()),
         serverUrl: SERVER_URL,
         program: d.program,
         l1ChainId: L1_CHAIN_ID,
@@ -370,6 +379,9 @@ const runRound = async (): Promise<void> => {
         onProgress: (progress) => log(`${stamp()} ${voter.name}: ${JSON.stringify(progress)}`),
       }))
       const sent = await clients[index].cast(args)
+      await ciphertexts.set(e3Id, args.encryptedVote)
+      const selection = await confirmSelection(resolve(), args)
+      if (!selection.selected) throw new Error(`${voter.name} ${label} was committed (${selection.committed}) but the tally would not select it`)
       txs.push({ layer: 'L2', what: `${voter.name} ${label}`, hash: sent.txHash })
       log(`${stamp()} ${voter.name}: ${label} in ${((Date.now() - started) / 1000).toFixed(0)}s, tx ${sent.txHash} (block ${sent.blockNumber})`)
     }
@@ -377,6 +389,8 @@ const runRound = async (): Promise<void> => {
     // because the recursion is not executed in simulation.
     const control = async (label: string, tamper: (args: CastArguments) => CastArguments) => {
       const honest = await buildCast({
+        committeeKeyCommitment,
+        slotState: await resolveSlotHead({ client: clients[0], e3Id, slot: slotOf(voters[0]), cache: ciphertexts, serverUrl: SERVER_URL }),
         serverUrl: SERVER_URL,
         program: d.program,
         l1ChainId: L1_CHAIN_ID,
@@ -404,12 +418,6 @@ const runRound = async (): Promise<void> => {
     for (const [index, voter] of voters.entries()) await castOne(index, voter.ballot, `cast [${voter.ballot}]`)
     for (const [index, voter] of voters.entries()) {
       if (!voter.mask) continue
-      // The server learns a ballot from the Aztec log; a mask replaces the slot's head, so the server must have it.
-      await waitFor(`the server to index ${voter.name}'s ballot`, async () => sdk.getPreviousCiphertext(e3Id, slotOf(voter)), {
-        // The server reads only proven epochs of Aztec, so this waits for the epoch proof of the ballot's block.
-        timeoutMs: envInt('CRISP_E2E_INDEX_TIMEOUT_S', 1200) * 1000,
-        intervalMs: 3000,
-      })
       await castOne(index, undefined, 'mask')
     }
     const inputs = await crispWatcher.getInputCount(e3Id)

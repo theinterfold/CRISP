@@ -103,12 +103,24 @@ contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` 
   `ballot.sign` and `CrispAztecVotes.stagingKey`'s `signer` are one. The ZKPassport staging pass (`buildStagingPass`) still signs the raw
   `stagingRequestDigest` (`DigestSigner`).
 
-- **A re-vote or a mask needs the slot's current head.** The server reads Aztec only once an epoch is proven (~1-2 h), so a stale head
-  makes `CrispAztec` revert the input (`parent is not the slot head`; re-read the head and retry; on `CrispAztecVotes` the input is
-  committed and dropped from the tally instead). `resolveSlotHead({ client, e3Id, slot, cache, serverUrl })` (works with `CrispAztec` and
-  `CrispAztecVotes`) reads the slot's latest `InputCommitted` log, including unproven blocks, and takes its bytes from `cache`
-  (`ciphertextStore({ get, set })`, filled with `cast.encryptedVote` after each send) or the server; pass the result as `buildCast`'s
-  `head`. It throws when the bytes are unavailable rather than treating the slot as empty.
+- **`CrispAztec.cast` takes a parent and a "last seen" guard, and the SDK builds both from the logs.** The tally counts an input only
+  when its parent is the end of the slot's chain of *usable* entries (bytes that hash to the logged value and re-commit to the logged
+  commitment); the contract cannot tell whether an entry is usable, so the sender names that parent, and the slot's literal latest
+  input as the guard (`lastSeenPlusOne`), which reverts a lost race or an unchanged replay. `resolveSlotHead({ client, e3Id, slot,
+  cache, serverUrl, availRpcUrl? })` returns `{ head, lastSeenPlusOne }` (`head` is undefined when the slot holds nothing usable:
+  the next input names no parent); pass it whole as `buildCast`'s `slotState`. It reads the bytes of an entry only when that entry
+  could become the head, from `cache` (`ciphertextStore({ get, set })`, filled with `cast.encryptedVote` after each send), the CRISP
+  server by hash (`/availability/objects/{hash}`), the server's proven head, and Avail (the coordinates come from the server, the bytes
+  from `availRpcUrl`), checking each against the logged hash. When none has them it throws `SlotHeadUnavailable` instead of guessing:
+  it carries the first undecidable entry (`candidate`, with its on-chain commitment) and the head before it (`previous`), and
+  exactly one of the two is the head. A vote can be built over a parent known only by its commitment (`slotState.head =
+  { commitment, index }`: the circuit opens a parent's commitment for a mask only), so a voter hedges with a vote over each and
+  re-reads the guard (`slotLastSeen`) between them; a mask needs the bytes. After a send, `confirmSelection(inputs, cast)` says
+  whether the input is committed and whether the tally selects it. Without a `slotState`, `buildCast` falls back to the server's proven
+  head, which lags an epoch (~1-2 h) and cannot feed `CrispAztec.cast` (no guard); `CrispAztecVotes` keeps that path.
+- **`buildCast` authenticates the committee key first.** `committeeKeyCommitment` (`CrispAztec.getCommitteeKey(e3Id)`, itself the
+  commitment L1 announced) is compared with the commitment the ballot was proven under before the ciphertext is staged with the
+  server; a server serving another key gets nothing.
 
 ## Votes rounds (token-weighted, `CRISPAztecVotesProgram`)
 

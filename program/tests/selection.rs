@@ -173,6 +173,78 @@ fn an_entry_after_a_poisoned_one_names_the_unchanged_head() {
     );
 }
 
+/// What `CrispAztec.cast` allows and the tally counts: the three sequences of the audit's H-1 follow-up, each ending in an
+/// input that names the last usable entry after an unusable one. The contract commits an input whose parent exists, is of the
+/// same slot and matches `prev_commitment`, and whose `last_seen_plus_one` is the slot's latest entry (usable or not), so a
+/// parent older than the latest, or none on an occupied slot, is committed. The same sequences run in TXE against the contract
+/// (`explicit_parent_*` in `extensions/aztec/contracts/crisp_aztec_test/src/lib.nr`); this file shows which of them count.
+///
+/// Entry `i` here is the input committed at tree index `i`, `parent` the entry it names.
+#[test]
+fn explicit_parent_after_a_poisoned_first_entry() {
+    // TXE: FIRST_BALLOT, then FIRST_SIBLING (names no parent, saw one input on the slot).
+    assert_eq!(
+        select(&[poisoned(1, None), good(1, None)]),
+        vec![1],
+        "no parent on an occupied slot counts when nothing before it is usable"
+    );
+}
+
+#[test]
+fn explicit_parent_after_a_poisoned_revote() {
+    // TXE: FIRST_BALLOT, REVOTE, then REVOTE_SIBLING (names entry 0, saw two inputs).
+    assert_eq!(
+        select(&[good(1, None), poisoned(1, Some(0)), good(1, Some(0))]),
+        vec![2],
+        "the sibling names the last usable entry, not the unusable latest one"
+    );
+}
+
+#[test]
+fn explicit_parent_after_a_poisoned_second_revote() {
+    // TXE: FIRST_BALLOT, REVOTE, SECOND_REVOTE, then SECOND_REVOTE_SIBLING (names entry 1, saw three inputs).
+    assert_eq!(
+        select(&[
+            good(1, None),
+            good(1, Some(0)),
+            poisoned(1, Some(1)),
+            good(1, Some(1))
+        ]),
+        vec![3],
+        "the sibling names the last usable entry, which is behind the unusable latest one"
+    );
+}
+
+/// The case the contract refused before the explicit parent, and which froze the slot: a child that names the unusable
+/// latest entry as its parent (the literal head the old rule demanded) is committed by nobody now, and would be dropped.
+#[test]
+fn a_child_naming_the_unusable_latest_entry_is_dropped() {
+    assert_eq!(
+        select(&[poisoned(1, None), good(1, Some(0)), good(1, Some(1))]),
+        Vec::<usize>::new(),
+        "a slot poisoned before its first vote: children of the poisoned entry never count"
+    );
+    assert_eq!(
+        select(&[good(1, None), poisoned(1, Some(0)), good(1, Some(1))]),
+        vec![0],
+        "a slot poisoned after a vote: the vote stays and a child of the poisoned entry is dropped"
+    );
+}
+
+/// Naming an older usable entry, or none on a slot that has one, is committed and dropped; the sender has to name the end of
+/// the chain, which it can read because a client reads the bytes of every entry it is about to extend.
+#[test]
+fn a_parent_older_than_the_last_usable_entry_does_not_count() {
+    assert_eq!(
+        select(&[good(1, None), good(1, Some(0)), good(1, Some(0))]),
+        vec![1]
+    );
+    assert_eq!(
+        select(&[good(1, None), good(1, Some(0)), good(1, None)]),
+        vec![1]
+    );
+}
+
 /// A parent belonging to another slot is not this slot's head, so it is dropped. `CRISPProgram`
 /// refuses one as well, by keying its commitments on the slot.
 #[test]

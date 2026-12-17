@@ -18,6 +18,7 @@ import {
   getFoldRecursiveVerificationKey,
   getBaseVerificationKeys,
   verifyBaseProofs,
+  prepareBallot,
 } from '../src/vote'
 import { getZkInputsGenerator } from '../src/encoding'
 import { publicKeyToAddress, sign, signMessage } from 'viem/accounts'
@@ -323,6 +324,60 @@ describe('Vote', () => {
 
       // Replaced, not added: the published ciphertext decrypts to the new ballot alone.
       expect(decryptVote(prepared.encryptedVote, secretKey, updated.length)).toEqual(updated.map(BigInt))
+    })
+  })
+
+  // A vote opens nothing of its parent: the parent's commitment is a public input that the circuit compares
+  // only for a mask. A client that cannot read the parent's bytes yet (an Aztec epoch not proven) names it by the
+  // commitment the chain recorded.
+  describe('a vote over a parent known by its commitment', () => {
+    const parentCommitment = `0x${'0'.repeat(62)}2a` as const
+
+    it('Should build the vote, replace the slot, and prove with the parent commitment as a public input', { timeout: 300000 }, async () => {
+      const updated: Vote = [0, 4, 0]
+      const prepared = await prepareBallot({
+        censusMode: 'merkle',
+        vote: updated,
+        publicKey,
+        merkleLeaves: leaves,
+        balance,
+        slotAddress: address,
+        isMaskVote: false,
+        numOptions: updated.length,
+        previousCommitment: parentCommitment,
+        previousIndex: 3,
+      })
+
+      expect(prepared.parentIndexPlusOne).toBe(4)
+      expect(prepared.circuitInputs.is_first_vote).toBe(false)
+      expect(BigInt(prepared.circuitInputs.prev_ct_commitment)).toBe(0x2an)
+      expect(decryptVote(prepared.encryptedVote, secretKey, updated.length)).toEqual(updated.map(BigInt))
+
+      const digest = keccak256(concat([prepared.ctCommitment, numberToHex(e3Id, { size: 32 })]))
+      const ballotSignature = await sign({ hash: digest, privateKey: ECDSA_PRIVATE_KEY, to: 'hex' })
+      const base = await sdk.finishBallotBase(prepared, digest, ballotSignature)
+
+      // prev_ct_commitment is public input 0 and is_first_vote public input 5.
+      expect(BigInt(base.crisp.publicInputs[0])).toBe(0x2an)
+      expect(BigInt(base.crisp.publicInputs[5])).toBe(0n)
+      expect(await verifyBaseProofs(base)).toBe(true)
+    })
+
+    it('Should refuse a mask, which has to open its parent', async () => {
+      await expect(
+        prepareBallot({
+          censusMode: 'merkle',
+          vote,
+          publicKey,
+          merkleLeaves: leaves,
+          balance,
+          slotAddress: address,
+          isMaskVote: true,
+          numOptions: vote.length,
+          previousCommitment: parentCommitment,
+          previousIndex: 0,
+        }),
+      ).rejects.toThrow(/mask/)
     })
   })
 

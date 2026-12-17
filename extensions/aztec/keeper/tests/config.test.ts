@@ -6,6 +6,8 @@
 
 import { describe, expect, it } from 'vitest'
 
+import { parseEther, parseGwei } from 'viem'
+
 import { loadConfig } from '../src/config'
 
 const env = {
@@ -51,5 +53,37 @@ describe('loadConfig', () => {
   it('rejects a malformed key and a bad interval', () => {
     expect(() => loadConfig({ ...env, KEEPER_L1_PRIVATE_KEY: '0x1234' })).toThrow(/32-byte/)
     expect(() => loadConfig({ ...env, KEEPER_POLL_INTERVAL_MS: '0' })).toThrow(/positive integer/)
+  })
+
+  it('defaults the L1 fee policy and the spend bounds to mainnet-shaped values, and reads them from the environment', () => {
+    const config = loadConfig(env)
+    expect(config.feePolicy).toMatchObject({ minTip: parseGwei('0.1'), maxTip: parseGwei('3'), maxFeePerGas: parseGwei('80') })
+    expect(config.limits).toEqual({
+      l1WeiPerRound: parseEther('0.05'),
+      l1WeiPerDay: parseEther('0.15'),
+      aztecTxPerRound: 12,
+      aztecTxPerDay: 60,
+    })
+    expect(config.logWindow).toBe(5000n)
+    expect(config.reorgDepth).toBe(64n)
+
+    const set = loadConfig({
+      ...env,
+      KEEPER_L1_MAX_FEE_GWEI: '30',
+      KEEPER_MAX_ETH_PER_DAY: '0.4',
+      KEEPER_LOG_WINDOW: '1000',
+      KEEPER_STATE_FILE: '/var/lib/keeper/ledger.json',
+    })
+    expect(set.feePolicy.maxFeePerGas).toBe(parseGwei('30'))
+    expect(set.limits.l1WeiPerDay).toBe(parseEther('0.4'))
+    expect(set.logWindow).toBe(1000n)
+    expect(set.stateFile).toBe('/var/lib/keeper/ledger.json')
+  })
+
+  it('refuses a fee policy that contradicts itself and a bound that is not a number', () => {
+    expect(() => loadConfig({ ...env, KEEPER_L1_MIN_TIP_GWEI: '5', KEEPER_L1_MAX_TIP_GWEI: '1' })).toThrow(/MIN_TIP/)
+    expect(() => loadConfig({ ...env, KEEPER_L1_MAX_TIP_GWEI: '100', KEEPER_L1_MAX_FEE_GWEI: '50' })).toThrow(/MAX_TIP/)
+    expect(() => loadConfig({ ...env, KEEPER_MAX_ETH_PER_ROUND: 'lots' })).toThrow(/KEEPER_MAX_ETH_PER_ROUND/)
+    expect(() => loadConfig({ ...env, KEEPER_LOG_WINDOW: '0' })).toThrow(/KEEPER_LOG_WINDOW/)
   })
 })
