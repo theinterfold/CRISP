@@ -1136,6 +1136,15 @@ const buildCrispParams = async (
     )
 
   const domain = network.mainnet ? MAINNET.zkpassportDomain : (option('zkpassport-domain') ?? ZKPASSPORT_DOMAIN)
+  // The registry is an immutable constructor argument and the contract's registrations read it from the node: one that does not exist on the
+  // network leaves every registration failing with "No contract is deployed at …". The local network's registry is only the default on a local L1.
+  const localL1 = network.l1ChainId === 31337
+  if (!network.mainnet && !localL1 && option('registry') === undefined) {
+    throw new Error(
+      '--registry is required on a network other than the mainnet and a local one: the default is the local network registry, which does not exist there ' +
+        "(the Aztec testnet's is ZKPassport's TESTNET_REGISTRY_ADDRESS, 0x019de2b2…0f30)",
+    )
+  }
   const registry = network.mainnet
     ? parseAztecAddress(MAINNET.registry, 'the mainnet registry')
     : parseAztecAddress(option('registry') ?? LOCAL_NETWORK_REGISTRY_ADDRESS.toString(), '--registry')
@@ -1188,6 +1197,7 @@ const buildCrispParams = async (
     check(chainId === network.l1ChainId, 'the server serves this L1 chain', `server chain ${chainId}, node L1 chain ${network.l1ChainId}`)
   if (program !== undefined && program !== null)
     check(getAddress(program) === l1Program, 'the server serves this L1 program', `server program ${program}, --l1-program ${l1Program}`)
+  check((await network.node.getContract(params.zkpassportRegistry)) !== undefined, 'the ZKPassport registry has a contract on this node', params.zkpassportRegistry.toString())
   if (network.mainnet) check(!isDevKeyAddress(signerAddress), 'the availability signer is not a well-known development key', signerAddress)
   note(
     'constructor values',
