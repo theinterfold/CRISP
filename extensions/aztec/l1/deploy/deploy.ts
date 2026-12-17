@@ -5,7 +5,7 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
 import { connect } from './context'
-import { namedConstructorArgs } from './constructor-args'
+import { namedConstructorArgs, positionalConstructorArgs } from './constructor-args'
 import { assertReviewedInputs, crossCheckMainnet } from './mainnet'
 import { type AztecBridge, localAztecBridge, readCrispDeployment, readDeployment, SEPOLIA_AZTEC, storeDeployment } from './networks'
 import { DRY_RUN_HINT, isMainnetRules, sendEnabled } from './safety'
@@ -108,7 +108,7 @@ async function availabilityInputs(ethers: any, chain: string, mainnet: boolean, 
     }
   }
   const imageId: string = await new ethers.Contract(verifier, ['function imageId() view returns (bytes32)'], deployer).imageId()
-  const pinned = process.env.OPENVM_AVAIL_IMAGE_ID
+  const pinned = mainnet ? required('OPENVM_AVAIL_IMAGE_ID') : process.env.OPENVM_AVAIL_IMAGE_ID
   if (pinned && pinned.toLowerCase() !== imageId.toLowerCase()) {
     throw new Error(`The availability verifier accepts image id ${imageId}, not OPENVM_AVAIL_IMAGE_ID ${pinned}`)
   }
@@ -126,9 +126,9 @@ async function availabilityInputs(ethers: any, chain: string, mainnet: boolean, 
  *   (`validate` reverts below it); 0 disables the check. Default: 0 on localhost, 10800 on Sepolia.
  * - `CRISP_OUTPUT_PIPELINE_BUDGET`: seconds the compute window must cover on top of that, for the compute side after the root
  *   is on L1. Default: 0 on localhost, 3600 on Sepolia.
- * - `OPENVM_AVAIL_RECEIPT_VERIFIER`, `OPENVM_AVAIL_IMAGE_ID` (optional, must equal that verifier's `imageId()`), `AVAIL_BRIDGE`,
+ * - `OPENVM_AVAIL_RECEIPT_VERIFIER`, `OPENVM_AVAIL_IMAGE_ID` (must equal that verifier's `imageId()`; required on mainnet, optional elsewhere), `AVAIL_BRIDGE`,
  *   `AVAIL_VECTORX`: the availability guest's receipt verifier and the Avail bridge and VectorX a round's cover is checked against
- *   (`CRISPRemoteProgram.verify`). Required on Sepolia and mainnet; the localhost default deploys stand-ins
+ *   (`CRISPRemoteProgram.verify`). Required on Sepolia and mainnet, where the first two are not pinned in `mainnet-inputs.json` yet, so mainnet refuses; the localhost default deploys stand-ins
  *   (`StrictOpenVmReceiptVerifier`, `MockVectorx`, `MockAvailBridge`), which accept only the receipt a test configured, so a
  *   localhost round with inputs needs a proof tail that its server does not produce yet.
  * - `CRISP_ALLOW_MOCK_DOCUMENTS` (`zkpassport` only): whether rounds may accept ZKPassport mock documents. Default: true on
@@ -336,7 +336,7 @@ export async function deploy(): Promise<void> {
       )
     }
   } else {
-    const args = Object.values(constructorArgs)
+    const args = positionalConstructorArgs(factory.interface.deploy.inputs, constructorArgs)
     if (mainnet) {
       const shown = Object.entries(constructorArgs).map(([name, value]) => `${name}: ${value}`)
       console.log(`Constructor arguments:\n  ${shown.join('\n  ')}`)

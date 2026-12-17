@@ -8,6 +8,7 @@
 
 import { expect } from 'chai'
 import { network } from 'hardhat'
+import { programArgs } from '../deploy/constructor-args'
 import { deployAvailMocks, deployAztec, MOCK_PARAMS_HASH, ROLLUP_VERSION } from './utils'
 
 const { ethers } = await network.connect('mainnetSim')
@@ -35,23 +36,28 @@ async function deploy(contract: 'CRISPAztecProgram' | 'CRISPAztecVotesProgram', 
   const receiptVerifier = await ethers.deployContract('MockOpenVmReceiptVerifier')
   const dataAvailability = await ethers.deployContract('MockDataAvailabilityVerifier')
   const { availVerifier, vectorx, availBridge } = await deployAvailMocks(ethers)
-  return ethers.deployContract(contract, [
-    owner.address,
-    receiptVerifier.target,
-    await receiptVerifier.imageId(),
-    dataAvailability.target,
-    minVotingDuration,
-    remoteFinalityWindow,
-    outputPipelineBudget,
-    availVerifier.target,
-    await availVerifier.imageId(),
-    availBridge.target,
-    vectorx.target,
-    inbox.target,
-    outbox.target,
-    ROLLUP_VERSION,
-    ...(contract === 'CRISPAztecProgram' ? [allowMockDocuments, expectedParamsHash] : []),
-  ])
+  return ethers.deployContract(
+    contract,
+    programArgs(
+      {
+        initialOwner: owner.address,
+        openVmVerifier: await receiptVerifier.getAddress(),
+        imageId: await receiptVerifier.imageId(),
+        dataAvailabilityVerifier: await dataAvailability.getAddress(),
+        minVotingDuration,
+        remoteFinalityWindow,
+        outputPipelineBudget,
+        availReceiptVerifier: await availVerifier.getAddress(),
+        availImageId: await availVerifier.imageId(),
+        availBridge: await availBridge.getAddress(),
+        vectorx: await vectorx.getAddress(),
+        inbox: await inbox.getAddress(),
+        outbox: await outbox.getAddress(),
+        rollupVersion: ROLLUP_VERSION,
+      },
+      contract === 'CRISPAztecProgram' ? { allowMockDocuments, expectedParamsHash } : undefined,
+    ),
+  )
 }
 
 for (const contract of ['CRISPAztecProgram', 'CRISPAztecVotesProgram'] as const) {

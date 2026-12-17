@@ -5,11 +5,11 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 pragma solidity >=0.8.27;
 
-import { CRISPRemoteProgram, IAvailBridgeVectorx, IVectorxCommitments } from "@crisp-e3/extension-core/contracts/CRISPRemoteProgram.sol";
+import { AvailConfig, CRISPRemoteProgram } from "@crisp-e3/extension-core/contracts/CRISPRemoteProgram.sol";
 import { CRISPRemoteMessages } from "@crisp-e3/extension-core/contracts/CRISPRemoteMessages.sol";
 import { IOpenVmReceiptVerifier } from "@interfold/contracts/contracts/interfaces/IOpenVmReceiptVerifier.sol";
 import { IDataAvailabilityVerifier } from "@interfold/contracts/contracts/interfaces/IDataAvailabilityVerifier.sol";
-import { AztecDataStructures, IAztecInbox, IAztecOutbox } from "./interfaces/IAztecMessageBridge.sol";
+import { AztecBridgeConfig, AztecDataStructures, IAztecInbox, IAztecOutbox } from "./interfaces/IAztecMessageBridge.sol";
 
 /// @title CRISPAztecTransport
 /// @notice The Aztec bridge shared by the CRISP programs whose ballots are cast on Aztec.
@@ -51,9 +51,7 @@ abstract contract CRISPAztecTransport is CRISPRemoteProgram {
   /// @notice A message was inserted into the Aztec Inbox. `index` is the leaf index the L2 contract consumes it with.
   event L1ToL2MessageSent(uint256 indexed e3Id, bytes32 content, bytes32 leaf, uint256 index);
 
-  /// @param _inbox Aztec Inbox of the target rollup.
-  /// @param _outbox Aztec Outbox of the target rollup.
-  /// @param _rollupVersion Rollup version; refused unless both bridge contracts report it.
+  /// @param _aztec `inbox` and `outbox` of the target rollup and its `rollupVersion`; refused unless both bridge contracts report it.
   /// @dev Remaining parameters: see {CRISPRemoteProgram}.
   constructor(
     address _initialOwner,
@@ -63,13 +61,8 @@ abstract contract CRISPAztecTransport is CRISPRemoteProgram {
     uint256 _minVotingDuration,
     uint256 _remoteFinalityWindow,
     uint256 _outputPipelineBudget,
-    IOpenVmReceiptVerifier _availReceiptVerifier,
-    bytes32 _availImageId,
-    IAvailBridgeVectorx _availBridge,
-    IVectorxCommitments _vectorx,
-    IAztecInbox _inbox,
-    IAztecOutbox _outbox,
-    uint256 _rollupVersion
+    AvailConfig memory _avail,
+    AztecBridgeConfig memory _aztec
   )
     CRISPRemoteProgram(
       _initialOwner,
@@ -79,23 +72,20 @@ abstract contract CRISPAztecTransport is CRISPRemoteProgram {
       _minVotingDuration,
       _remoteFinalityWindow,
       _outputPipelineBudget,
-      _availReceiptVerifier,
-      _availImageId,
-      _availBridge,
-      _vectorx
+      _avail
     )
   {
-    if (address(_inbox) == address(0)) revert InboxAddressZero();
-    if (address(_outbox) == address(0)) revert OutboxAddressZero();
-    uint256 inboxVersion = _inbox.VERSION();
-    uint256 outboxVersion = _outbox.VERSION();
-    if (inboxVersion != _rollupVersion || outboxVersion != _rollupVersion) {
-      revert RollupVersionMismatch(_rollupVersion, inboxVersion, outboxVersion);
+    if (address(_aztec.inbox) == address(0)) revert InboxAddressZero();
+    if (address(_aztec.outbox) == address(0)) revert OutboxAddressZero();
+    uint256 inboxVersion = _aztec.inbox.VERSION();
+    uint256 outboxVersion = _aztec.outbox.VERSION();
+    if (inboxVersion != _aztec.rollupVersion || outboxVersion != _aztec.rollupVersion) {
+      revert RollupVersionMismatch(_aztec.rollupVersion, inboxVersion, outboxVersion);
     }
 
-    inbox = _inbox;
-    outbox = _outbox;
-    rollupVersion = _rollupVersion;
+    inbox = _aztec.inbox;
+    outbox = _aztec.outbox;
+    rollupVersion = _aztec.rollupVersion;
   }
 
   /// @notice Set the Aztec address of the `crisp_aztec` contract. One time.

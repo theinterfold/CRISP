@@ -111,11 +111,13 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
       await live.appVmCommit(),
     )
     await availVerifier.waitForDeployment()
+    const availAddress = await availVerifier.getAddress()
 
     env = {
       ...process.env,
       ...MAINNET_ENV,
-      OPENVM_AVAIL_RECEIPT_VERIFIER: await availVerifier.getAddress(),
+      OPENVM_AVAIL_RECEIPT_VERIFIER: availAddress,
+      OPENVM_AVAIL_IMAGE_ID: await new Contract(availAddress, ['function imageId() view returns (bytes32)'], provider).imageId(),
       PRIVATE_KEY: owner.privateKey,
       CRISP_INITIAL_OWNER: owner.address,
       LOCAL_FORK_URL: forkUrl,
@@ -166,7 +168,11 @@ describe('Mainnet L1 sequence on an anvil fork', function () {
     const otherVectorx = run('deploy', { ...SEND, AVAIL_VECTORX: MAINNET_ENV.AVAIL_BRIDGE })
     expect(otherVectorx.ok).to.equal(false)
     expect(otherVectorx.output).to.contain('AVAIL_VECTORX is the VectorX of the data-availability verifier')
-    const computeAsAvail = run('deploy', { ...SEND, OPENVM_AVAIL_RECEIPT_VERIFIER: MAINNET_ENV.OPENVM_RECEIPT_VERIFIER })
+    const computeAsAvail = run('deploy', {
+      ...SEND,
+      OPENVM_AVAIL_RECEIPT_VERIFIER: MAINNET_ENV.OPENVM_RECEIPT_VERIFIER,
+      OPENVM_AVAIL_IMAGE_ID: MAINNET_ENV.OPENVM_IMAGE_ID,
+    })
     expect(computeAsAvail.ok).to.equal(false)
     expect(computeAsAvail.output).to.contain('The availability guest is the compute guest')
     const votes = run('deploy', { ...SEND, CRISP_AZTEC_KIND: 'votes' })

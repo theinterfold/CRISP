@@ -37,39 +37,53 @@
         "type": "uint256"
       },
       {
-        "internalType": "contract IOpenVmReceiptVerifier",
-        "name": "_availReceiptVerifier",
-        "type": "address"
+        "components": [
+          {
+            "internalType": "contract IOpenVmReceiptVerifier",
+            "name": "availReceiptVerifier",
+            "type": "address"
+          },
+          {
+            "internalType": "bytes32",
+            "name": "availImageId",
+            "type": "bytes32"
+          },
+          {
+            "internalType": "contract IAvailBridgeVectorx",
+            "name": "availBridge",
+            "type": "address"
+          },
+          {
+            "internalType": "contract IVectorxCommitments",
+            "name": "vectorx",
+            "type": "address"
+          }
+        ],
+        "internalType": "struct AvailConfig",
+        "name": "_avail",
+        "type": "tuple"
       },
       {
-        "internalType": "bytes32",
-        "name": "_availImageId",
-        "type": "bytes32"
-      },
-      {
-        "internalType": "contract IAvailBridgeVectorx",
-        "name": "_availBridge",
-        "type": "address"
-      },
-      {
-        "internalType": "contract IVectorxCommitments",
-        "name": "_vectorx",
-        "type": "address"
-      },
-      {
-        "internalType": "contract IAztecInbox",
-        "name": "_inbox",
-        "type": "address"
-      },
-      {
-        "internalType": "contract IAztecOutbox",
-        "name": "_outbox",
-        "type": "address"
-      },
-      {
-        "internalType": "uint256",
-        "name": "_rollupVersion",
-        "type": "uint256"
+        "components": [
+          {
+            "internalType": "contract IAztecInbox",
+            "name": "inbox",
+            "type": "address"
+          },
+          {
+            "internalType": "contract IAztecOutbox",
+            "name": "outbox",
+            "type": "address"
+          },
+          {
+            "internalType": "uint256",
+            "name": "rollupVersion",
+            "type": "uint256"
+          }
+        ],
+        "internalType": "struct AztecBridgeConfig",
+        "name": "_aztec",
+        "type": "tuple"
       },
       {
         "internalType": "bool",

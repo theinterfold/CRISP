@@ -6,7 +6,7 @@
 
 // Sends real ROUND and KEY messages through the Inbox of a running Aztec local network and reads them back from the
 // Inbox's own event: the Inbox, not a test double, decides whether the actor, content and secret hash are acceptable.
-// Interfold, the OpenVM verifier and the data-availability verifier are the test doubles from `contracts/test`.
+// Interfold, the OpenVM verifiers, the data-availability verifier, VectorX and the Avail bridge are the test doubles from `contracts/test`.
 //
 //   aztec start --local-network     # node :8080, anvil :8545
 //   pnpm -C extensions/aztec/l1 check:network
@@ -14,6 +14,7 @@
 // Consuming an L2 -> L1 ROOT message needs a closed round on the L2 contract; that part is exercised by the end-to-end
 // flow (`extensions/aztec/keeper`), not here.
 import hre from 'hardhat'
+import { programArgs } from '../deploy/constructor-args'
 import { localAztecBridge } from '../deploy/networks'
 
 const L2_PROGRAM = '0x0000000000000000000000000000000000000000000000000000000000c0ffee'
@@ -38,20 +39,31 @@ async function main() {
   const receiptVerifier = await ethers.deployContract('MockOpenVmReceiptVerifier')
   const dataAvailability = await ethers.deployContract('MockDataAvailabilityVerifier')
   const interfold = await ethers.deployContract('MockInterfold')
-  const program = await ethers.deployContract('CRISPAztecProgram', [
-    await deployer.getAddress(),
-    await receiptVerifier.getAddress(),
-    await receiptVerifier.imageId(),
-    await dataAvailability.getAddress(),
-    0n,
-    0n,
-    0n,
-    bridge.inbox,
-    bridge.outbox,
-    bridge.rollupVersion,
-    true,
-    ethers.keccak256(await interfold.e3ProgramParams()),
-  ])
+  const availVerifier = await ethers.deployContract('StrictOpenVmReceiptVerifier', [ethers.id('CRISP_AVAIL_COVER_LOCAL_CHECK')])
+  const vectorx = await ethers.deployContract('MockVectorx')
+  const availBridge = await ethers.deployContract('MockAvailBridge', [await vectorx.getAddress()])
+  const program = await ethers.deployContract(
+    'CRISPAztecProgram',
+    programArgs(
+      {
+        initialOwner: await deployer.getAddress(),
+        openVmVerifier: await receiptVerifier.getAddress(),
+        imageId: await receiptVerifier.imageId(),
+        dataAvailabilityVerifier: await dataAvailability.getAddress(),
+        minVotingDuration: 0n,
+        remoteFinalityWindow: 0n,
+        outputPipelineBudget: 0n,
+        availReceiptVerifier: await availVerifier.getAddress(),
+        availImageId: await availVerifier.imageId(),
+        availBridge: await availBridge.getAddress(),
+        vectorx: await vectorx.getAddress(),
+        inbox: bridge.inbox,
+        outbox: bridge.outbox,
+        rollupVersion: bridge.rollupVersion,
+      },
+      { allowMockDocuments: true, expectedParamsHash: ethers.keccak256(await interfold.e3ProgramParams()) },
+    ),
+  )
   await (await interfold.registerE3Program(await program.getAddress())).wait()
   await (await program.bindInterfold(await interfold.getAddress())).wait()
   await (await program.setL2Program(L2_PROGRAM)).wait()

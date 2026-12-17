@@ -85,9 +85,6 @@ const config: HardhatUserConfig = {
     settings: {
       evmVersion: 'paris',
       optimizer: { enabled: true, runs: 1 },
-      // The program constructors take 14 to 16 inputs (the four availability immutables are separate inputs so that each has a
-      // same-named getter for `deploy/constructor-args.ts`); the legacy code generator overflows the stack decoding them.
-      viaIR: true,
       metadata: { bytecodeHash: 'none' },
     },
   },

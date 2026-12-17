@@ -11,6 +11,7 @@
 
 import { readFileSync } from 'node:fs'
 import { expect } from 'chai'
+import { programArgs } from '../deploy/constructor-args'
 import {
   abiCoder,
   AVAIL_IMAGE_ID,
@@ -283,6 +284,25 @@ describe('Availability cover', function () {
       it('refuses a receipt for fewer commitments', () => refuses((p) => ({ commitments: p.commitments.slice(0, 1) })))
     })
 
+    it('still checks the compute proof for a round with inputs and a valid cover', async function () {
+      const f = await deployFixture()
+      const e3Id = await openRound(f, 7n)
+      const p = await prove(f, e3Id, 7n, await ranges(f, 2))
+      const proof = ethers.concat([p.computeTuple, p.tail])
+      expect(await call(f, e3Id, proof)).to.equal(true)
+      // Another root or params in the compute tuple.
+      const paramsHash = ethers.keccak256(await f.interfold.e3ProgramParams())
+      const otherRoot = abiCoder.encode(['bytes', 'bytes32', 'bytes32'], ['0x1234', paramsHash, ethers.id('other root')])
+      await expect(call(f, e3Id, ethers.concat([otherRoot, p.tail]))).to.be.revertedWithCustomError(f.program, 'InvalidComputeContext')
+      const otherParams = abiCoder.encode(['bytes', 'bytes32', 'bytes32'], ['0x1234', ethers.id('params'), INPUT_ROOT])
+      await expect(call(f, e3Id, ethers.concat([otherParams, p.tail]))).to.be.revertedWithCustomError(f.program, 'InvalidComputeContext')
+      // Another output than the one the compute guest proved.
+      await expect(f.program.verify.staticCall(e3Id, ethers.id('other output'), OUTPUT_COMMITMENT, proof)).to.be.revertedWithCustomError(
+        f.receiptVerifier,
+        'UnexpectedJournalDigest',
+      )
+    })
+
     it('refuses a receipt of another image and another seal', async function () {
       const f = await deployFixture()
       const e3Id = await openRound(f, 7n)
@@ -511,22 +531,25 @@ describe('Availability cover', function () {
   describe('constructor', function () {
     async function deployWith(f: F, overrides: Partial<Record<'verifier' | 'imageId' | 'bridge' | 'vectorx', string>>) {
       const [owner] = await ethers.getSigners()
-      return ethers.deployContract('CRISPAztecVotesProgram', [
-        owner.address,
-        f.receiptVerifier.target,
-        await f.receiptVerifier.imageId(),
-        f.dataAvailability.target,
-        0n,
-        0n,
-        0n,
-        overrides.verifier ?? f.availVerifier.target,
-        overrides.imageId ?? (await f.availVerifier.imageId()),
-        overrides.bridge ?? f.availBridge.target,
-        overrides.vectorx ?? f.vectorx.target,
-        f.inbox.target,
-        f.outbox.target,
-        ROLLUP_VERSION,
-      ])
+      return ethers.deployContract(
+        'CRISPAztecVotesProgram',
+        programArgs({
+          initialOwner: owner.address,
+          openVmVerifier: f.receiptVerifier.target as string,
+          imageId: await f.receiptVerifier.imageId(),
+          dataAvailabilityVerifier: f.dataAvailability.target as string,
+          minVotingDuration: 0n,
+          remoteFinalityWindow: 0n,
+          outputPipelineBudget: 0n,
+          availReceiptVerifier: overrides.verifier ?? (f.availVerifier.target as string),
+          availImageId: overrides.imageId ?? (await f.availVerifier.imageId()),
+          availBridge: overrides.bridge ?? (f.availBridge.target as string),
+          vectorx: overrides.vectorx ?? (f.vectorx.target as string),
+          inbox: f.inbox.target as string,
+          outbox: f.outbox.target as string,
+          rollupVersion: ROLLUP_VERSION,
+        }),
+      )
     }
 
     it('exposes every availability input through a getter of its name', async function () {

@@ -26,7 +26,15 @@ interface Params {
 
 /** `CRISPProgram`'s 7-field `customParams`. */
 function votesParams(p: Params): string {
-  const { token, minVotingPower = 1_000n, numOptions = 3n, creditMode = CUSTOM, credits = 0n, censusMode = ONCHAIN, requestedDivisor = 0n } = p
+  const {
+    token,
+    minVotingPower = 1_000n,
+    numOptions = 3n,
+    creditMode = CUSTOM,
+    credits = 0n,
+    censusMode = ONCHAIN,
+    requestedDivisor = 0n,
+  } = p
   return abiCoder.encode(
     ['address', 'uint256', 'uint256', 'uint8', 'uint256', 'uint256', 'uint256'],
     [token, minVotingPower, numOptions, creditMode, credits, censusMode, requestedDivisor],
@@ -207,10 +215,7 @@ describe('CRISPAztecVotesProgram', function () {
       for (const [i, slot] of [alice, bob].entries()) {
         const weight = await f.program.weightOf(e3Id, slot)
         const content = sha256ToField(
-          abiCoder.encode(
-            ['uint256', 'uint256', 'uint256', 'uint256'],
-            [4n, BigInt.asUintN(96, e3Id), BigInt(slot), weight],
-          ),
+          abiCoder.encode(['uint256', 'uint256', 'uint256', 'uint256'], [4n, BigInt.asUintN(96, e3Id), BigInt(slot), weight]),
         )
         expect(events[i].args.slot).to.equal(slot)
         expect(events[i].args.weight).to.equal(weight)

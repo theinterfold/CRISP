@@ -6,6 +6,7 @@
 
 import { readFileSync } from 'node:fs'
 import { expect } from 'chai'
+import { type ProgramSettings, programArgs } from '../deploy/constructor-args'
 import {
   abiCoder,
   customParams,
@@ -33,6 +34,33 @@ async function request(f: Awaited<ReturnType<typeof deployFixture>>, params = cu
   const e3Id = await f.interfold.request.staticCall(await f.program.getAddress(), inputWindow, params)
   const tx = await f.interfold.request(await f.program.getAddress(), inputWindow, params)
   return { e3Id: BigInt(e3Id), inputWindow, tx, receipt: await tx.wait() }
+}
+
+/** A `CRISPAztecProgram` on `f`'s stand-ins, with the given settings replaced. */
+function deployProgram(f: Awaited<ReturnType<typeof deployFixture>>, initialOwner: string, overrides: Partial<ProgramSettings>) {
+  return ethers.deployContract(
+    'CRISPAztecProgram',
+    programArgs(
+      {
+        initialOwner,
+        openVmVerifier: f.receiptVerifier.target as string,
+        imageId: overrides.imageId!,
+        dataAvailabilityVerifier: f.dataAvailability.target as string,
+        minVotingDuration: 0n,
+        remoteFinalityWindow: 0n,
+        outputPipelineBudget: 0n,
+        availReceiptVerifier: f.availVerifier.target as string,
+        availImageId: overrides.availImageId!,
+        availBridge: f.availBridge.target as string,
+        vectorx: f.vectorx.target as string,
+        inbox: f.inbox.target as string,
+        outbox: f.outbox.target as string,
+        rollupVersion: ROLLUP_VERSION,
+        ...overrides,
+      },
+      { allowMockDocuments: true, expectedParamsHash: MOCK_PARAMS_HASH },
+    ),
+  )
 }
 
 /** The id the remote chain knows an E3 by: the low 96 bits (`CRISPRemoteProgram.remoteRoundId`). */
@@ -84,24 +112,7 @@ describe('CRISPAztecProgram', function () {
       const imageId = await f.receiptVerifier.imageId()
       const availImageId = await f.availVerifier.imageId()
       const deploy = (inbox: string, outbox: string, version: bigint) =>
-        ethers.deployContract('CRISPAztecProgram', [
-          owner.address,
-          f.receiptVerifier.target,
-          imageId,
-          f.dataAvailability.target,
-          0n,
-          0n,
-          0n,
-          f.availVerifier.target,
-          availImageId,
-          f.availBridge.target,
-          f.vectorx.target,
-          inbox,
-          outbox,
-          version,
-          true,
-          MOCK_PARAMS_HASH,
-        ])
+        deployProgram(f, owner.address, { imageId, availImageId, inbox, outbox, rollupVersion: version })
 
       await expect(deploy(await f.inbox.getAddress(), await f.outbox.getAddress(), ROLLUP_VERSION + 1n)).to.be.revertedWithCustomError(
         f.program,
@@ -123,24 +134,7 @@ describe('CRISPAztecProgram', function () {
       const [owner] = await ethers.getSigners()
       const availImageId = await f.availVerifier.imageId()
       const deploy = (imageId: string, minVotingDuration: bigint) =>
-        ethers.deployContract('CRISPAztecProgram', [
-          owner.address,
-          f.receiptVerifier.target,
-          imageId,
-          f.dataAvailability.target,
-          minVotingDuration,
-          0n,
-          0n,
-          f.availVerifier.target,
-          availImageId,
-          f.availBridge.target,
-          f.vectorx.target,
-          f.inbox.target,
-          f.outbox.target,
-          ROLLUP_VERSION,
-          true,
-          MOCK_PARAMS_HASH,
-        ])
+        deployProgram(f, owner.address, { imageId, availImageId, minVotingDuration })
       await expect(deploy(ethers.ZeroHash, 0n)).to.be.revertedWithCustomError(f.program, 'InvalidImageId')
       await expect(deploy(await f.receiptVerifier.imageId(), 59n * 60n)).to.be.revertedWithCustomError(
         f.program,

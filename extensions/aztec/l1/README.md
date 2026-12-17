@@ -59,7 +59,10 @@ crisp_aztec.close_round ──ROOT──▶ Outbox ─ submitInputRoot ─▶ ve
   `AVAIL_BRIDGE` and `AVAIL_VECTORX` (required on Sepolia and mainnet; the local deploy records
   stand-in contracts that accept only what a test configures, so a local round with inputs needs a
   server that appends the cover). `deploy/mainnet-inputs.json` pins the bridge and VectorX; the
-  availability receipt verifier and image id are not pinned until the guest's image exists.
+  availability receipt verifier and image id are listed but empty until the guest's image exists,
+  and mainnet refuses while they are. The availability and Aztec constructor inputs are one struct
+  each (`AvailConfig`, `AztecBridgeConfig`); their fields keep the getter names, and
+  `deploy/constructor-args.ts` flattens them.
 - **Availability cover.** For a round with `numInputs > 0`, `verify` also checks a second OpenVM
   receipt (the availability guest, image `availImageId`, verifier `availReceiptVerifier`) proving
   every leaf of the delivered root has its ciphertext hash under a VectorX data-root commitment. The
@@ -74,9 +77,8 @@ crisp_aztec.close_round ──ROOT──▶ Outbox ─ submitInputRoot ─▶ ve
   receipt cannot be reused for another chain, program, round, root, count or range set.
   `availBridge.vectorx()` is re-read on every call: a bridge that moves to another VectorX fails
   closed (`BridgeVectorXChanged`). A round with no inputs needs no cover. The constructor refuses an
-  availability guest that is the compute guest (same image id or verifier). The contracts are built
-  with `viaIR` because the constructors take 14 to 16 inputs. Gas of the cover checks (excluding the
-  Halo2 verification, about 315k): see the PR description.
+  availability guest that is the compute guest (same image id or verifier). Gas of the cover checks
+  (excluding the Halo2 verification, about 315k): see the PR description.
 - **On chain id 1** the constructor refuses a zero `minVotingDuration`, `remoteFinalityWindow` or
   `outputPipelineBudget`, and `allowMockDocuments`.
 - **Ownership** is `Ownable2Step`. The owner's only powers are `bindInterfold` and `setL2Program`,

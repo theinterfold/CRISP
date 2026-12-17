@@ -6,20 +6,75 @@
 
 import type { ParamType } from 'ethers'
 
+const bare = (name: string) => name.replace(/^_/, '')
+
 /**
- * The constructor inputs of a compiled program as a name -> value map, in constructor order (a leading `_` is dropped:
- * `_inbox` is `inbox`, the name of the matching getter). Throws for an input `settings` has no value for, so a new
- * constructor parameter cannot be deployed, recorded or compared with a value that was never given.
+ * The names a constructor's inputs go by, in constructor order: a leading `_` is dropped (`_inbox` is `inbox`, the name of the
+ * matching getter), and a struct input stands for its fields (`_aztec` is `inbox`, `outbox`, `rollupVersion`, each named like its
+ * getter), so grouping inputs in a struct changes nothing for the name -> getter rule.
+ */
+export function constructorInputNames(inputs: readonly ParamType[]): string[] {
+  return inputs.flatMap((input) => (input.components ? constructorInputNames(input.components) : [bare(input.name)]))
+}
+
+/**
+ * The constructor inputs of a compiled program as a name -> value map, in constructor order (see {@link constructorInputNames}).
+ * Throws for an input `settings` has no value for, so a new constructor parameter cannot be deployed, recorded or compared with a
+ * value that was never given.
  *
  * Contract rule that follows: every constructor input (other than `_initialOwner`) needs a getter of the same name. The rerun
  * comparison in `deploy.ts` and the program facts of `register-calldata.ts` call it, and fail loudly when it is missing.
  */
 export function namedConstructorArgs(inputs: readonly ParamType[], settings: Record<string, unknown>): Record<string, unknown> {
   const args: Record<string, unknown> = {}
-  for (const input of inputs) {
-    const name = input.name.replace(/^_/, '')
-    if (settings[name] === undefined) throw new Error(`The deploy script has no value for the constructor input ${input.name}`)
+  for (const name of constructorInputNames(inputs)) {
+    if (settings[name] === undefined) throw new Error(`The deploy script has no value for the constructor input ${name}`)
     args[name] = settings[name]
   }
   return args
+}
+
+/** The positional arguments `deployContract` takes for `inputs`: a struct input becomes the array of its fields' values. */
+export function positionalConstructorArgs(inputs: readonly ParamType[], named: Record<string, unknown>): unknown[] {
+  return inputs.map((input) => (input.components ? positionalConstructorArgs(input.components, named) : named[bare(input.name)]))
+}
+
+/** What every program constructor takes, by the names of the getters: the one place the argument order of the tests and scripts lives. */
+export interface ProgramSettings {
+  initialOwner: string
+  openVmVerifier: string
+  imageId: string
+  dataAvailabilityVerifier: string
+  minVotingDuration: bigint
+  remoteFinalityWindow: bigint
+  outputPipelineBudget: bigint
+  availReceiptVerifier: string
+  availImageId: string
+  availBridge: string
+  vectorx: string
+  inbox: string
+  outbox: string
+  rollupVersion: bigint
+}
+
+/** `CRISPAztecProgram` adds the mock-document switch and the pinned parameter hash. */
+export interface PassportSettings {
+  allowMockDocuments: boolean
+  expectedParamsHash: string
+}
+
+/** The positional constructor arguments of `CRISPAztecVotesProgram`, or of `CRISPAztecProgram` when `passport` is given. */
+export function programArgs(s: ProgramSettings, passport?: PassportSettings): unknown[] {
+  return [
+    s.initialOwner,
+    s.openVmVerifier,
+    s.imageId,
+    s.dataAvailabilityVerifier,
+    s.minVotingDuration,
+    s.remoteFinalityWindow,
+    s.outputPipelineBudget,
+    [s.availReceiptVerifier, s.availImageId, s.availBridge, s.vectorx],
+    [s.inbox, s.outbox, s.rollupVersion],
+    ...(passport ? [passport.allowMockDocuments, passport.expectedParamsHash] : []),
+  ]
 }

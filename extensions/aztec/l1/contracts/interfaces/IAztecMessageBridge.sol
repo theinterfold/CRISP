@@ -5,6 +5,14 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 pragma solidity >=0.8.27;
 
+/// @notice The Aztec bridge a program serves: Inbox, Outbox and the rollup version both report. One constructor input; the fields
+/// are named like the public getters of `CRISPAztecTransport`, which the deploy tooling reads by name.
+struct AztecBridgeConfig {
+  IAztecInbox inbox;
+  IAztecOutbox outbox;
+  uint256 rollupVersion;
+}
+
 /// @notice The slice of Aztec's `DataStructures` (aztec-packages v6.0.0, `l1-contracts/src/core/libraries/DataStructures.sol`)
 /// that CRISP uses. Field order and types are the ABI the deployed Inbox and Outbox expect.
 library AztecDataStructures {

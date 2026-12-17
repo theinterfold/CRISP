@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { network } from 'hardhat'
 import type { HardhatEthers } from '@nomicfoundation/hardhat-ethers/types'
+import { type ProgramSettings, programArgs } from '../deploy/constructor-args'
 
 const connection = await network.connect()
 export const ethers: HardhatEthers = connection.ethers
@@ -147,24 +148,27 @@ export async function deployFixture(
   const dataAvailability = await ethers.deployContract('MockDataAvailabilityVerifier')
   const { availVerifier, vectorx, availBridge } = await deployAvailMocks()
   const interfold = await ethers.deployContract('MockInterfold')
-  const program = await ethers.deployContract(contract, [
-    await owner.getAddress(),
-    await receiptVerifier.getAddress(),
-    await receiptVerifier.imageId(),
-    await dataAvailability.getAddress(),
+  const settings: ProgramSettings = {
+    initialOwner: await owner.getAddress(),
+    openVmVerifier: await receiptVerifier.getAddress(),
+    imageId: await receiptVerifier.imageId(),
+    dataAvailabilityVerifier: await dataAvailability.getAddress(),
     minVotingDuration,
     remoteFinalityWindow,
     outputPipelineBudget,
-    await availVerifier.getAddress(),
-    await availVerifier.imageId(),
-    await availBridge.getAddress(),
-    await vectorx.getAddress(),
-    await inbox.getAddress(),
-    await outbox.getAddress(),
-    ROLLUP_VERSION,
-    // The ZKPassport program also pins the parameter set Interfold passes and gates mock documents.
-    ...(contract === 'CRISPAztecProgram' ? [allowMockDocuments, MOCK_PARAMS_HASH] : []),
-  ])
+    availReceiptVerifier: await availVerifier.getAddress(),
+    availImageId: await availVerifier.imageId(),
+    availBridge: await availBridge.getAddress(),
+    vectorx: await vectorx.getAddress(),
+    inbox: await inbox.getAddress(),
+    outbox: await outbox.getAddress(),
+    rollupVersion: ROLLUP_VERSION,
+  }
+  // The ZKPassport program also pins the parameter set Interfold passes and gates mock documents.
+  const program = await ethers.deployContract(
+    contract,
+    programArgs(settings, contract === 'CRISPAztecProgram' ? { allowMockDocuments, expectedParamsHash: MOCK_PARAMS_HASH } : undefined),
+  )
 
   await (await interfold.registerE3Program(await program.getAddress())).wait()
   if (bind) await (await program.bindInterfold(await interfold.getAddress())).wait()

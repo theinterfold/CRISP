@@ -35,6 +35,16 @@ interface IAvailBridgeVectorx {
   function vectorx() external view returns (address);
 }
 
+/// @notice The availability guest's receipt verifier and identity, and the Avail bridge and VectorX a cover is checked against.
+/// @dev One constructor input (the legacy code generator cannot decode the constructors of the programs with these as four more
+/// inputs); the fields are named like the public getters of {CRISPRemoteProgram}, which the deploy tooling reads by name.
+struct AvailConfig {
+  IOpenVmReceiptVerifier availReceiptVerifier;
+  bytes32 availImageId;
+  IAvailBridgeVectorx availBridge;
+  IVectorxCommitments vectorx;
+}
+
 /// @notice The BFV parameter blob Interfold passes to `validate` as `e3ProgramParams`.
 /// @dev Field order must match `CRISPProgram.sol` and `encode_bfv_params` (`crates/fhe-params/src/encoding.rs`).
 struct BfvParameters {
@@ -194,11 +204,9 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   /// @param _minVotingDuration 0 or {MIN_VOTING_DURATION}-or-more seconds; see {minVotingDuration}.
   /// @param _remoteFinalityWindow Seconds; see {remoteFinalityWindow}.
   /// @param _outputPipelineBudget Seconds; see {outputPipelineBudget}.
-  /// @param _availReceiptVerifier Receipt verifier of the availability guest; its `imageId()` must be `_availImageId`.
-  /// @param _availImageId Receipt identity of the availability guest; refused when it, or its verifier, is the compute
-  /// guest's.
-  /// @param _availBridge Avail bridge; its `vectorx()` must be `_vectorx`.
-  /// @param _vectorx VectorX contract the cover's data-root commitments are read from.
+  /// @param _avail The availability guest and Avail contracts: `availReceiptVerifier` (its `imageId()` must be `availImageId`),
+  /// `availImageId` (refused when it, or its verifier, is the compute guest's), `availBridge` (its `vectorx()` must be
+  /// `vectorx`) and `vectorx` (where the cover's data-root commitments are read from).
   constructor(
     address _initialOwner,
     IOpenVmReceiptVerifier _openVmVerifier,
@@ -207,19 +215,18 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
     uint256 _minVotingDuration,
     uint256 _remoteFinalityWindow,
     uint256 _outputPipelineBudget,
-    IOpenVmReceiptVerifier _availReceiptVerifier,
-    bytes32 _availImageId,
-    IAvailBridgeVectorx _availBridge,
-    IVectorxCommitments _vectorx
+    AvailConfig memory _avail
   ) Ownable(_initialOwner) {
     if (address(_openVmVerifier) == address(0)) revert OpenVmVerifierAddressZero();
     if (_imageId != _openVmVerifier.imageId()) revert InvalidImageId();
     if (address(_dataAvailabilityVerifier).code.length == 0) revert InvalidDataAvailabilityVerifier();
-    if (address(_availReceiptVerifier) == address(0)) revert AvailReceiptVerifierAddressZero();
-    if (_availImageId != _availReceiptVerifier.imageId()) revert AvailImageIdMismatch();
-    if (_availImageId == _imageId || address(_availReceiptVerifier) == address(_openVmVerifier)) revert AvailGuestNotDistinct();
-    if (address(_availBridge).code.length == 0) revert InvalidAvailBridge();
-    if (address(_vectorx).code.length == 0 || _availBridge.vectorx() != address(_vectorx)) revert InvalidVectorX();
+    if (address(_avail.availReceiptVerifier) == address(0)) revert AvailReceiptVerifierAddressZero();
+    if (_avail.availImageId != _avail.availReceiptVerifier.imageId()) revert AvailImageIdMismatch();
+    if (_avail.availImageId == _imageId || address(_avail.availReceiptVerifier) == address(_openVmVerifier)) {
+      revert AvailGuestNotDistinct();
+    }
+    if (address(_avail.availBridge).code.length == 0) revert InvalidAvailBridge();
+    if (address(_avail.vectorx).code.length == 0 || _avail.availBridge.vectorx() != address(_avail.vectorx)) revert InvalidVectorX();
     if (_minVotingDuration != 0 && _minVotingDuration < MIN_VOTING_DURATION) revert InvalidMinVotingDuration(_minVotingDuration);
     // Zero switches the timing checks off, which is for local networks only.
     if (block.chainid == 1 && (_minVotingDuration == 0 || _remoteFinalityWindow == 0 || _outputPipelineBudget == 0)) {
@@ -232,10 +239,10 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
     minVotingDuration = _minVotingDuration;
     remoteFinalityWindow = _remoteFinalityWindow;
     outputPipelineBudget = _outputPipelineBudget;
-    availReceiptVerifier = _availReceiptVerifier;
-    availImageId = _availImageId;
-    availBridge = _availBridge;
-    vectorx = _vectorx;
+    availReceiptVerifier = _avail.availReceiptVerifier;
+    availImageId = _avail.availImageId;
+    availBridge = _avail.availBridge;
+    vectorx = _avail.vectorx;
   }
 
   // ---------------------------------------------------------------------------------------------

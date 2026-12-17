@@ -8,11 +8,11 @@ pragma solidity >=0.8.27;
 import { Strings } from "@openzeppelin/contracts/utils/Strings.sol";
 import { IOpenVmReceiptVerifier } from "@interfold/contracts/contracts/interfaces/IOpenVmReceiptVerifier.sol";
 import { IDataAvailabilityVerifier } from "@interfold/contracts/contracts/interfaces/IDataAvailabilityVerifier.sol";
-import { IAvailBridgeVectorx, IVectorxCommitments } from "@crisp-e3/extension-core/contracts/CRISPRemoteProgram.sol";
+import { AvailConfig } from "@crisp-e3/extension-core/contracts/CRISPRemoteProgram.sol";
 import { CRISPAztecTransport } from "./CRISPAztecTransport.sol";
 import { CRISPRemoteMessages } from "@crisp-e3/extension-core/contracts/CRISPRemoteMessages.sol";
 import { E3 } from "@interfold/contracts/contracts/interfaces/IE3.sol";
-import { IAztecInbox, IAztecOutbox } from "./interfaces/IAztecMessageBridge.sol";
+import { AztecBridgeConfig } from "./interfaces/IAztecMessageBridge.sol";
 
 /// @title CRISPAztecProgram
 /// @notice CRISP E3 program whose ballots are cast on Aztec (see `extensions/aztec/contracts`).
@@ -73,9 +73,7 @@ contract CRISPAztecProgram is CRISPAztecTransport {
     uint256 nationalityCommitment
   );
 
-  /// @param _inbox Aztec Inbox of the target rollup.
-  /// @param _outbox Aztec Outbox of the target rollup.
-  /// @param _rollupVersion Rollup version; refused unless both bridge contracts report it.
+  /// @param _aztec `inbox` and `outbox` of the target rollup and its `rollupVersion`; refused unless both bridge contracts report it.
   /// @param _allowMockDocuments See {allowMockDocuments}; must be false on Ethereum mainnet.
   /// @param _expectedParamsHash See {expectedParamsHash}; non-zero.
   /// @dev Remaining parameters: see {CRISPRemoteProgram}.
@@ -87,13 +85,8 @@ contract CRISPAztecProgram is CRISPAztecTransport {
     uint256 _minVotingDuration,
     uint256 _remoteFinalityWindow,
     uint256 _outputPipelineBudget,
-    IOpenVmReceiptVerifier _availReceiptVerifier,
-    bytes32 _availImageId,
-    IAvailBridgeVectorx _availBridge,
-    IVectorxCommitments _vectorx,
-    IAztecInbox _inbox,
-    IAztecOutbox _outbox,
-    uint256 _rollupVersion,
+    AvailConfig memory _avail,
+    AztecBridgeConfig memory _aztec,
     bool _allowMockDocuments,
     bytes32 _expectedParamsHash
   )
@@ -105,13 +98,8 @@ contract CRISPAztecProgram is CRISPAztecTransport {
       _minVotingDuration,
       _remoteFinalityWindow,
       _outputPipelineBudget,
-      _availReceiptVerifier,
-      _availImageId,
-      _availBridge,
-      _vectorx,
-      _inbox,
-      _outbox,
-      _rollupVersion
+      _avail,
+      _aztec
     )
   {
     if (_allowMockDocuments && block.chainid == 1) revert MockDocumentsOnMainnet();
