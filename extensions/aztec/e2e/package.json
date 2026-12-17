@@ -10,7 +10,8 @@
     "deploy:votes": "tsx src/deploy-votes.ts",
     "typecheck": "tsc --noEmit",
     "fpc": "tsx src/fpc.ts",
-    "fpc:local": "tsx src/fpc-local.ts"
+    "fpc:local": "tsx src/fpc-local.ts",
+    "deploy:aztec-mainnet": "tsx src/deploy-mainnet.ts"
   },
   "dependencies": {
     "@aztec-labs/accounts": "6.0.0",

@@ -197,7 +197,8 @@ single use and the full flow are exercised on a real network by `pnpm fpc prove`
 ## Operating it
 
 `extensions/aztec/e2e/src/fpc.ts` (`pnpm -C extensions/aztec/e2e fpc <command>`; AZTEC_NODE_URL defaults to the Aztec testnet, and the
-tool refuses to send to an Ethereum-mainnet rollup).
+tool refuses to send to an Ethereum-mainnet rollup; `balance`, `policy` and `costs` only read and run there too). The mainnet deployment is
+`pnpm -C extensions/aztec/e2e deploy:aztec-mainnet fpc` ([the driver](../README.md#the-deployment-driver)).
 
 ### Funding
 
@@ -333,15 +334,15 @@ multisig, funds go in small steps, and the server's budgets, not the contract, b
   policy takes effect (one hour) **or** their own expiry, whichever is first, and the issuer's TTL bounds the latter. Keep the TTL short.
 - Fee Juice is not withdrawable, so a bad FPC's balance is stranded; fund in steps.
 
-## Mainnet checklist (for the deployers; this repo's tooling never sends to mainnet)
+## Mainnet checklist (for the deployers; `pnpm fpc` never sends to mainnet, `pnpm deploy:aztec-mainnet` does, behind `--send` and a typed confirmation)
 
 1. Compile and verify `crisp_fpc-CrispFpc.json` is the one this commit builds (`aztec compile`), and note its class id.
 2. Choose the ticket key (secp256k1; generated on and held only by the CRISP server: it never enters `pnpm fpc`, which makes no ticket key on a mainnet
    node, refuses a state file that has one, and signs nothing there) and the admin: a multisig account created offline, whose address goes to `deploy`
-   as `ADMIN_ADDRESS`. The deployers put the server key's **public** key in the policy (`signer_x/y`) with their own tooling: `pnpm fpc` sends nothing to mainnet.
-   They are different keys on different machines.
-3. Deploy with the `policy` of `pnpm fpc deploy` (6.5M L2 gas, 2,560 DA gas, fees ~3x the current price; see `policyFromEnv` and "Sizing");
-   the deployer pays with its own Fee Juice (`FeeJuicePaymentMethodWithClaim`).
+   as `ADMIN_ADDRESS`. The deployers put the server key's **public** key in the policy (`signer_x/y`) with `pnpm deploy:aztec-mainnet fpc --ticket-signer-public-key`:
+   `pnpm fpc` sends nothing to mainnet. They are different keys on different machines.
+3. Deploy with `pnpm deploy:aztec-mainnet fpc`: the `policy` of `pnpm fpc deploy` (6.5M L2 gas, 2,560 DA gas, fees ~3x the current price; see "Sizing");
+   the deployer pays with its own Fee Juice (`FeeJuicePaymentMethodWithClaim`). Note its class id and pass the reviewed build's as `--expect-class-id`.
 4. Wait one hour for the policy, bridge a first small amount and claim it onto the FPC, check `get_policy` and `get_admin`; fund the float
    in steps (see the runbook).
 5. Configure the CRISP server (`PROGRAM_KIND=aztec`; the reference is "Fee tickets" in `server/Readme.md`): `FEE_TICKET_KEY`, `FEE_FPC_ADDRESS`, `FEE_L1_CHAIN_ID=1`,
