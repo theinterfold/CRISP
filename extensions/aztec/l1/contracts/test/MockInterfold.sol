@@ -31,8 +31,15 @@ contract MockInterfold {
   uint256 public dkgWindow;
   uint256 public computeWindow = 100;
 
-  function getCiphertextVerifier(bytes32) external pure returns (address) {
-    return address(1);
+  /// @dev What `Interfold.getCiphertextVerifier` returns for every scheme; set by the test to a `MockCiphertextVerifier`.
+  address public ciphertextVerifier = address(1);
+
+  function getCiphertextVerifier(bytes32) external view returns (address) {
+    return ciphertextVerifier;
+  }
+
+  function setCiphertextVerifier(address verifier) external {
+    ciphertextVerifier = verifier;
   }
 
   function registerE3Program(IE3Program program) external {

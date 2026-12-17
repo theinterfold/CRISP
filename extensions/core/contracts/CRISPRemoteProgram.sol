@@ -25,6 +25,18 @@ interface IInterfoldRegistryView {
   function ciphernodeRegistry() external view returns (ICiphernodeRegistry);
 }
 
+/// @notice The part of Interfold that names the protocol ciphertext verifier a request freezes for its scheme.
+interface IInterfoldCiphertextVerifier {
+  function getCiphertextVerifier(bytes32 encryptionSchemeId) external view returns (address);
+}
+
+/// @notice What `OpenVmBfvCiphertextVerifier` exposes about the receipt it checks.
+interface IOpenVmCiphertextVerifier {
+  function openVmVerifier() external view returns (address);
+
+  function imageId() external view returns (bytes32);
+}
+
 /// @notice The part of Avail's VectorX contract `verify` reads.
 interface IVectorxCommitments {
   function dataRootCommitments(bytes32 rangeHash) external view returns (bytes32);
@@ -162,6 +174,9 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   error RangeNotCommitted(bytes32 rangeHash, bytes32 commitment);
   /// @notice The bridge no longer points at the pinned VectorX.
   error BridgeVectorXChanged();
+  /// @notice The protocol ciphertext verifier Interfold would freeze for this round is not the one `verify` is paired with: it
+  /// is not an OpenVM BFV verifier, or it checks another receipt verifier or image than this program's.
+  error CiphertextVerifierMismatch(address ciphertextVerifier);
   error InvalidDataAvailabilityVerifier();
   error InvalidMinVotingDuration(uint256 minVotingDuration);
   /// @notice The compute window leaves no budget for the remote chain to finalize the round's input root.
@@ -321,6 +336,7 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
 
     _validateInputTiming(e3Id, e3);
     _validateParams(keccak256(e3ProgramParams));
+    _validateProofDependencies();
 
     (bytes memory message, uint256 numOptions, uint256 inputLimit) = _initRound(
       e3Id,
@@ -337,6 +353,29 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
     emit RoundConfigSent(e3Id, content);
 
     return ENCRYPTION_SCHEME_ID;
+  }
+
+  /// @notice Refuse a round whose proofs could not verify as things stand: its output would end as a requester-paid compute timeout.
+  /// @dev Interfold freezes the scheme's current ciphertext verifier for the request right after `validate` returns, and later runs it
+  /// and {verify} on the same seal, so both must accept one receipt: the verifier must check this program's receipt verifier and
+  /// image. {verify} also reads the Avail bridge's VectorX, which Avail fails closed by moving; a round requested after it moved
+  /// can never be covered.
+  function _validateProofDependencies() internal view {
+    if (availBridge.vectorx() != address(vectorx)) revert BridgeVectorXChanged();
+    address ciphertextVerifier = IInterfoldCiphertextVerifier(address(interfold)).getCiphertextVerifier(ENCRYPTION_SCHEME_ID);
+    // No code at all, or a contract without these getters, is not the verifier this program is paired with. (A `try` does not catch
+    // the call to an address without code, so that case is checked first.)
+    if (ciphertextVerifier.code.length == 0) revert CiphertextVerifierMismatch(ciphertextVerifier);
+    try IOpenVmCiphertextVerifier(ciphertextVerifier).openVmVerifier() returns (address receiptVerifier) {
+      if (receiptVerifier != address(openVmVerifier)) revert CiphertextVerifierMismatch(ciphertextVerifier);
+    } catch {
+      revert CiphertextVerifierMismatch(ciphertextVerifier);
+    }
+    try IOpenVmCiphertextVerifier(ciphertextVerifier).imageId() returns (bytes32 verifierImageId) {
+      if (verifierImageId != imageId) revert CiphertextVerifierMismatch(ciphertextVerifier);
+    } catch {
+      revert CiphertextVerifierMismatch(ciphertextVerifier);
+    }
   }
 
   /// @notice Relay the committee public key to the remote chain once Interfold has published it.
@@ -466,8 +505,10 @@ abstract contract CRISPRemoteProgram is IE3Program, IE3ProgramDataAvailability, 
   // ---------------------------------------------------------------------------------------------
 
   /// @notice The id the remote chain knows a round by: the low 96 bits of the E3 id.
-  /// @dev Interfold issues `e3Id = uint160(interfold) << 96 | sequence`, which does not fit a field element. A remote
-  /// contract serves one program, which serves one Interfold, so the sequence alone is unambiguous.
+  /// @dev Interfold issues `e3Id = uint160(interfold) << 96 | sequence`, a 256-bit word that fits a field element only for an Interfold
+  /// whose address is below about `0x3064…` (the BN254 modulus is not a power of two; the mainnet one, `0x28cF…`, is below it).
+  /// The remote chain takes the sequence alone, which is always small and is unambiguous because a remote contract serves one
+  /// program, which serves one Interfold.
   function remoteRoundId(uint256 e3Id) public pure returns (uint256) {
     return uint256(uint96(e3Id));
   }
