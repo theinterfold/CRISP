@@ -14,6 +14,7 @@
     "deploy:avail-verifier": "hardhat run deploy/deploy-receipt-verifier.ts --network mainnet",
     "deploy:mainnet": "hardhat run deploy/deploy.ts --network mainnet",
     "verify:etherscan": "hardhat run deploy/verify-etherscan.ts --network mainnet",
+    "deploy:testnet-avail-verifier": "hardhat run deploy/deploy-testnet-avail-verifier.ts --network sepolia",
     "wire:set-l2": "hardhat run deploy/wire-set-l2.ts --network mainnet",
     "wire:bind": "hardhat run deploy/wire-bind.ts --network mainnet",
     "wire:renounce": "hardhat run deploy/wire-renounce.ts --network mainnet",
