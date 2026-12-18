@@ -63,8 +63,8 @@ See `contracts/README.md` for the entry points and the nationality commitment.
 A round of a program that enforces Avail availability on L1 (`availImageId() != 0`) is published only with the proof of a second
 OpenVM guest, "guest B" (`guest-avail/`), appended to the compute guest's. Proving it needs about 37 GB of RAM on a CPU (less on a
 GPU), more than the host that serves CRISP, so by default the server proves nothing: it builds the input, holds the compute
-guest's output, and **waits for a seal** that anyone may submit. In practice the prover machine that proves the compute guest
-runs one script per round.
+guest's output, and **waits for a seal** that anyone may submit. In practice the operator of the prover machine that proves the
+compute guest runs one script per round.
 
 1. `GET {server}/availability/cover-input/{e3}` answers 425 with the indices that still lack a bridge proof until the round is
    ready (root on L1, every input posted and proven on Avail), then the journal, its SHA-256, the ranges, the `exe_commit` the
