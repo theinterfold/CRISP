@@ -1,8 +1,8 @@
 {
   "deployer": "0x0cbbe0d9ca9ad10c4153d6acce3ccdd021f165fbb2f680bf4dd6368a2dded6c0",
   "crispAztec": {
-    "l1Program": "",
-    "expectedAddress": "",
+    "l1Program": "0xad13348687A5B52A5f42d185A8936c40BF09C21b",
+    "expectedAddress": "0x04d55086268c752c2c2c2bbf6bd42e32843f4018f1b7a0333c4d27791185aa24",
     "classId": "0x18936246e58e0ac4a650fe817eb35f3e481deed84782697bf29ebffe397385fc",
     "salt": "0",
     "zkpassportValiditySeconds": "604800",

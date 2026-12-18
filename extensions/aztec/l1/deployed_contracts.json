@@ -43,6 +43,28 @@
         "appExeCommit": "0x008ad1f280adcb042c24fc07c8f28da235f010c3425b6a6bd7be934216c9ee4e",
         "appVmCommit": "0x009034802c4d22df352e22772fc613453a77e387b95479ef296bbef78edc588a"
       }
+    },
+    "CRISPAztecProgram": {
+      "address": "0xad13348687A5B52A5f42d185A8936c40BF09C21b",
+      "blockNumber": 26658742,
+      "constructorArgs": {
+        "initialOwner": "0x1b97236cd22a6004e16FF0cCc345D531afb2B8b2",
+        "openVmVerifier": "0xaf286eD5248009B8291C6b4cDB5EfB663687A330",
+        "imageId": "0xf810ab105e2397c44571e876baf278fc55de8202d460dcc97fdbec067c9af06f",
+        "dataAvailabilityVerifier": "0xa80AE1D7CfcEcC4e5dE997ED6014628e6C5EBE7D",
+        "minVotingDuration": "3600",
+        "remoteFinalityWindow": "10800",
+        "outputPipelineBudget": "86400",
+        "availReceiptVerifier": "0x07eCeaC6BacC2E9140D6f446151DE40746Be2c57",
+        "availImageId": "0x52ea6d8c925fa02f5448567131282a7daed6569fac5db844cb5a0f9165283705",
+        "availBridge": "0x054fd961708D8E2B9c10a63F6157c74458889F0a",
+        "vectorx": "0x02993cdC11213985b9B13224f3aF289F03bf298d",
+        "inbox": "0x603B06cEcC1d537Aad83f1d46651e32014c5B6aD",
+        "outbox": "0xFD2a12658A82d7156DA56c7A8d49A69fC966c8D1",
+        "rollupVersion": "2070860440",
+        "allowMockDocuments": false,
+        "expectedParamsHash": "0x4f4025982214c2149028270dccc0ad45c24c2441a3496cdf1a29f5d1e1b908c3"
+      }
     }
   }
 }
