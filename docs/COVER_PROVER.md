@@ -47,25 +47,25 @@ cargo-openvm keeps its setup in `~/.openvm` only, so the script does not take an
 ## Keys: nothing new for guest B
 
 Both guests have the same `openvm.toml`, so everything derived from it is the same. Compared byte
-for byte (SHA-256) between the two release executables' key generations here and Hamza's
-`crisp-0.29.0-guest` (compute guest):
+for byte (SHA-256) between the two release executables' key generations here and the production
+compute guest's `crisp-0.29.0-guest` setup:
 
 | File                                      | SHA-256                                                            | Same for guest A and guest B |
 | ----------------------------------------- | ------------------------------------------------------------------ | ---------------------------- |
-| `app.pk`                                  | `9e9b1113aa08b6697b8b99b37b5a0e524f4b8ea93dc6e77aa1193d00db0391c9` | yes (and Hamza's)            |
-| `app.vk`                                  | `7e1e326e46dd4602bf4b6d6f6fa4d1b8035c47e2b65584157b9f52e7240b8e80` | yes (and Hamza's)            |
+| `app.pk`                                  | `9e9b1113aa08b6697b8b99b37b5a0e524f4b8ea93dc6e77aa1193d00db0391c9` | yes (and production's)       |
+| `app.vk`                                  | `7e1e326e46dd4602bf4b6d6f6fa4d1b8035c47e2b65584157b9f52e7240b8e80` | yes (and production's)       |
 | `agg_prefix.pk`                           | `6924661d1c5c664704b120266e171a9ba719cac29c6ad5406037a56e0845e587` | yes                          |
-| `aggregation.pk` (`prepare`)              | `9f3ddbf1a5cfe9b6c9d240b670b60acde1a65c68a0550d0c1557d8bf54bdaa43` | yes (Hamza's equals it)      |
+| `aggregation.pk` (`prepare`)              | `9f3ddbf1a5cfe9b6c9d240b670b60acde1a65c68a0550d0c1557d8bf54bdaa43` | yes (production's equals it) |
 | `~/.openvm/halo2.pk`, `params/`, verifier | see the recovery list                                              | shared                       |
 
 A machine that already proves the compute guest therefore needs only guest B's `.vmexe` and a worker
 configuration that points at it (`identity.json` is the one thing that differs: `app_exe_commit`
-`0x008ad1f2…` instead of `0x0018def6…`). Hamza's `app.pk` and `aggregation.pk` can be used as they
-are.
+`0x008ad1f2…` instead of `0x0018def6…`). Its existing `app.pk` and `aggregation.pk` can be used as
+they are.
 
 ## What it costs on Apple Silicon
 
-Mac Studio class (30 cores, 256 GB), CPU only, `cargo openvm prove evm` / the worker's `prove`:
+30 cores and 256 GB, CPU only, `cargo openvm prove evm` / the worker's `prove`:
 
 | Round                      | Wall time    | Peak memory  | Conditions                          |
 | -------------------------- | ------------ | ------------ | ----------------------------------- |
