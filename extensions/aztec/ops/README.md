@@ -324,7 +324,7 @@ sudo /opt/crisp-signal/bin/crisp-signal-secrets server --check   # and keeper: n
 sudo systemctl start crisp-signal-server && journalctl -fu crisp-signal-server
 curl -s http://127.0.0.1:4400/voting/remote-input/config         # signer public key = 0x1b97's, the one baked into CrispAztec
 sudo systemctl start crisp-signal-keeper && journalctl -fu crisp-signal-keeper
-# The prover machine: the SSH tunnel ("Program server") and Hamza's program-runner with OPENVM_MAX_REQUEST_BYTES=3221225472,
+# The prover machine: the SSH tunnel ("Program server") and its program-runner with OPENVM_MAX_REQUEST_BYTES=3221225472,
 # OPENVM_BODY_TIMEOUT_SECS=1800 and ALLOW_PRIVATE_CALLBACKS=1 (its callback goes to http://127.0.0.1:4400 through the tunnel).
 # DNS is live (A record poll-api.theinterfold.com -> 34.192.43.255, an Elastic IP). Only now add `import /etc/caddy/crisp-signal-api.caddy`
 # to the Caddyfile (back it up), `caddy validate`, `systemctl reload caddy`: Caddy requests the certificate at that first reload.
