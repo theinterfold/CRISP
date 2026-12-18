@@ -33,5 +33,16 @@
         "rollupVersion": "679261766"
       }
     }
+  },
+  "mainnet": {
+    "OpenVmAvailReceiptVerifier": {
+      "address": "0x07eCeaC6BacC2E9140D6f446151DE40746Be2c57",
+      "blockNumber": 26658633,
+      "constructorArgs": {
+        "verifier": "0x75cECF62f1ADe2C7b95d5a93460f450c6885F904",
+        "appExeCommit": "0x008ad1f280adcb042c24fc07c8f28da235f010c3425b6a6bd7be934216c9ee4e",
+        "appVmCommit": "0x009034802c4d22df352e22772fc613453a77e387b95479ef296bbef78edc588a"
+      }
+    }
   }
 }
