@@ -95,9 +95,13 @@ async fn fetch_census(
     let e3_id = U256::from_str_radix(e3_id, 10).wrap_err("invalid E3 id")?;
     let contract = ICensusProvider::new(requester, rpc::http_provider(rpc_url)?);
 
-    // A requester without the method reverts here. So does a failed read, but then `getCensus`
-    // reverts as well on a contract that only commits to a root, and the round is retried.
-    let commitment = contract.getCensusCommitment(e3_id).call().await.ok();
+    // Only an answer without a commitment allows `getCensus`. A requester may have both, and the
+    // root the round gets is final, so a failed read must not choose between them.
+    let commitment = match contract.getCensusCommitment(e3_id).call().await {
+        Ok(commitment) => Some(commitment),
+        Err(error) if is_contract_answer(&error) => None,
+        Err(error) => return Err(error).wrap_err("getCensusCommitment could not be read"),
+    };
     if let Some(commitment) = commitment.filter(|commitment| !commitment.cid.is_empty()) {
         let addresses = read_census_document(ipfs_gateway, &commitment.cid)
             .await
@@ -121,6 +125,20 @@ async fn fetch_census(
         addresses: usable_census(census)?,
         committed_root: None,
     })
+}
+
+/// Whether a failed call is the contract's own answer (a revert, or data of another shape), not a
+/// node that could not be asked.
+fn is_contract_answer(error: &alloy::contract::Error) -> bool {
+    match error {
+        alloy::contract::Error::TransportError(error) => {
+            error.as_error_resp().is_some_and(|payload| {
+                payload.as_revert_data().is_some()
+                    || payload.message.to_lowercase().contains("revert")
+            })
+        }
+        _ => true,
+    }
 }
 
 /// Reads the addresses of an IPFS census document through `gateway`, a URL that ends where the CID
@@ -232,6 +250,53 @@ mod tests {
             vec![addr(2), addr(1)]
         );
         assert!(read_census_document(&gateway, "bafymissing").await.is_err());
+    }
+
+    /// A node whose requester answers `getCensus` with one address, and `getCensusCommitment` with
+    /// `commitment_error`.
+    fn node(commitment_error: serde_json::Value) -> String {
+        let server = actix_web::HttpServer::new(move || {
+            let commitment_error = commitment_error.clone();
+            actix_web::App::new().default_service(actix_web::web::to(
+                move |request: actix_web::web::Json<serde_json::Value>| {
+                    let commitment_error = commitment_error.clone();
+                    async move {
+                        use alloy::sol_types::{SolCall, SolValue};
+                        let selector =
+                            alloy::hex::encode(ICensusProvider::getCensusCommitmentCall::SELECTOR);
+                        let mut answer = serde_json::json!({"jsonrpc": "2.0", "id": request["id"]});
+                        if request["params"].to_string().contains(&selector) {
+                            answer["error"] = commitment_error;
+                        } else {
+                            let census = vec![addr(1)].abi_encode();
+                            answer["result"] = alloy::hex::encode_prefixed(census).into();
+                        }
+                        actix_web::web::Json(answer)
+                    }
+                },
+            ))
+        })
+        .workers(1)
+        .bind("127.0.0.1:0")
+        .unwrap();
+        let address = server.addrs()[0];
+        actix_web::rt::spawn(server.run());
+        format!("http://{address}/")
+    }
+
+    #[actix_web::test]
+    async fn asks_for_the_addresses_only_when_the_requester_has_no_commitment() {
+        let reverted = node(serde_json::json!({"code": 3, "message": "execution reverted"}));
+        let census = fetch_census(addr(9), "1", &reverted, "http://unused/")
+            .await
+            .unwrap();
+        assert_eq!(census.addresses, vec![addr(1)]);
+        assert_eq!(census.committed_root, None);
+
+        let failing = node(serde_json::json!({"code": -32603, "message": "internal error"}));
+        assert!(fetch_census(addr(9), "1", &failing, "http://unused/")
+            .await
+            .is_err());
     }
 
     #[actix_web::test]
