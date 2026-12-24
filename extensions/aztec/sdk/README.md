@@ -133,8 +133,9 @@ if (census.root !== (await list.getCensusRoot(e3Id))) throw new Error('not the l
 ```
 
 Then `buildCast` as for any round, with `credits: LIST_CREDITS`, the wallet's address as `slot`, and the wallet's `signTypedData` twice: as
-`ballot.sign` and in `staging: { signer: { signTypedData }, maxRequests, counter }`. A mask leaves `ballot` out and names another listed
-address as `slot`; the wallet still signs its staging pass. The server can tell which address signed a pass (`../README.md`).
+`ballot.sign` and in `staging: { signer: { signTypedData }, credits, maxRequests, counter }`. A mask leaves `ballot` out and names another
+listed address as `slot`; the wallet still signs its staging pass, and `staging.credits`, which a mask must name, are its own.
+The server can tell which address signed a pass (`../README.md`).
 
 A list can give its addresses different numbers of votes: publish them with the list, build the census with `censusFromList(addresses, votes)`,
 and pass the votes of `slot` as `credits`, for a vote and for a mask, and those of the wallet that signs as `staging.credits`.

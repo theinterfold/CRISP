@@ -4,7 +4,7 @@
 // without even the implied warranty of MERCHANTABILITY
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
-import { expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const made = vi.hoisted(() => ({ balance: 0n, passCredits: 0n, root: 0n }))
 const COMMITMENT = `0x${'00'.repeat(31)}05` as const
@@ -33,30 +33,45 @@ vi.mock('../src/staging-pass', async (original) => ({
 import { buildCast, type BuildCastInputs } from '../src/cast'
 import { censusFromList } from '../src/census'
 
-it('masks a slot with its credits, and signs the staging pass for the credits of the masker', async () => {
-  const [masker, masked] = ['0x0000000000000000000000000000000000000001', '0x0000000000000000000000000000000000000002'] as const
-  const census = censusFromList([masker, masked], [2n, 5n])
-  made.root = census.root
-  const mask = (credits?: bigint) =>
-    buildCast({
-      serverUrl: 'http://localhost',
-      program: masker,
-      l1ChainId: 1,
-      e3Id: 1n,
-      slot: masked,
-      credits: 5n,
-      numOptions: 2,
-      census,
-      committeePublicKey: new Uint8Array(),
-      committeeKeyCommitment: COMMITMENT,
-      availabilitySigner: masker,
-      slotState: { head: undefined, lastSeenPlusOne: 0 },
-      staging: { signer: async () => '0x', credits, maxRequests: 16, counter: 0 },
-    } satisfies BuildCastInputs)
+const [OWN, OTHER] = ['0x0000000000000000000000000000000000000001', '0x0000000000000000000000000000000000000002'] as const
+const census = censusFromList([OWN, OTHER], [2n, 5n])
+const wallet = { signTypedData: async () => '0x' as const }
+const slotKey = async () => '0x' as const
 
-  await expect(mask(2n)).rejects.toThrow('stop here')
-  expect(made).toMatchObject({ balance: 5n, passCredits: 2n })
-  // Rounds where everyone has the same leave it out.
-  await expect(mask()).rejects.toThrow('stop here')
-  expect(made).toMatchObject({ balance: 5n, passCredits: 5n })
+const cast = (input: Pick<BuildCastInputs, 'slot' | 'credits' | 'ballot'>, signer: typeof wallet | typeof slotKey, credits?: bigint) =>
+  buildCast({
+    serverUrl: 'http://localhost',
+    program: OWN,
+    l1ChainId: 1,
+    e3Id: 1n,
+    numOptions: 2,
+    census,
+    committeePublicKey: new Uint8Array(),
+    committeeKeyCommitment: COMMITMENT,
+    availabilitySigner: OWN,
+    slotState: { head: undefined, lastSeenPlusOne: 0 },
+    staging: { signer, credits, maxRequests: 16, counter: 0 },
+    ...input,
+  })
+
+describe('the credits of a staging pass', () => {
+  beforeEach(() => void Object.assign(made, { balance: 0n, passCredits: 0n, root: census.root }))
+
+  it('are those of the masker, and the ballot has those of the masked slot', async () => {
+    await expect(cast({ slot: OTHER, credits: 5n }, wallet, 2n)).rejects.toThrow('stop here')
+    expect(made).toMatchObject({ balance: 5n, passCredits: 2n })
+  })
+
+  it('must be named for a mask in a voter-list round, before anything is proven', async () => {
+    await expect(cast({ slot: OTHER, credits: 5n }, wallet)).rejects.toThrow(/needs the credits of the wallet that signs it/)
+    expect(made).toMatchObject({ balance: 0n, passCredits: 0n })
+  })
+
+  it('are those of the slot for a vote, and for a mask where everyone has the same', async () => {
+    const vote = { vote: [2, 0], sign: wallet.signTypedData }
+    await expect(cast({ slot: OWN, credits: 2n, ballot: vote }, wallet)).rejects.toThrow('stop here')
+    expect(made).toMatchObject({ balance: 2n, passCredits: 2n })
+    await expect(cast({ slot: OTHER, credits: 5n }, slotKey)).rejects.toThrow('stop here')
+    expect(made).toMatchObject({ balance: 5n, passCredits: 5n })
+  })
 })

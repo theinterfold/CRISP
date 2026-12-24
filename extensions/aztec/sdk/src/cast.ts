@@ -53,7 +53,7 @@ export type BuildCastInputs = {
   staging:
     | {
         signer: DigestSigner | WalletStagingSigner
-        /** Credits the signer's own slot holds, when `slot` holds others: a mask in a voter list whose addresses have different votes. */
+        /** Credits the signer's own slot holds, when `slot` may hold others. A mask in a voter-list round must name them. */
         credits?: bigint
         /** The server's `staging_max_requests`. */
         maxRequests: number
@@ -133,7 +133,11 @@ const PI = { PREV_COMMITMENT: 0, SLOT: 3, CENSUS_ROOT: 4, NUM_OPTIONS: 6, CT_COM
  * `@crisp-e3/sdk` that matches the round).
  */
 export const buildCast = async (inputs: BuildCastInputs): Promise<CastArguments> => {
-  const { serverUrl, program, l1ChainId, e3Id, slot, census } = inputs
+  const { serverUrl, program, l1ChainId, e3Id, slot, census, staging, refreshStagingCensus } = inputs
+  // The addresses of a voter list may have different votes, and the staging pass of a mask is not for the masked one.
+  if (!inputs.ballot && !('secret' in staging) && typeof staging.signer !== 'function' && staging.credits === undefined) {
+    throw new Error('A mask in a voter-list round needs the credits of the wallet that signs it (`staging.credits`)')
+  }
   const crisp = new CrispSDK(serverUrl)
 
   const prepareRequest = {
@@ -200,7 +204,6 @@ export const buildCast = async (inputs: BuildCastInputs): Promise<CastArguments>
   }
   const request = { l1ChainId, program, ...staged }
   const stage = (stagingPass: StagingPass) => stageInput(serverUrl, { ...staged, stagingPass })
-  const { staging, refreshStagingCensus } = inputs
   // What the staging pass proves membership of: the round's census, or its staging tree. A refusal for a superseded root replaces it.
   let passCensus = 'secret' in staging ? staging.stagingTree : census
   // A pass refused for its counter is proved again for the same request: ask a wallet for that signature once.

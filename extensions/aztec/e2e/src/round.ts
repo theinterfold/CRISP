@@ -398,6 +398,7 @@ const runRound = async (): Promise<void> => {
       signer: LIST
         ? { signTypedData: signerOf(voters[index].slotKey) }
         : (digest: Hex) => sign({ hash: digest, privateKey: voters[index].slotKey, to: 'hex' }),
+      credits: CREDITS,
       maxRequests: stagingMaxRequests,
       counter: stagingCounters[index]++,
     })
