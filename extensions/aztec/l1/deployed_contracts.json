@@ -32,6 +32,27 @@
         "outbox": "0xA5A0f7a7BDAf280964a1922A68C83462E5F6E15b",
         "rollupVersion": "679261766"
       }
+    },
+    "CRISPAztecListProgram": {
+      "address": "0x30bC7f6769EFecb99a89Fe699400870d27FdC5F3",
+      "blockNumber": 12401929,
+      "constructorArgs": {
+        "initialOwner": "0x6F1D0E2cD1240E99BA63417ad53B1d9841c4304F",
+        "openVmVerifier": "0xA3E42546Bc343ef68dd9DB78798D87861BE8e1A5",
+        "imageId": "0x8f89dce6af1131013a8606177f2d2ba3ca7c4c1a61b1b094cd3228c2896355e6",
+        "dataAvailabilityVerifier": "0x7a692d2417449FC8f232DF368564A6B0A25D0B23",
+        "minVotingDuration": "3600",
+        "remoteFinalityWindow": "10800",
+        "outputPipelineBudget": "86400",
+        "availReceiptVerifier": "0xae75240a0da400DbFB7a8A7E1910A7F24b4340E0",
+        "availImageId": "0x9b4286c47fe98d172ef268a3e0d8c1b2fa6ebf3281fa5ea8d7f203fbbc6353c7",
+        "availBridge": "0x967F7DdC4ec508462231849AE81eeaa68Ad01389",
+        "vectorx": "0xe542dB219a7e2b29C7AEaEAce242c9a2Cd528F96",
+        "inbox": "0x7cdC32Dd7d008870A95f1837Ffd7229ef676EF8A",
+        "outbox": "0xA5A0f7a7BDAf280964a1922A68C83462E5F6E15b",
+        "rollupVersion": "679261766",
+        "expectedParamsHash": "0x2898f8a9fbc317e2812695161febb2c738bf0548327f4805d0329c6f6bb3a844"
+      }
     }
   },
   "mainnet": {
