@@ -63,7 +63,10 @@ export type StagingKeyBound = {
   root: bigint
 }
 
-export type CrispLog = InputCommitted | MemberRegistered | RoundClosed | RoundOpened | KeyPublished | StagingKeyBound
+/** `[7, round_id, census_root]`: the root of the round's voter list (`crisp_aztec_list`). */
+export type CensusRoot = { kind: 'CensusRoot'; e3Id: bigint; roundId: bigint; root: bigint }
+
+export type CrispLog = InputCommitted | MemberRegistered | RoundClosed | RoundOpened | KeyPublished | StagingKeyBound | CensusRoot
 export type WithOrigin<T> = T & { origin: LogOrigin }
 
 const U128 = (1n << 128n) - 1n
@@ -119,6 +122,9 @@ export const decodeLog = (fields: readonly bigint[], interfold: Address): CrispL
         commitment: fields[4],
         root: fields[5],
       }
+    case LOG_TAG.CENSUS_ROOT:
+      expectLength(tag, fields, 3)
+      return { kind: 'CensusRoot', ...ids(), root: fields[2] }
     default:
       throw new Error(`Unknown CRISP public log tag ${tag}`)
   }
@@ -154,6 +160,7 @@ const TAG_OF: { [K in CrispLog['kind']]: number } = {
   RoundOpened: LOG_TAG.ROUND_OPENED,
   KeyPublished: LOG_TAG.KEY_PUBLISHED,
   StagingKeyBound: LOG_TAG.STAGING_KEY_BOUND,
+  CensusRoot: LOG_TAG.CENSUS_ROOT,
 }
 
 /**

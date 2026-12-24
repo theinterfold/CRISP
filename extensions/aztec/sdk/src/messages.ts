@@ -88,9 +88,20 @@ export type VotesRoundConfig = {
 export const encodeVotesRoundMessage = (c: VotesRoundConfig): Hex =>
   encodeAbiParameters(words(6), [MESSAGE_KIND.ROUND, c.roundId, c.numOptions, c.inputStart, c.inputEnd, c.inputLimit])
 
+/** Round configuration the voter-list program hands to `CrispAztecList` (`CRISPAztecListProgram`'s ROUND message). */
+export type ListRoundConfig = VotesRoundConfig & {
+  /** Root of the voter list (`censusFromList`). */
+  censusRoot: bigint
+}
+
+/** `abi.encode(1, roundId, numOptions, inputStart, inputEnd, inputLimit, censusRoot)`: 7 words. */
+export const encodeListRoundMessage = (c: ListRoundConfig): Hex =>
+  encodeAbiParameters(words(7), [MESSAGE_KIND.ROUND, c.roundId, c.numOptions, c.inputStart, c.inputEnd, c.inputLimit, c.censusRoot])
+
 /** The field element the bridge carries for each message: `sha256ToField` of its encoding. */
 export const roundContent = (config: RoundConfig): bigint => sha256ToField(encodeRoundMessage(config))
 export const votesRoundContent = (config: VotesRoundConfig): bigint => sha256ToField(encodeVotesRoundMessage(config))
+export const listRoundContent = (config: ListRoundConfig): bigint => sha256ToField(encodeListRoundMessage(config))
 export const keyContent = (roundId: bigint, committeePublicKey: Hex): bigint => sha256ToField(encodeKeyMessage(roundId, committeePublicKey))
 export const rootContent = (roundId: bigint, inputRoot: bigint, numInputs: bigint): bigint =>
   sha256ToField(encodeRootMessage(roundId, inputRoot, numInputs))

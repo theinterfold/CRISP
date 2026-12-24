@@ -10,17 +10,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { generateMerkleTree, hashLeaf } from '@crisp-e3/sdk'
-import { concat, getAddress, hexToBytes, pad, type Hex } from 'viem'
+import { concat, getAddress, hashTypedData, hexToBytes, pad, type Hex } from 'viem'
 import { privateKeyToAccount, sign } from 'viem/accounts'
 import { afterAll, describe, expect, it } from 'vitest'
 
-import { stagingTreeFromLogs, type Census } from '../src/census'
+import { censusFromList, LIST_CREDITS, stagingTreeFromLogs, type Census } from '../src/census'
 import { e3IdOf, roundIdOf } from '../src/messages'
 import {
   buildStagingPass,
   destroyStagingPassProver,
   stagingRequestDigest,
   stagingTag,
+  stagingTypedData,
   type StagingPass,
   type StagingRequest,
 } from '../src/staging-pass'
@@ -140,6 +141,25 @@ describe('staging pass', () => {
     expect(bbVerifies(swapped(5, tag + 1n))).toBe(false)
     expect(bbVerifies(swapped(3, lo ^ 1n))).toBe(false)
     expect(bbVerifies(swapped(0, root + 1n))).toBe(false)
+  }, 300_000)
+
+  it('makes a pass of a voter-list round from the typed-data signature a wallet gives', async () => {
+    const list = censusFromList(accounts.slice(0, 3).map((account) => account.address))
+    const pass = await buildStagingPass({
+      signer: { signTypedData: (typedData) => accounts[1].signTypedData(typedData as never) },
+      census: list,
+      credits: LIST_CREDITS,
+      request,
+      maxRequests: MAX_REQUESTS,
+      counter: 0,
+    })
+    const [root, , hi, lo] = pass.publicInputs.map((field) => BigInt(field))
+    expect(root).toBe(list.root)
+    // Pinned so the Rust `wallet_staging_request_digest` can be checked against the same value.
+    expect(hashTypedData(stagingTypedData(request))).toBe('0x0a42911ddbc65d7d81d9d30a0f35d912ecbfa7765649aacb87500453ed37f81a')
+    expect((hi << 128n) | lo).toBe(BigInt('0x0a42911ddbc65d7d81d9d30a0f35d912ecbfa7765649aacb87500453ed37f81a'))
+    expect(bbVerifies(pass)).toBe(true)
+    writeFixture('staging_pass_list', pass)
   }, 300_000)
 
   it('makes a votes pass for a bound staging secret that the server verifier accepts', async () => {

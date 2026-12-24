@@ -11,6 +11,7 @@ import {
   type SendOptions,
   type RoundClosed,
   type WithOrigin,
+  CrispAztecList,
   CrispAztecVotes,
   accountKeysFromHex,
   connectAztec,
@@ -18,12 +19,14 @@ import {
   feeJuiceBalance,
   getEnrolledMessages,
   getL1Round,
+  getListRound,
   getRootWitness,
   getRoundConfig,
   getSentMessages,
   getVotesRound,
   interfoldAbi,
   keyContent,
+  listRoundContent,
   programAbi,
   publishCommitteeKey,
   roundContent,
@@ -70,7 +73,7 @@ export class Keeper {
   private constructor(
     private readonly config: KeeperConfig,
     private readonly session: AztecSession,
-    private readonly crisp: CrispAztec | CrispAztecVotes,
+    private readonly crisp: CrispAztec | CrispAztecVotes | CrispAztecList,
     private readonly l1: PublicClient,
     private readonly l1Wallet: WalletClient,
     private readonly log: Log,
@@ -96,11 +99,13 @@ export class Keeper {
         throw new Error(`The keeper's Aztec account ${session.address.toString()} holds no Fee Juice: bridge some to it and claim it (see the FPC README)`)
       }
     }
-    // The passport entry loads ZKPassport, which a keeper of token-weighted rounds has no use for.
+    // The passport entry loads ZKPassport, which a keeper of the other kinds has no use for.
     const crisp =
       config.kind === 'votes'
         ? await CrispAztecVotes.connect(session, config.contract)
-        : await (await import('@crisp-e3/aztec/passport')).CrispAztec.connect(session, config.contract)
+        : config.kind === 'list'
+          ? await CrispAztecList.connect(session, config.contract)
+          : await (await import('@crisp-e3/aztec/passport')).CrispAztec.connect(session, config.contract)
     const l1 = createPublicClient({ transport: http(config.l1RpcUrl) })
     if (config.startBlock === 0n && (await l1.getChainId()) === 1) {
       await session.stop()
@@ -333,6 +338,9 @@ export class Keeper {
         if (this.crisp instanceof CrispAztecVotes) {
           const config = await getVotesRound(this.l1, program, e3Id)
           ;({ txHash } = await this.crisp.openRound(config, await this.sentMessage(e3Id, votesRoundContent(config), 'ROUND')))
+        } else if (this.crisp instanceof CrispAztecList) {
+          const config = await getListRound(this.l1, program, e3Id)
+          ;({ txHash } = await this.crisp.openRound(config, await this.sentMessage(e3Id, listRoundContent(config), 'ROUND')))
         } else {
           const config = await getRoundConfig(this.l1, program, e3Id, this.from(e3Id), this.config.logWindow)
           ;({ txHash } = await this.crisp.openRound(config, await this.sentMessage(e3Id, roundContent(config), 'ROUND')))

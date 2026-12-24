@@ -80,6 +80,13 @@ export const encodeCustomParams = (rules: RoundRules): Hex => {
   ])
 }
 
+/** The custom parameters of a voter-list round (`CRISPAztecListProgram`): the number of options and the root of the list (`censusFromList`). */
+export const encodeListParams = ({ numOptions, censusRoot }: { numOptions: bigint; censusRoot: bigint }): Hex => {
+  if (censusRoot <= 0n || censusRoot >= SNARK_SCALAR_FIELD) throw new Error('The root of the voter list must be a non-zero field element')
+
+  return encodeAbiParameters(parseAbiParameters('uint256, uint256'), [numOptions, censusRoot])
+}
+
 /** Inverse of {@link encodeCustomParams}; the rules are not re-validated (L1 did that when the round was requested). */
 export const decodeCustomParams = (customParams: Hex): RoundRules => {
   const [numOptions, credits, minAge, allowMockDocuments, nationalityMode, countries, commitment] = decodeAbiParameters(CUSTOM_PARAMS, customParams)

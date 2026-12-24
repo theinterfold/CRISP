@@ -9,12 +9,14 @@ import { describe, expect, it } from 'vitest'
 
 import { pad, toHex } from 'viem'
 import {
+  encodeListRoundMessage,
   encodeVotesRoundMessage,
   encodeKeyMessage,
   encodeRootMessage,
   encodeRoundMessage,
   e3IdOf,
   keyContent,
+  listRoundContent,
   rootContent,
   roundContent,
   roundIdOf,
@@ -97,5 +99,20 @@ describe('votes messages', () => {
     expect(encodeVotesRoundMessage({ roundId: 7n, numOptions: 3n, inputStart: 1000n, inputEnd: 2000n, inputLimit: 500n })).toBe(
       `0x${[1, 7, 3, 1000, 2000, 500].map(word).join('')}`,
     )
+  })
+})
+
+describe('voter-list messages', () => {
+  it('hashes the 7-word ROUND message to what `crisp_aztec_list` pins', () => {
+    const config = {
+      roundId: 7n,
+      numOptions: 3n,
+      inputStart: 1700000000n,
+      inputEnd: 1700003600n,
+      inputLimit: 65536n,
+      censusRoot: 10171667482734343676250457260355035862904278849176822140610980340878992347210n,
+    }
+    expect(encodeListRoundMessage(config)).toHaveLength(2 + 7 * 64)
+    expect(listRoundContent(config)).toBe(182164812019054131754673566397348046788012799548868593532335989945901769007n)
   })
 })

@@ -22,6 +22,8 @@ export const LOG_TAG = {
   KEY_PUBLISHED: 5,
   /** `crisp_aztec_votes` only: `[6, round_id, index, slot, commitment, root]`. */
   STAGING_KEY_BOUND: 6,
+  /** `crisp_aztec_list` only: `[7, round_id, census_root]`, once, when the round opens. */
+  CENSUS_ROOT: 7,
 } as const
 
 /** First word of every message exchanged with L1 (`CRISPRemoteMessages`). */

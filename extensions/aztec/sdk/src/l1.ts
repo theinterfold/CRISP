@@ -6,7 +6,7 @@
 
 import { parseAbi, type Address, type Hex, type PublicClient, type WalletClient } from 'viem'
 
-import { type RoundConfig, type VotesRoundConfig, roundContent, roundIdOf } from './messages'
+import { type ListRoundConfig, type RoundConfig, type VotesRoundConfig, roundContent, roundIdOf } from './messages'
 import { decodeCustomParams, type RoundRules } from './rules'
 
 /** The part of `CRISPAztecProgram` and `CRISPRemoteProgram` this package calls or reads. */
@@ -362,7 +362,7 @@ export const votesProgramAbi = parseAbi([
   'event Enrolled(uint256 indexed e3Id, address indexed slot, uint256 weight, bytes32 leaf)',
 ])
 
-/** Rebuild the ROUND configuration the votes program sent for `e3Id` from L1 state. A keeper opens the round on L2 from this. */
+/** The part of the ROUND configuration the votes and the voter-list program share, rebuilt for `e3Id` from L1 state. A keeper opens the round on L2 from this. */
 export const getVotesRound = async (client: PublicClient, program: Address, e3Id: bigint): Promise<VotesRoundConfig> => {
   const interfold = await client.readContract({ address: program, abi: programAbi, functionName: 'interfold' })
   const [round, e3] = await Promise.all([
@@ -401,4 +401,21 @@ export const getEnrolledMessages = async (
   )
 
   return events.map(({ args }) => ({ slot: args.slot as Address, weight: args.weight as bigint, leaf: args.leaf as Hex }))
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The voter-list program (`CRISPAztecListProgram`): one vote for each address of a published list
+// ---------------------------------------------------------------------------------------------------------
+
+/** The part of `CRISPAztecListProgram` this package reads, besides {@link programAbi}. */
+export const listProgramAbi = parseAbi(['function censusRootOf(uint256 e3Id) view returns (uint256)'])
+
+/** Rebuild the ROUND configuration the voter-list program sent for `e3Id` from L1 state. */
+export const getListRound = async (client: PublicClient, program: Address, e3Id: bigint): Promise<ListRoundConfig> => {
+  const [round, censusRoot] = await Promise.all([
+    getVotesRound(client, program, e3Id),
+    client.readContract({ address: program, abi: listProgramAbi, functionName: 'censusRootOf', args: [e3Id] }),
+  ])
+
+  return { ...round, censusRoot }
 }

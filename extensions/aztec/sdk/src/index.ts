@@ -4,7 +4,7 @@
 // without even the implied warranty of MERCHANTABILITY
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
-// Nothing here may import `@zkpassport/*`: a client of token-weighted rounds must not load it. See `passport.ts`.
+// Nothing here may import `@zkpassport/*`: a client of token-weighted or voter-list rounds must not load it. See `passport.ts`.
 export * from './ballot'
 export * from './cast'
 export * from './census'
@@ -14,6 +14,7 @@ export * from './fpc-ticket'
 export * from './head'
 export * from './inputTree'
 export * from './l1'
+export * from './listClient'
 export * from './logs'
 export * from './messages'
 export type { SentTx, SharedDeployParams } from './roundClient'
