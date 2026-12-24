@@ -517,6 +517,12 @@ fn the_registration_digest_matches_the_wallets() {
 // ---------------------------------------------------------------------------------------------------------------------
 
 #[test]
+fn the_id_gate_hashes_the_rules_like_the_sdk() {
+    // `idRulesHash` of the SDK's test, for a minimum age of 18.
+    assert_eq(adults().hash(), 8764271505916685674895254306629289072329517379890468525285713693838479379178);
+}
+
+#[test]
 unconstrained fn the_id_gate_accepts_a_proof_of_age() {
     let s = setup();
     open(s, one(id_gate_with(s, adults(), check_age())));

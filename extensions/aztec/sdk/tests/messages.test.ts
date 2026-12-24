@@ -9,12 +9,14 @@ import { describe, expect, it } from 'vitest'
 
 import { pad, toHex } from 'viem'
 import {
+  encodeGatedRoundMessage,
   encodeListRoundMessage,
   encodeVotesRoundMessage,
   encodeKeyMessage,
   encodeRootMessage,
   encodeRoundMessage,
   e3IdOf,
+  gatedRoundContent,
   keyContent,
   listRoundContent,
   rootContent,
@@ -114,5 +116,23 @@ describe('voter-list messages', () => {
     }
     expect(encodeListRoundMessage(config)).toHaveLength(2 + 7 * 64)
     expect(listRoundContent(config)).toBe(182164812019054131754673566397348046788012799548868593532335989945901769007n)
+  })
+})
+
+describe('gated messages', () => {
+  it('hashes the 20-word ROUND message to what `crisp_aztec_gated` pins', () => {
+    const gate = (n: bigint) => ({ contractAddress: toHex(0xa0n + n), selector: 0xb0 + Number(n), config: 0xc0n + n, data: '0x' as const })
+    const config = {
+      roundId: 7n,
+      numOptions: 3n,
+      credits: 100n,
+      inputStart: 1700000000n,
+      inputEnd: 1700003600n,
+      censusLimit: 65536n,
+      scopeHash: 5n,
+      gates: [gate(1n), gate(2n)],
+    }
+    expect(encodeGatedRoundMessage(config)).toHaveLength(2 + 20 * 64)
+    expect(gatedRoundContent(config)).toBe(87075023613664355667951050362291631873488649599332947164476726439422516615n)
   })
 })

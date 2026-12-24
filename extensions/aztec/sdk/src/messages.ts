@@ -7,6 +7,7 @@
 import { encodeAbiParameters, sha256, stringToBytes, type Address, type Hex } from 'viem'
 
 import { MESSAGE_KIND } from './constants'
+import type { Gate } from './gates'
 
 const ROUND_ID_BITS = 96n
 
@@ -98,10 +99,41 @@ export type ListRoundConfig = VotesRoundConfig & {
 export const encodeListRoundMessage = (c: ListRoundConfig): Hex =>
   encodeAbiParameters(words(7), [MESSAGE_KIND.ROUND, c.roundId, c.numOptions, c.inputStart, c.inputEnd, c.inputLimit, c.censusRoot])
 
+/** Round configuration the gated program hands to `CrispAztecGated` (`CRISPAztecGatedProgram`'s ROUND message). */
+export type GatedRoundConfig = {
+  roundId: bigint
+  numOptions: bigint
+  credits: bigint
+  inputStart: bigint
+  inputEnd: bigint
+  censusLimit: bigint
+  scopeHash: bigint
+  gates: Gate[]
+}
+
+/** `abi.encode(1, roundId, numOptions, credits, inputStart, inputEnd, censusLimit, scopeHash)`, then address, selector and config of four gates: 20 words. */
+export const encodeGatedRoundMessage = (c: GatedRoundConfig): Hex => {
+  const gates = c.gates.flatMap((gate) => [BigInt(gate.contractAddress), BigInt(gate.selector), gate.config])
+
+  return encodeAbiParameters(words(20), [
+    MESSAGE_KIND.ROUND,
+    c.roundId,
+    c.numOptions,
+    c.credits,
+    c.inputStart,
+    c.inputEnd,
+    c.censusLimit,
+    c.scopeHash,
+    ...gates,
+    ...Array<bigint>(12 - gates.length).fill(0n),
+  ])
+}
+
 /** The field element the bridge carries for each message: `sha256ToField` of its encoding. */
 export const roundContent = (config: RoundConfig): bigint => sha256ToField(encodeRoundMessage(config))
 export const votesRoundContent = (config: VotesRoundConfig): bigint => sha256ToField(encodeVotesRoundMessage(config))
 export const listRoundContent = (config: ListRoundConfig): bigint => sha256ToField(encodeListRoundMessage(config))
+export const gatedRoundContent = (config: GatedRoundConfig): bigint => sha256ToField(encodeGatedRoundMessage(config))
 export const keyContent = (roundId: bigint, committeePublicKey: Hex): bigint => sha256ToField(encodeKeyMessage(roundId, committeePublicKey))
 export const rootContent = (roundId: bigint, inputRoot: bigint, numInputs: bigint): bigint =>
   sha256ToField(encodeRootMessage(roundId, inputRoot, numInputs))
@@ -109,6 +141,10 @@ export const rootContent = (roundId: bigint, inputRoot: bigint, numInputs: bigin
 /** Scope string a ZKPassport proof is bound to (`CRISPAztecProgram.scopeOf`); it carries the full e3Id. */
 export const scopeOf = (l1ChainId: bigint | number, program: Address, e3Id: bigint): string =>
   `crisp-aztec:${l1ChainId}:${program.toLowerCase()}:${e3Id}`
+
+/** Scope string of a round with gates (`CRISPAztecGatedProgram.scopeOf`): what an ID gate's ZKPassport proof is requested for. */
+export const gatedScopeOf = (l1ChainId: bigint | number, program: Address, e3Id: bigint): string =>
+  `crisp-aztec-gated:${l1ChainId}:${program.toLowerCase()}:${e3Id}`
 
 /** `uint256(sha256(bytes(scope))) >> 8`: the scope hash the round config carries (`CRISPRemoteProgram.scopeHashOf`). */
 export const scopeHashOf = (l1ChainId: bigint | number, program: Address, e3Id: bigint): bigint =>

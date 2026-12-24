@@ -11,13 +11,16 @@ import {
   type SendOptions,
   type RoundClosed,
   type WithOrigin,
+  CrispAztecGated,
   CrispAztecList,
   CrispAztecVotes,
   accountKeysFromHex,
   connectAztec,
   FeeCapExceeded,
   feeJuiceBalance,
+  gatedRoundContent,
   getEnrolledMessages,
+  getGatedRound,
   getL1Round,
   getListRound,
   getRootWitness,
@@ -73,7 +76,7 @@ export class Keeper {
   private constructor(
     private readonly config: KeeperConfig,
     private readonly session: AztecSession,
-    private readonly crisp: CrispAztec | CrispAztecVotes | CrispAztecList,
+    private readonly crisp: CrispAztec | CrispAztecVotes | CrispAztecList | CrispAztecGated,
     private readonly l1: PublicClient,
     private readonly l1Wallet: WalletClient,
     private readonly log: Log,
@@ -96,7 +99,9 @@ export class Keeper {
       log(`The keeper pays its own Aztec fees: account ${session.address.toString()} holds ${balance} Fee Juice (wei)`)
       if (balance === 0n) {
         await session.stop()
-        throw new Error(`The keeper's Aztec account ${session.address.toString()} holds no Fee Juice: bridge some to it and claim it (see the FPC README)`)
+        throw new Error(
+          `The keeper's Aztec account ${session.address.toString()} holds no Fee Juice: bridge some to it and claim it (see the FPC README)`,
+        )
       }
     }
     // The passport entry loads ZKPassport, which a keeper of the other kinds has no use for.
@@ -105,7 +110,9 @@ export class Keeper {
         ? await CrispAztecVotes.connect(session, config.contract)
         : config.kind === 'list'
           ? await CrispAztecList.connect(session, config.contract)
-          : await (await import('@crisp-e3/aztec/passport')).CrispAztec.connect(session, config.contract)
+          : config.kind === 'gated'
+            ? await CrispAztecGated.connect(session, config.contract)
+            : await (await import('@crisp-e3/aztec/passport')).CrispAztec.connect(session, config.contract)
     const l1 = createPublicClient({ transport: http(config.l1RpcUrl) })
     if (config.startBlock === 0n && (await l1.getChainId()) === 1) {
       await session.stop()
@@ -115,7 +122,9 @@ export class Keeper {
     const interfold = await l1.readContract({ address: config.program, abi: programAbi, functionName: 'interfold' })
     if (getAddress(interfold) !== crisp.interfold) {
       await session.stop()
-      throw new Error(`Contract ${crisp.address.toString()} serves Interfold ${crisp.interfold}, but program ${config.program} is bound to ${interfold}`)
+      throw new Error(
+        `Contract ${crisp.address.toString()} serves Interfold ${crisp.interfold}, but program ${config.program} is bound to ${interfold}`,
+      )
     }
     log(`Keeper for program ${config.program} and contract ${crisp.address.toString()}; sending as ${session.address.toString()} on Aztec`)
 
@@ -312,7 +321,10 @@ export class Keeper {
     let pending: EnrolledMessage[] = []
     if (this.crisp instanceof CrispAztecVotes && l2.l2Opened && !l2.l2Closed && l2.l2Now < inputEnd) {
       const enrolled = new Set((await this.crisp.logs('MemberRegistered', { e3Id })).map((log) => log.slot.toLowerCase()))
-      const messages = await getEnrolledMessages(this.l1, this.config.program, e3Id, { fromBlock: this.from(e3Id), window: this.config.logWindow })
+      const messages = await getEnrolledMessages(this.l1, this.config.program, e3Id, {
+        fromBlock: this.from(e3Id),
+        window: this.config.logWindow,
+      })
       pending = messages.filter(({ slot }) => !enrolled.has(slot.toLowerCase()))
     }
     const round: RoundState = {
@@ -341,6 +353,9 @@ export class Keeper {
         } else if (this.crisp instanceof CrispAztecList) {
           const config = await getListRound(this.l1, program, e3Id)
           ;({ txHash } = await this.crisp.openRound(config, await this.sentMessage(e3Id, listRoundContent(config), 'ROUND')))
+        } else if (this.crisp instanceof CrispAztecGated) {
+          const config = await getGatedRound(this.l1, program, e3Id)
+          ;({ txHash } = await this.crisp.openRound(config, await this.sentMessage(e3Id, gatedRoundContent(config), 'ROUND')))
         } else {
           const config = await getRoundConfig(this.l1, program, e3Id, this.from(e3Id), this.config.logWindow)
           ;({ txHash } = await this.crisp.openRound(config, await this.sentMessage(e3Id, roundContent(config), 'ROUND')))
@@ -433,7 +448,9 @@ export class Keeper {
 
   /** The Inbox message the program sent with `content`, which Aztec consumes. */
   private async sentMessage(e3Id: bigint, content: bigint, name: 'ROUND' | 'KEY') {
-    const message = (await getSentMessages(this.l1, this.config.program, e3Id, this.from(e3Id), this.config.logWindow)).find((m) => hexToBigInt(m.content) === content)
+    const message = (await getSentMessages(this.l1, this.config.program, e3Id, this.from(e3Id), this.config.logWindow)).find(
+      (m) => hexToBigInt(m.content) === content,
+    )
     if (!message) throw new Error(`the program has not sent the ${name} message`)
 
     return message
@@ -445,7 +462,14 @@ export class Keeper {
       this.from(e3Id),
       await this.l1.getBlockNumber(),
       (fromBlock, toBlock) =>
-        this.l1.getContractEvents({ address: this.config.program, abi: programAbi, eventName: 'CommitteeKeyRelayed', args: { e3Id }, fromBlock, toBlock }),
+        this.l1.getContractEvents({
+          address: this.config.program,
+          abi: programAbi,
+          eventName: 'CommitteeKeyRelayed',
+          args: { e3Id },
+          fromBlock,
+          toBlock,
+        }),
       this.config.logWindow,
     )
     if (!relayed) throw new Error('the program has not relayed the committee key')

@@ -9,8 +9,8 @@ import { getAddress, isHex, parseEther, parseGwei, type Address, type Hex } from
 
 import type { Limits } from './budget'
 
-/** Which Aztec program the keeper serves: ZKPassport rounds (`crisp_aztec`), token-weighted ones (`crisp_aztec_votes`) or voter lists (`crisp_aztec_list`). */
-export type KeeperKind = 'zkpassport' | 'votes' | 'list'
+/** Which Aztec program the keeper serves: ZKPassport rounds (`crisp_aztec`), token-weighted ones (`crisp_aztec_votes`), voter lists (`crisp_aztec_list`) or rounds with gates (`crisp_aztec_gated`). */
+export type KeeperKind = 'zkpassport' | 'votes' | 'list' | 'gated'
 
 export type KeeperConfig = {
   kind: KeeperKind
@@ -18,9 +18,9 @@ export type KeeperConfig = {
   l1RpcUrl: string
   /** Pays the gas of the L1 transactions; holds no other authority. */
   l1PrivateKey: Hex
-  /** `CRISPAztecProgram` (kind `zkpassport`), `CRISPAztecVotesProgram` (`votes`) or `CRISPAztecListProgram` (`list`) on L1. */
+  /** `CRISPAztecProgram` (kind `zkpassport`), `CRISPAztecVotesProgram` (`votes`), `CRISPAztecListProgram` (`list`) or `CRISPAztecGatedProgram` (`gated`) on L1. */
   program: Address
-  /** `crisp_aztec`, `crisp_aztec_votes` or `crisp_aztec_list` on Aztec. */
+  /** `crisp_aztec`, `crisp_aztec_votes`, `crisp_aztec_list` or `crisp_aztec_gated` on Aztec. */
   contract: string
   /**
    * How the keeper's own Aztec transactions are paid. `sponsored` (default): the network's SponsoredFPC, with a throwaway account.
@@ -61,7 +61,9 @@ export const loadConfig = (env: Record<string, string | undefined>): KeeperConfi
   if (!Number.isInteger(pollIntervalMs) || pollIntervalMs <= 0) throw new Error('KEEPER_POLL_INTERVAL_MS must be a positive integer')
 
   const kind = env.CRISP_AZTEC_KIND?.trim() || 'zkpassport'
-  if (kind !== 'zkpassport' && kind !== 'votes' && kind !== 'list') throw new Error('CRISP_AZTEC_KIND must be zkpassport, votes or list')
+  if (kind !== 'zkpassport' && kind !== 'votes' && kind !== 'list' && kind !== 'gated') {
+    throw new Error('CRISP_AZTEC_KIND must be zkpassport, votes, list or gated')
+  }
 
   const feeMode = env.AZTEC_FEE?.trim() || 'sponsored'
   if (feeMode !== 'sponsored' && feeMode !== 'account') throw new Error('AZTEC_FEE must be sponsored or account')
@@ -74,7 +76,10 @@ export const loadConfig = (env: Record<string, string | undefined>): KeeperConfi
   const fee: KeeperConfig['fee'] =
     feeMode === 'sponsored'
       ? { mode: 'sponsored' }
-      : { mode: 'account', account: { secret: key('AZTEC_ACCOUNT_SECRET'), salt: key('AZTEC_ACCOUNT_SALT'), signingKey: key('AZTEC_ACCOUNT_SIGNING_KEY') } }
+      : {
+          mode: 'account',
+          account: { secret: key('AZTEC_ACCOUNT_SECRET'), salt: key('AZTEC_ACCOUNT_SALT'), signingKey: key('AZTEC_ACCOUNT_SIGNING_KEY') },
+        }
 
   const gwei = (name: string, fallback: string): bigint => {
     const value = env[name]?.trim() || fallback

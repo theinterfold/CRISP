@@ -36,6 +36,7 @@
     "codegen": "aztec codegen ../contracts/target/crisp_aztec-CrispAztec.json -o src/bindings -f",
     "codegen:votes": "aztec codegen ../contracts/target/crisp_aztec_votes-CrispAztecVotes.json -o src/bindings -f",
     "codegen:list": "aztec codegen ../contracts/target/crisp_aztec_list-CrispAztecList.json -o src/bindings -f",
+    "codegen:gated": "for c in crisp_aztec_gated-CrispAztecGated crisp_gate_id-CrispGateId crisp_gate_list-CrispGateList; do aztec codegen ../contracts/target/$c.json -o src/bindings -f; done",
     "codegen:fpc": "aztec codegen ../contracts/target/crisp_fpc-CrispFpc.json -o src/bindings -f",
     "check:dist": "node scripts/check-dist.mjs",
     "prepublishOnly": "pnpm check:dist"
