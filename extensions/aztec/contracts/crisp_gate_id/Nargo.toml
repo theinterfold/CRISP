@@ -1,0 +1,10 @@
+[package]
+name = "crisp_gate_id"
+type = "contract"
+authors = ["Gnosis Guild / Interfold"]
+
+[dependencies]
+aztec = { git = "https://github.com/aztec-labs-eng/aztec-nr", tag = "v6.0.0", directory = "aztec" }
+poseidon = { tag = "v0.3.0", git = "https://github.com/noir-lang/poseidon" }
+crisp_aztec_lib = { path = "../crisp_aztec_lib" }
+zkpassport_aztec_verifier = { path = "../vendor/zkpassport/verifier" }
