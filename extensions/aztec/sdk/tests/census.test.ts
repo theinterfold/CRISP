@@ -73,6 +73,14 @@ describe('census from a voter list', () => {
     expect(censusFromList(slots.map((slot) => slot.toLowerCase() as Address)).root).toBe(census.root)
   })
 
+  it('gives each address the votes the list states, and refuses a list that leaves one out', () => {
+    const credits = slots.map((_, i) => BigInt(i + 1))
+    expect(censusFromList(slots, credits).leaves).toEqual(slots.map((slot, i) => hashLeaf(slot, credits[i])))
+    expect(censusFromList(slots, slots.map(() => 1n)).root).toBe(censusFromList(slots).root)
+    expect(() => censusFromList(slots, credits.slice(1))).toThrow(/every address/)
+    expect(() => censusFromList(slots, [0n, ...credits.slice(1)])).toThrow(/every address/)
+  })
+
   it('refuses an empty list and an address that is on it twice', () => {
     expect(() => censusFromList([])).toThrow(/at least one/)
     expect(() => censusFromList([slots[0], slots[1], slots[0].toLowerCase() as Address])).toThrow(/twice/)

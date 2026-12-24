@@ -41,7 +41,7 @@ the entry points and the nationality commitment.
 ## Voter-list rounds
 
 `CRISPAztecListProgram` and `CrispAztecList` run rounds for a fixed list of Ethereum addresses, one
-vote each. The creator's custom parameters are `abi.encode(uint256 numOptions, uint256 censusRoot)`
+vote each unless the list says otherwise. The creator's custom parameters are `abi.encode(uint256 numOptions, uint256 censusRoot)`
 (`encodeListParams`), the root goes to Aztec in the ROUND message, and `cast` checks every ballot
 against it. Nobody registers, and no server chooses or posts the root. Whoever requests the round
 publishes the addresses: voters rebuild the tree from them (`censusFromList`; the leaves are in the
@@ -55,6 +55,10 @@ order of the list) and refuse a list with another root.
   register it, as votes rounds have.
 - **Contract wallets cannot vote**: the ballot circuit checks an ECDSA signature by the listed
   address.
+- **Votes can be weighted.** The leaves are `Poseidon(address, votes)`, so a list may give an address more than one vote
+  (`censusFromList(addresses, votes)`). The contracts only see the root: whoever publishes the list publishes the votes with it and
+  keeps their sum below `t`. A total made of few, unequal weights can show how a heavy voter voted. The voter-list gate takes only
+  lists of one vote each.
 - A round takes at most `min(t - 1, 65536)` inputs of the BFV parameter set, votes, re-votes and
   masks together.
 
