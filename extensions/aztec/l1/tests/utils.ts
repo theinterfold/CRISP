@@ -128,7 +128,7 @@ export async function deployFixture(
     allowMockDocuments?: boolean
     setL2Program?: boolean
     bind?: boolean
-    contract?: 'CRISPAztecProgram' | 'CRISPAztecVotesProgram' | 'CRISPAztecListProgram'
+    contract?: 'CRISPAztecProgram' | 'CRISPAztecVotesProgram' | 'CRISPAztecListProgram' | 'CRISPAztecGatedProgram'
   } = {},
 ): Promise<Fixture> {
   const {

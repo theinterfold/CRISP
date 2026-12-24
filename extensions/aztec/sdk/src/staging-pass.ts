@@ -182,7 +182,7 @@ export type BuildStagingPassInputs = {
    */
   signer: DigestSigner | WalletStagingSigner
   census: Census
-  /** Credits every census member holds in this round (the census leaf is `Poseidon(slot, credits)`). */
+  /** Credits the signer's slot holds in this round (its census leaf is `Poseidon(slot, credits)`). */
   credits: bigint
   request: StagingRequest
   /** The server's `staging_max_requests` (`GET /voting/remote-input/config`). */

@@ -248,7 +248,8 @@ impl FeeSettings {
             config.program_kind == crate::config::ProgramKind::Aztec,
             "FEE_TICKET_KEY needs PROGRAM_KIND=aztec: the issuer sizes tickets by the trees of `CrispAztec`, \
              which `CrispAztecVotes` (PROGRAM_KIND=aztec-votes) and `CrispAztecList` (PROGRAM_KIND=aztec-list) \
-             do not keep the same way"
+             do not keep the same way, and it cannot check who passes the gates of `CrispAztecGated` \
+             (PROGRAM_KIND=aztec-gated)"
         );
         let ticket_signer: PrivateKeySigner = key
             .trim()

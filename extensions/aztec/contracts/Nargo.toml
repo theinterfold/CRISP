@@ -1,2 +1,2 @@
 [workspace]
-members = ["crisp_aztec_lib", "crisp_aztec", "crisp_aztec_votes", "crisp_aztec_list", "crisp_aztec_test", "crisp_fpc", "crisp_fpc_test", "vendor/zkpassport/registry_contract"]
+members = ["crisp_aztec_lib", "crisp_aztec", "crisp_aztec_votes", "crisp_aztec_list", "crisp_aztec_gated", "crisp_gate_id", "crisp_gate_list", "crisp_gate_example", "crisp_aztec_test", "crisp_fpc", "crisp_fpc_test", "vendor/zkpassport/registry_contract"]

@@ -83,7 +83,7 @@ export class CrispAztecList extends RoundClient {
     )
   }
 
-  /** Commit a ballot (a vote or a mask) built by `buildCast`, with `LIST_CREDITS` and a wallet as `staging.signer`. */
+  /** Commit a ballot (a vote or a mask) built by `buildCast`, with the slot's votes on the list as `credits` (`LIST_CREDITS`) and a wallet as `staging.signer`. */
   async cast(args: CastArguments): Promise<SentTx> {
     return this.send(this.contract.methods.cast(...castListCallArguments(this.roundIdFor(args.e3Id), args)))
   }

@@ -32,17 +32,23 @@ export const censusFromLogs = (logs: readonly MemberRegistered[]): Census =>
     logs.map((log) => ({ index: log.censusIndex, leaf: log.censusLeaf, root: log.censusRoot })),
   )
 
-/** Credits of every address on a voter list (`CRISPAztecListProgram`): one vote each. */
+/** Credits of an address on a voter list (`CRISPAztecListProgram`) that states none: one vote. */
 export const LIST_CREDITS = 1n
 
 /**
  * The census of a voter list (`CRISPAztecListProgram`): its root is what the round is requested with. The tree depends on the
  * order, so publish the list in the order it was built in. Before voting in a round, compare the root with the round's own.
+ *
+ * `credits` gives each voter a number of votes, in the order of `voters`; publish them too. The contract cannot see them, so whoever
+ * makes the list keeps their sum below the plaintext modulus. `listGate` takes only lists without them.
  */
-export const censusFromList = (voters: readonly Address[]): Census => {
+export const censusFromList = (voters: readonly Address[], credits?: readonly bigint[]): Census => {
   if (voters.length === 0) throw new Error('A voter list needs at least one address')
   if (new Set(voters.map((voter) => voter.toLowerCase())).size !== voters.length) throw new Error('A voter list names an address twice')
-  const leaves = voters.map((voter) => hashLeaf(voter, LIST_CREDITS))
+  if (credits && (credits.length !== voters.length || credits.some((votes) => votes <= 0n))) {
+    throw new Error('A voter list with votes needs a positive number for every address')
+  }
+  const leaves = voters.map((voter, i) => hashLeaf(voter, credits ? credits[i] : LIST_CREDITS))
   const tree = generateMerkleTree(leaves)
 
   return { leaves, root: tree.root, tree }

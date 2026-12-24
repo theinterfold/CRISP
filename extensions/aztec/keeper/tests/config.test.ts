@@ -45,9 +45,10 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...env, AZTEC_FEE: 'account' })).toThrow(/AZTEC_ACCOUNT_SECRET/)
   })
 
-  it('selects the votes and the list kind and refuses another', () => {
+  it('selects the other kinds and refuses an unknown one', () => {
     expect(loadConfig({ ...env, CRISP_AZTEC_KIND: 'votes' }).kind).toBe('votes')
     expect(loadConfig({ ...env, CRISP_AZTEC_KIND: 'list' }).kind).toBe('list')
+    expect(loadConfig({ ...env, CRISP_AZTEC_KIND: 'gated' }).kind).toBe('gated')
     expect(() => loadConfig({ ...env, CRISP_AZTEC_KIND: 'other' })).toThrow(/CRISP_AZTEC_KIND/)
   })
 

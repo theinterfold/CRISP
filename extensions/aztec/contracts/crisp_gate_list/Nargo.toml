@@ -1,0 +1,11 @@
+[package]
+name = "crisp_gate_list"
+type = "contract"
+authors = ["Gnosis Guild / Interfold"]
+
+[dependencies]
+aztec = { git = "https://github.com/aztec-labs-eng/aztec-nr", tag = "v6.0.0", directory = "aztec" }
+poseidon = { tag = "v0.3.0", git = "https://github.com/noir-lang/poseidon" }
+keccak256 = { tag = "v0.1.2", git = "https://github.com/noir-lang/keccak256" }
+binary_merkle_root = { git = "https://github.com/gnosisguild/zk-kit.noir", tag = "v0.0.3", directory = "packages/binary-merkle-root" }
+crisp_aztec_lib = { path = "../crisp_aztec_lib" }

@@ -793,6 +793,7 @@ async fn remote_input_config(availability: web::Data<AvailabilityService>) -> im
         kind: match CONFIG.program_kind {
             ProgramKind::AztecVotes => "aztec-votes",
             ProgramKind::AztecList => "aztec-list",
+            ProgramKind::AztecGated => "aztec-gated",
             ProgramKind::Aztec | ProgramKind::Crisp => "aztec",
         }
         .to_string(),

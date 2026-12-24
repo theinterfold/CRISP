@@ -10,12 +10,14 @@ import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 
 import { createAztecNodeDebugClient } from '@aztec-labs/stdlib/interfaces/client'
+import { Capsule } from '@aztec-labs/stdlib/tx'
 import {
   NATIONALITY_MODE,
   getRemoteInputConfig,
   buildCast,
   censusFromList,
   ciphertextStore,
+  CrispAztecGated,
   CrispAztecList,
   crispDomain,
   confirmSelection,
@@ -23,17 +25,24 @@ import {
   connectAztec,
   destroyStagingPassProver,
   encodeCustomParams,
+  encodeGatedParams,
   encodeListParams,
+  gateCapsuleSlot,
+  gatedScopeOf,
   inputId,
+  listGate,
+  listGatePass,
   LIST_CREDITS,
   scopeOf,
   type AztecSession,
   type CastArguments,
   type Census,
+  type Gate,
+  type GatePass,
   type RoundRules,
   type TypedDataSigner,
 } from '@crisp-e3/aztec'
-import { CrispAztec, nationalityCommitment } from '@crisp-e3/aztec/passport'
+import { CrispAztec, idGate, idGatePass, nationalityCommitment } from '@crisp-e3/aztec/passport'
 import { CrispSDK, decodeTally, destroyBBApi, setCircuits } from '@crisp-e3/sdk'
 import { loadCircuits } from '@crisp-e3/sdk/insecure-64'
 import {
@@ -47,13 +56,14 @@ import {
   type Hex,
   type PublicClient,
 } from 'viem'
-import { generatePrivateKey, privateKeyToAccount, sign } from 'viem/accounts'
+import { generatePrivateKey, privateKeyToAccount, sign, type PrivateKeyAccount } from 'viem/accounts'
 import { foundry } from 'viem/chains'
 
 import {
   AZTEC_NODE_URL,
   COMMITTEE_SIZE,
   E3_PARAM_SET,
+  GATED,
   INSECURE_CONFIG_ID,
   L1_CHAIN_ID,
   L1_RPC_URL,
@@ -146,7 +156,7 @@ const requireServices = (names: string[]): void => {
   }
 }
 
-/** The round: voters prove age 18+ and a nationality in a list. */
+/** The round: voters prove age 18+ and a nationality in a list. In a gated round these are the rules of its ID gate. */
 const roundRules = async (): Promise<RoundRules> => {
   const mode = NATIONALITY_MODE.IN
   const countries = ['ZKR', 'DEU']
@@ -199,6 +209,10 @@ const runRound = async (): Promise<void> => {
     const voters = PLAN.map((entry) => ({ ...entry, slotKey: generatePrivateKey() }))
     const slotOf = (voter: { slotKey: Hex }) => privateKeyToAccount(voter.slotKey).address
     const list = LIST ? censusFromList(voters.map(slotOf)) : undefined
+    // A gated round asks for both a document and a listed wallet, and the voter registers a fresh key like in a ZKPassport round.
+    const wallets = voters.map(() => privateKeyToAccount(generatePrivateKey()))
+    const members = censusFromList(wallets.map((wallet) => wallet.address))
+    const gates = d.gates && rules ? [await idGate(d.gates.id, rules), await listGate(d.gates.list, members)] : []
     const creator = createWalletClient({ account: accounts.creator.account, chain: foundry, transport: http(L1_RPC_URL) })
     const deployer = createWalletClient({ account: accounts.deployer.account, chain: foundry, transport: http(L1_RPC_URL) })
     const votingSeconds = envInt('CRISP_E2E_VOTING_SECONDS', 3600)
@@ -215,7 +229,11 @@ const runRound = async (): Promise<void> => {
 
       return `0x${Buffer.concat([head, name, Buffer.from([0]), batch]).toString('hex')}` as Hex
     })()
-    const customParams = list ? encodeListParams({ numOptions: BigInt(NUM_OPTIONS), censusRoot: list.root }) : encodeCustomParams(rules!)
+    const customParams = list
+      ? encodeListParams({ numOptions: BigInt(NUM_OPTIONS), censusRoot: list.root })
+      : GATED
+        ? encodeGatedParams({ numOptions: BigInt(NUM_OPTIONS), credits: CREDITS, gates })
+        : encodeCustomParams(rules!)
     const requestParams = {
       committeeSize: COMMITTEE_SIZE,
       inputWindow: [inputStart, inputEnd] as [bigint, bigint],
@@ -231,7 +249,11 @@ const runRound = async (): Promise<void> => {
     requestParams.maxFee = fee
     log(`request: ${NUM_OPTIONS} options, ${CREDITS} credits, window ${inputStart}..${inputEnd} (${votingSeconds}s), fee ${fee}`)
     for (const [wallet, what, call] of [
-      [deployer, 'mint fee token', { address: d.feeToken, abi: tokenAbi, functionName: 'mint', args: [accounts.creator.address, fee * 2n] }],
+      [
+        deployer,
+        'mint fee token',
+        { address: d.feeToken, abi: tokenAbi, functionName: 'mint', args: [accounts.creator.address, fee * 2n] },
+      ],
     ] as const) {
       const hash = await wallet.writeContract({ ...call, account: wallet.account })
       await l1.waitForTransactionReceipt({ hash })
@@ -247,7 +269,12 @@ const runRound = async (): Promise<void> => {
     await l1.waitForTransactionReceipt({ hash: approveHash })
     txs.push({ layer: 'L1', what: 'creator approves the fee', hash: approveHash })
 
-    const requestHash = await creator.writeContract({ ...interfold, functionName: 'request', args: [requestParams], account: creator.account })
+    const requestHash = await creator.writeContract({
+      ...interfold,
+      functionName: 'request',
+      args: [requestParams],
+      account: creator.account,
+    })
     const requestReceipt = await l1.waitForTransactionReceipt({ hash: requestHash })
     if (requestReceipt.status !== 'success') throw new Error('Interfold.request reverted')
     txs.push({ layer: 'L1', what: 'Interfold.request (the only creator tx)', hash: requestHash })
@@ -277,22 +304,24 @@ const runRound = async (): Promise<void> => {
     // ---- 3. The keeper opens the round and relays the key on L2 ----
     const watcher = await connectAztec(AZTEC_NODE_URL)
     sessions.push(watcher)
-    const connect = (session: AztecSession): Promise<CrispAztec | CrispAztecList> =>
-      LIST ? CrispAztecList.connect(session, d.aztecContract) : CrispAztec.connect(session, d.aztecContract)
+    const connect = (session: AztecSession): Promise<CrispAztec | CrispAztecList | CrispAztecGated> =>
+      (LIST ? CrispAztecList : GATED ? CrispAztecGated : CrispAztec).connect(session, d.aztecContract)
     const crispWatcher = await connect(watcher)
     const opened = await waitFor(
       'the round to be opened on Aztec by the keeper',
       async () => {
         debugging()
 
+        // The gates came with the message Aztec consumed, whose hash covers them: a round with others does not open.
+        if (crispWatcher instanceof CrispAztecGated) return (await crispWatcher.logs('RoundOpened', { e3Id })).length > 0
         return crispWatcher instanceof CrispAztecList ? crispWatcher.getCensusRoot(e3Id) : crispWatcher.getRound(e3Id)
       },
       { timeoutMs: 900_000, intervalMs: 5000 },
     )
     log(`${stamp()} round open on Aztec: ${JSON.stringify(opened, (_, v) => (typeof v === 'bigint' ? v.toString() : v))}`)
     if (
-      typeof opened === 'bigint'
-        ? opened !== list?.root
+      typeof opened !== 'object'
+        ? opened !== (list?.root ?? true)
         : opened.nationalityMode !== rules?.nationalityMode || opened.nationalityCommitment !== rules.nationalityCommitment
     ) {
       throw new Error(
@@ -317,30 +346,28 @@ const runRound = async (): Promise<void> => {
     })
 
     // ---- 4. Registration ----
-    const clients: (CrispAztec | CrispAztecList)[] = []
+    const clients: (CrispAztec | CrispAztecList | CrispAztecGated)[] = []
     for (const [index, voter] of voters.entries()) {
       const session = await connectAztec(AZTEC_NODE_URL)
       sessions.push(session)
       const client = await connect(session)
       clients.push(client)
       if (client instanceof CrispAztecList || !rules) continue
-      // A real mock-document proof (age and nationality) bound to this Aztec account and this round's scope.
       const started = Date.now()
-      const proof = await generateMockRegistrationProof({
-        aztecAddress: session.address.toString(),
-        chainId: session.rollupVersion,
-        domain: domainHash(ZKPASSPORT_DOMAIN),
-        scope: scopeOf(L1_CHAIN_ID, d.program, e3Id),
-        minAge: Number(rules.minAge),
-        nationality: { mode: rules.nationalityMode as 1 | 2, countries: rules.countries },
-        now: await chainTime(session.node),
-        documentNumber: `E2E${e3Id}${index}`.padEnd(9, '0').slice(-9),
-      })
+      const proof = await documentProof(d, rules, e3Id, session, index)
       log(`${stamp()} ${voter.name}: ${proof.circuit} proof in ${((Date.now() - started) / 1000).toFixed(0)}s`)
-      const sent = await client.register({ e3Id, slot: slotOf(voter), proof })
+      const registration = { e3Id, slot: slotOf(voter) }
+      const sent = await (client instanceof CrispAztecGated
+        ? client.register({
+            ...registration,
+            gates,
+            passes: [idGatePass(proof), listGatePass({ census: members, voter: wallets[index].address, signer: wallets[index] })],
+          })
+        : client.register({ ...registration, proof }))
       txs.push({ layer: 'L2', what: `${voter.name} register (slot ${slotOf(voter)})`, hash: sent.txHash })
       log(`${stamp()} ${voter.name}: registered, tx ${sent.txHash} (block ${sent.blockNumber})`)
     }
+    if (GATED && rules) await gateControls({ d, rules, e3Id, gates, members, wallets, clients: clients as CrispAztecGated[] })
     const census =
       list ??
       (await waitFor(
@@ -381,29 +408,34 @@ const runRound = async (): Promise<void> => {
       const voter = voters[index]
       const started = Date.now()
       const resolve = () => ({ client: clients[index], e3Id, slot: slotOf(voter), cache: ciphertexts, serverUrl: SERVER_URL })
-      const args = await withRetries(`${voter.name} ${label}: building the ballot proof`, async () => buildCast({
-        committeeKeyCommitment,
-        slotState: await resolveSlotHead(resolve()),
-        serverUrl: SERVER_URL,
-        program: d.program,
-        l1ChainId: L1_CHAIN_ID,
-        e3Id,
-        slot: slotOf(voter),
-        credits: CREDITS,
-        numOptions: NUM_OPTIONS,
-        census,
-        committeePublicKey,
-        availabilitySigner: d.serverSigner as Address,
-        staging: stagingFor(index),
-        ballot: ballot ? { vote: ballot, sign: signerOf(voter.slotKey) } : undefined,
-        onProgress: (progress) => log(`${stamp()} ${voter.name}: ${JSON.stringify(progress)}`),
-      }))
+      const args = await withRetries(`${voter.name} ${label}: building the ballot proof`, async () =>
+        buildCast({
+          committeeKeyCommitment,
+          slotState: await resolveSlotHead(resolve()),
+          serverUrl: SERVER_URL,
+          program: d.program,
+          l1ChainId: L1_CHAIN_ID,
+          e3Id,
+          slot: slotOf(voter),
+          credits: CREDITS,
+          numOptions: NUM_OPTIONS,
+          census,
+          committeePublicKey,
+          availabilitySigner: d.serverSigner as Address,
+          staging: stagingFor(index),
+          ballot: ballot ? { vote: ballot, sign: signerOf(voter.slotKey) } : undefined,
+          onProgress: (progress) => log(`${stamp()} ${voter.name}: ${JSON.stringify(progress)}`),
+        }),
+      )
       const sent = await clients[index].cast(args)
       await ciphertexts.set(e3Id, args.encryptedVote)
       const selection = await confirmSelection(resolve(), args)
-      if (!selection.selected) throw new Error(`${voter.name} ${label} was committed (${selection.committed}) but the tally would not select it`)
+      if (!selection.selected)
+        throw new Error(`${voter.name} ${label} was committed (${selection.committed}) but the tally would not select it`)
       txs.push({ layer: 'L2', what: `${voter.name} ${label}`, hash: sent.txHash })
-      log(`${stamp()} ${voter.name}: ${label} in ${((Date.now() - started) / 1000).toFixed(0)}s, tx ${sent.txHash} (block ${sent.blockNumber})`)
+      log(
+        `${stamp()} ${voter.name}: ${label} in ${((Date.now() - started) / 1000).toFixed(0)}s, tx ${sent.txHash} (block ${sent.blockNumber})`,
+      )
     }
     // Controls on the proofs `cast` verifies itself: the tampered ballots are refused where the transaction is proven,
     // because the recursion is not executed in simulation.
@@ -440,7 +472,11 @@ const runRound = async (): Promise<void> => {
       try {
         await clients[0].cast(tamper(honest))
       } catch (error) {
-        log(`${stamp()} control "${label}" refused: ${String((error as Error).message).split('\n')[0].slice(0, 160)}`)
+        log(
+          `${stamp()} control "${label}" refused: ${String((error as Error).message)
+            .split('\n')[0]
+            .slice(0, 160)}`,
+        )
 
         return
       }
@@ -463,7 +499,8 @@ const runRound = async (): Promise<void> => {
     }
     const inputs = (await crispWatcher.logs('InputCommitted', { e3Id })).length
     log(`${stamp()} ${inputs} inputs on Aztec`)
-    if (inputs !== voters.length + voters.filter((v) => v.mask).length) throw new Error(`Expected ${voters.length + 1} inputs, the contract has ${inputs}`)
+    if (inputs !== voters.length + voters.filter((v) => v.mask).length)
+      throw new Error(`Expected ${voters.length + 1} inputs, the contract has ${inputs}`)
 
     // ---- 6. Close the window; the keeper closes the round and submits the root on L1 ----
     const now = await chainTimeOf()
@@ -533,6 +570,83 @@ const runRound = async (): Promise<void> => {
   } finally {
     await pump.stop()
     for (const session of sessions) await Promise.resolve(session.stop()).catch(() => undefined)
+  }
+}
+
+/** A real mock-document proof (age and nationality) bound to the session's Aztec account and the round's scope. */
+const documentProof = async (d: Deployment, rules: RoundRules, e3Id: bigint, session: AztecSession, person: number) =>
+  generateMockRegistrationProof({
+    aztecAddress: session.address.toString(),
+    chainId: session.rollupVersion,
+    domain: domainHash(ZKPASSPORT_DOMAIN),
+    scope: (GATED ? gatedScopeOf : scopeOf)(L1_CHAIN_ID, d.program, e3Id),
+    minAge: Number(rules.minAge),
+    nationality: { mode: rules.nationalityMode as 1 | 2, countries: rules.countries },
+    now: await chainTime(session.node),
+    documentNumber: `E2E${e3Id}${person}`.padEnd(9, '0').slice(-9),
+  })
+
+/**
+ * Registrations that pass one gate and not the other: a listed wallet without a document of its own, a document with a wallet that is not
+ * on the list, and a wallet or a document that has registered already. Every one of them must be refused.
+ */
+const gateControls = async ({
+  d,
+  rules,
+  e3Id,
+  gates,
+  members,
+  wallets,
+  clients,
+}: {
+  d: Deployment
+  rules: RoundRules
+  e3Id: bigint
+  gates: Gate[]
+  members: Census
+  wallets: PrivateKeyAccount[]
+  clients: CrispAztecGated[]
+}): Promise<void> => {
+  const [client] = clients
+  const { session } = client
+  const [listed] = wallets
+  const newPerson = await documentProof(d, rules, e3Id, session, wallets.length)
+  const samePerson = await documentProof(d, rules, e3Id, session, 0)
+  const elsewhere = await documentProof(d, rules, e3Id, clients[1].session, 1)
+
+  const outsider = privateKeyToAccount(generatePrivateKey())
+  const own = censusFromList([outsider.address])
+  // The SDK would not make this pass: the outsider's membership of a list of its own, handed over as if it were the round's.
+  const forged: GatePass = {
+    ...listGatePass({ census: own, voter: outsider.address, signer: outsider }),
+    async capsules(request) {
+      const [capsule] = await listGatePass({ census: own, voter: outsider.address, signer: outsider }).capsules({
+        ...request,
+        gate: { ...request.gate, config: own.root },
+      })
+
+      return [new Capsule(capsule.contractAddress, await gateCapsuleSlot(request.gate.config), capsule.data, capsule.scope)]
+    },
+  }
+  const listPass = (wallet: PrivateKeyAccount) => listGatePass({ census: members, voter: wallet.address, signer: wallet })
+
+  for (const [label, expected, passes] of [
+    [
+      'a listed wallet with a document proof made for another account',
+      /commitment mismatch|proof|bind/i,
+      [idGatePass(elsewhere), listPass(listed)],
+    ],
+    ['a document with a wallet that is not on the list', /list/i, [idGatePass(newPerson), forged]],
+    ['a listed wallet that has registered, with another document', /nullifier/i, [idGatePass(newPerson), listPass(listed)]],
+    ['a document that has registered', /nullifier/i, [idGatePass(samePerson), listPass(wallets[1])]],
+  ] as const) {
+    const refused = await client.register({ e3Id, slot: privateKeyToAccount(generatePrivateKey()).address, gates, passes }).then(
+      () => undefined,
+      (error: unknown) => String((error as Error).message),
+    )
+    if (!refused) throw new Error(`The control "${label}" was registered`)
+    if (!expected.test(refused)) throw new Error(`The control "${label}" was refused for another reason: ${refused.slice(0, 600)}`)
+    log(`control "${label}" refused: ${refused.split('\n')[0].slice(0, 200)}`)
   }
 }
 

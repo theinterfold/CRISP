@@ -138,9 +138,9 @@ async function availabilityInputs(ethers: any, chain: string, mainnet: boolean, 
  * - `CRISP_E3_PARAM_SET` (not `votes`): the Interfold param set the program serves (default 4, insecure-64; secure-8192
  *   is 3). The program pins `keccak256` of what Interfold's `paramSetRegistry` holds for it, and `validate` refuses any other
  *   set. `CRISP_E3_PARAMS_HASH` pins that hash directly instead.
- * - `CRISP_AZTEC_KIND`: `zkpassport` (default, `CRISPAztecProgram`) `votes` (`CRISPAztecVotesProgram`, token-weighted) or
- *   `list` (`CRISPAztecListProgram`, a fixed voter list).
- * - `CRISP_AZTEC_L2_ADDRESS`: Aztec address of the deployed `crisp_aztec` (`crisp_aztec_votes`, `crisp_aztec_list`) contract; set once on the program.
+ * - `CRISP_AZTEC_KIND`: `zkpassport` (default, `CRISPAztecProgram`), `votes` (`CRISPAztecVotesProgram`, token-weighted),
+ *   `list` (`CRISPAztecListProgram`, a fixed voter list) or `gated` (`CRISPAztecGatedProgram`, rounds that name their gates).
+ * - `CRISP_AZTEC_L2_ADDRESS`: Aztec address of the deployed `crisp_aztec` (`crisp_aztec_votes`, `crisp_aztec_list`, `crisp_aztec_gated`) contract; set once on the program.
  * - `CRISP_INITIAL_OWNER`: owner of the program (default: deployer). Required on Sepolia when governance owns Interfold.
  * - `CRISP_RENOUNCE_OWNERSHIP`: `true` renounces ownership once Interfold is bound and the L2 program is set, after which
  *   nobody can change either (default: false; on mainnet use `pnpm wire:renounce`).
@@ -247,9 +247,10 @@ export async function deploy(): Promise<void> {
     zkpassport: 'CRISPAztecProgram',
     votes: 'CRISPAztecVotesProgram',
     list: 'CRISPAztecListProgram',
+    gated: 'CRISPAztecGatedProgram',
   }
   const contractName = programs[kind]
-  if (!contractName) throw new Error(`CRISP_AZTEC_KIND must be zkpassport, votes or list, got ${kind}`)
+  if (!contractName) throw new Error(`CRISP_AZTEC_KIND must be zkpassport, votes, list or gated, got ${kind}`)
   if (mainnet && kind !== 'zkpassport') throw new Error(`${contractName} is not deployed on mainnet (CRISP_AZTEC_KIND=${kind})`)
   if (mainnet) {
     const { passed, info } = await crossCheckMainnet(

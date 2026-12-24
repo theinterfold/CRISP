@@ -6,7 +6,8 @@
 
 import { parseAbi, type Address, type Hex, type PublicClient, type WalletClient } from 'viem'
 
-import { type ListRoundConfig, type RoundConfig, type VotesRoundConfig, roundContent, roundIdOf } from './messages'
+import { decodeGatedParams } from './gatedParams'
+import { type GatedRoundConfig, type ListRoundConfig, type RoundConfig, type VotesRoundConfig, roundContent, roundIdOf } from './messages'
 import { decodeCustomParams, type RoundRules } from './rules'
 
 /** The part of `CRISPAztecProgram` and `CRISPRemoteProgram` this package calls or reads. */
@@ -24,7 +25,7 @@ export const programAbi = parseAbi([
   'event L1ToL2MessageSent(uint256 indexed e3Id, bytes32 content, bytes32 leaf, uint256 index)',
 ])
 
-/** The part of `CRISPAztecProgram` (not the votes program) this package reads, besides {@link programAbi}. */
+/** The part of `CRISPAztecProgram` (and `CRISPAztecGatedProgram`) this package reads, besides {@link programAbi}. */
 export const passportProgramAbi = parseAbi(['function censusLimitOf(uint256 e3Id) view returns (uint256)'])
 
 /** The part of the Interfold controller this package reads. */
@@ -101,7 +102,14 @@ export const getRoundConfig = async (
   }
 
   const [sent] = await readFrom(client, fromBlock, window, (from, to) =>
-    client.getContractEvents({ address: program, abi: programAbi, eventName: 'RoundConfigSent', args: { e3Id }, fromBlock: from, toBlock: to }),
+    client.getContractEvents({
+      address: program,
+      abi: programAbi,
+      eventName: 'RoundConfigSent',
+      args: { e3Id },
+      fromBlock: from,
+      toBlock: to,
+    }),
   )
   if (sent && BigInt(sent.args.content as Hex) !== roundContent(config)) {
     throw new Error(`Round ${e3Id}: the configuration rebuilt from L1 does not hash to the content the program sent`)
@@ -131,7 +139,14 @@ export const getSentMessages = async (
   window?: bigint,
 ): Promise<L1ToL2Message[]> => {
   const logs = await readFrom(client, fromBlock, window, (from, to) =>
-    client.getContractEvents({ address: program, abi: programAbi, eventName: 'L1ToL2MessageSent', args: { e3Id }, fromBlock: from, toBlock: to }),
+    client.getContractEvents({
+      address: program,
+      abi: programAbi,
+      eventName: 'L1ToL2MessageSent',
+      args: { e3Id },
+      fromBlock: from,
+      toBlock: to,
+    }),
   )
 
   return logs.map(({ args }) => ({ content: args.content as Hex, leaf: args.leaf as Hex, index: args.index as bigint }))
@@ -358,9 +373,7 @@ export const submitInputRoot = async (
 // ---------------------------------------------------------------------------------------------------------
 
 /** The part of `CRISPAztecVotesProgram` this package reads, besides {@link programAbi}. */
-export const votesProgramAbi = parseAbi([
-  'event Enrolled(uint256 indexed e3Id, address indexed slot, uint256 weight, bytes32 leaf)',
-])
+export const votesProgramAbi = parseAbi(['event Enrolled(uint256 indexed e3Id, address indexed slot, uint256 weight, bytes32 leaf)'])
 
 /** The part of the ROUND configuration the votes and the voter-list program share, rebuilt for `e3Id` from L1 state. A keeper opens the round on L2 from this. */
 export const getVotesRound = async (client: PublicClient, program: Address, e3Id: bigint): Promise<VotesRoundConfig> => {
@@ -418,4 +431,27 @@ export const getListRound = async (client: PublicClient, program: Address, e3Id:
   ])
 
   return { ...round, censusRoot }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The gated program (`CRISPAztecGatedProgram`): the round names the contracts that decide who may vote
+// ---------------------------------------------------------------------------------------------------------
+
+/** Rebuild the ROUND configuration the gated program sent for `e3Id` from L1 state. */
+export const getGatedRound = async (client: PublicClient, program: Address, e3Id: bigint): Promise<GatedRoundConfig> => {
+  const [interfold, scopeHash, censusLimit] = await Promise.all([
+    client.readContract({ address: program, abi: programAbi, functionName: 'interfold' }),
+    client.readContract({ address: program, abi: programAbi, functionName: 'scopeHashOf', args: [e3Id] }),
+    client.readContract({ address: program, abi: passportProgramAbi, functionName: 'censusLimitOf', args: [e3Id] }),
+  ])
+  const e3 = await client.readContract({ address: interfold, abi: interfoldAbi, functionName: 'getE3', args: [e3Id] })
+
+  return {
+    roundId: roundIdOf(e3Id),
+    ...decodeGatedParams(e3.customParams),
+    inputStart: e3.inputWindow[0],
+    inputEnd: e3.inputWindow[1],
+    censusLimit,
+    scopeHash,
+  }
 }

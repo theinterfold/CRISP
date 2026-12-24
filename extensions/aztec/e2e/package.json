@@ -9,6 +9,7 @@
     "e2e": "tsx src/run.ts",
     "deploy:votes": "tsx src/deploy-votes.ts",
     "deploy:list": "CRISP_AZTEC_KIND=list tsx src/deploy-votes.ts",
+    "deploy:gated": "CRISP_AZTEC_KIND=gated tsx src/deploy-votes.ts",
     "testnet:votes": "tsx src/testnet-votes.ts",
     "typecheck": "tsc --noEmit",
     "fpc": "tsx src/fpc.ts",
