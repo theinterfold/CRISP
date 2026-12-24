@@ -91,7 +91,7 @@ The server exposes several RESTful API endpoints:
 - `GET /state/all`: Get results for all rounds
 - `POST /state/lite`: Get a lite version of the state for a specific round
 - `POST /voting/broadcast`: Broadcast an encrypted vote
-- `POST /voting/remote-input`, `GET /voting/remote-input/config`: only with `PROGRAM_KIND=aztec`; they stage a ciphertext against
+- `POST /voting/remote-input`, `GET /voting/remote-input/config`: only with an Aztec `PROGRAM_KIND`; they stage a ciphertext against
   a staging pass and sign an availability attestation. The server needs `STAGING_PASS_VK_PATH` and `BB_BINARY_PATH` (`bb` 6.0.0;
   the Docker image ships both). In that mode `/voting/broadcast` and `/rounds/request` refuse. See `../extensions/aztec/README.md`.
 - `POST /voting/remote-input/enroll` `{round_id, slots}`: only with `PROGRAM_KIND=aztec-votes` (404 otherwise; the other

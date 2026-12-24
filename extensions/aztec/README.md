@@ -6,7 +6,7 @@ step is permissionless (`keeper/`). See `../README.md` for the cross-chain flow.
 
 | Path | Contents |
 | --- | --- |
-| `l1/` | `CRISPAztecProgram`: Inbox (ROUND, KEY) and Outbox (ROOT) adapter over `CRISPRemoteProgram`. |
+| `l1/` | `CRISPAztecProgram`: Inbox (ROUND, KEY) and Outbox (ROOT) adapter over `CRISPRemoteProgram`. `CRISPAztecListProgram` is the same for a fixed voter list. |
 | `contracts/` | aztec-nr `CrispFpc` (`contracts/crisp_fpc`: the fee payer of mainnet, with its design, funding and ops notes) and `CrispAztec`: ZKPassport registration (age, nationality), census LeanIMT, ballot verification, input LazyIMT, close. Vendored ZKPassport Aztec verifier/registry. |
 | `sdk/` | `@crisp-e3/aztec`: voter client, deploy, L1 helpers, round rules and nationality commitments, log readers, generated bindings. |
 | `keeper/` | Relay service: open round, relay and publish key, close round, submit root. |
@@ -33,6 +33,21 @@ allows mock documents (testnets only). Only the creator needs an Ethereum wallet
 The voter submits the ZKPassport proof from an Aztec account (fees by SponsoredFPC or `CrispFpc`) to `CrispAztec.register*`, which verifies it
 in private and inserts the slot into the census; the SDK's `client.register` picks the entry point that fits the round's rules.
 See `contracts/README.md` for the entry points and the nationality commitment.
+
+## Voter-list rounds
+
+`CRISPAztecListProgram` and `CrispAztecList` run rounds for a fixed list of Ethereum addresses, one vote each. The creator's custom
+parameters are `abi.encode(uint256 numOptions, uint256 censusRoot)` (`encodeListParams`), the root goes to Aztec in the ROUND message,
+and `cast` checks every ballot against it. Nobody registers, and no server chooses or posts the root. Whoever requests the round
+publishes the addresses: voters rebuild the tree from them (`censusFromList`; the leaves are in the order of the list) and refuse a list
+with another root.
+
+- **The slot is the voter's own address**, so anyone can see which addresses have a ballot or a mask. What a ballot says is secret.
+- **The CRISP server knows more than the chain.** A staging pass is signed by the voter's wallet, whose public key is public, so the
+  server can tell which listed address staged a ciphertext, and so who put a mask on someone else's slot. Hiding that needs a secret per
+  voter and a step to register it, as votes rounds have.
+- **Contract wallets cannot vote**: the ballot circuit checks an ECDSA signature by the listed address.
+- A round takes at most `min(t - 1, 65536)` inputs of the BFV parameter set, votes, re-votes and masks together.
 
 ## Design constraints
 
@@ -110,7 +125,7 @@ The CRISP server runs Aztec rounds with `PROGRAM_KIND=aztec`. One instance serve
 
 | Variable                        | Meaning                                                                                                   |
 | ------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `PROGRAM_KIND`                  | `crisp` (default), `aztec`, or `aztec-votes` (see below).                                                 |
+| `PROGRAM_KIND`                  | `crisp` (default), `aztec`, `aztec-votes` or `aztec-list` (see below).                                    |
 | `E3_PROGRAM_ADDRESS`            | The `CRISPAztecProgram` (L1). It is the `verifyingContract` of the availability attestation.              |
 | `AZTEC_NODE_URL`                | Aztec node JSON-RPC. Required.                                                                            |
 | `AZTEC_CONTRACT_ADDRESS`        | The `CrispAztec` contract, 32 bytes hex. Required.                                                        |
@@ -133,7 +148,7 @@ The CRISP server runs Aztec rounds with `PROGRAM_KIND=aztec`. One instance serve
 | `FEE_FPC_ADDRESS`               | The `CrispFpc` that pays (32-byte Aztec address). |
 | `FEE_L1_CHAIN_ID`, `FEE_ROLLUP_VERSION` | The L1 chain the Aztec network settles on and its rollup version: 11155111 / 679261766 (testnet), 1 / 2070860440 (mainnet). |
 | `FEE_ROUND_BUDGET_FJ`, `FEE_DAILY_BUDGET_FJ` | Hard budgets of Fee Juice per round and per UTC day, decimal; each must cover one maximal ticket. |
-| `FEE_RESERVED_SHARE_PERCENT`    | The part of a round budget kept for registrations only. Default 30. Registration tickets are also refused for a document already registered (checked on re-issue); `PROGRAM_KIND=aztec-votes` refuses `FEE_TICKET_KEY`: it cannot issue tickets. |
+| `FEE_RESERVED_SHARE_PERCENT`    | The part of a round budget kept for registrations only. Default 30. Registration tickets are also refused for a document already registered (checked on re-issue); `PROGRAM_KIND=aztec-votes` and `aztec-list` refuse `FEE_TICKET_KEY`: they cannot issue tickets. |
 | `FEE_MAX_FEE_PER_L2_GAS`, `FEE_MAX_FEE_PER_DA_GAS` | Wei per unit of gas a ticket is counted at. Default: the policy's caps. |
 | `FEE_REISSUES_PER_PASS`, `FEE_REISSUES_PER_IDENTIFIER` | Tickets beyond the first a staging pass tag (default 2) or a ZKPassport document (default 1) may get. |
 | `FEE_INDEX_SLACK`               | Leaves a tree may gain between a ticket's issue and its use, which its gas limits cover. Default 32. |
@@ -153,6 +168,12 @@ membership of a bound staging key, so `STAGING_PASS_VK_PATH` is `extensions/core
 and the roots a pass may name are read from the `STAGING_KEY_BOUND` logs (tag 6) of any block, not from the census. Inputs are still
 read from proven blocks only. The server also serves `POST /voting/remote-input/enroll` (`server/Readme.md`), which relays the permissionless
 L1 `enroll` so voters need no gas. `GET /voting/remote-input/config` answers `kind: "aztec-votes"`.
+
+### `PROGRAM_KIND=aztec-list`
+
+Serves a `CRISPAztecListProgram` and its `CrispAztecList`. The staging pass and its verification key are those of `aztec`; the one root a
+pass may name is the voter list's, from the `CENSUS_ROOT` log (tag 7) of the round. `GET /voting/remote-input/config` answers
+`kind: "aztec-list"`.
 
 ### Round life cycle
 

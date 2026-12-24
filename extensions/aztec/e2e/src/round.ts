@@ -5,6 +5,8 @@
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
 import { readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 
 import { createAztecNodeDebugClient } from '@aztec-labs/stdlib/interfaces/client'
@@ -12,15 +14,22 @@ import {
   NATIONALITY_MODE,
   getRemoteInputConfig,
   buildCast,
+  censusFromList,
   ciphertextStore,
+  CrispAztecList,
+  crispDomain,
   confirmSelection,
   resolveSlotHead,
   connectAztec,
   destroyStagingPassProver,
   encodeCustomParams,
+  encodeListParams,
+  inputId,
+  LIST_CREDITS,
   scopeOf,
   type AztecSession,
   type CastArguments,
+  type Census,
   type RoundRules,
   type TypedDataSigner,
 } from '@crisp-e3/aztec'
@@ -31,6 +40,7 @@ import {
   createPublicClient,
   createWalletClient,
   http,
+  keccak256,
   parseAbi,
   parseEventLogs,
   type Address,
@@ -47,6 +57,7 @@ import {
   INSECURE_CONFIG_ID,
   L1_CHAIN_ID,
   L1_RPC_URL,
+  LIST,
   SERVER_URL,
   WORK,
   ZKPASSPORT_DOMAIN,
@@ -55,7 +66,7 @@ import {
   paths,
 } from './config'
 import { isRunning, loadState, log, sleep, tail, waitFor } from './proc'
-import type { Deployment } from './stack'
+import { forgetInputCount, type Deployment } from './stack'
 import { chainTime, domainHash, generateMockRegistrationProof, warpTo } from '../zkpassport/src/index'
 
 const interfoldAbi = (JSON.parse(readFileSync(paths.interfoldArtifact, 'utf8')) as { abi: never[] }).abi
@@ -71,17 +82,19 @@ const tokenAbi = parseAbi(['function mint(address to, uint256 amount)', 'functio
 const STAGES = ['None', 'Requested', 'CommitteeFinalized', 'KeyPublished', 'CiphertextReady', 'Complete', 'Failed'] as const
 
 /** Votes: each voter's slot, the ballot (or a mask), and what it should add to the tally. */
-const CREDITS = 10n
+const CREDITS = LIST ? LIST_CREDITS : 10n
+const FOR_FIRST = [Number(CREDITS), 0]
+const FOR_SECOND = [0, Number(CREDITS)]
 const NUM_OPTIONS = 2
 const PLAN: { name: string; ballot: number[]; mask?: boolean }[] = [
-  { name: 'voter1', ballot: [10, 0] },
-  { name: 'voter2', ballot: [10, 0] },
-  { name: 'voter3', ballot: [0, 10] },
+  { name: 'voter1', ballot: FOR_FIRST },
+  { name: 'voter2', ballot: FOR_FIRST },
+  { name: 'voter3', ballot: FOR_SECOND },
   // Votes for option 1, then a mask is added to the slot. A mask adds a zero ballot on top of what the slot holds (the circuit
   // opens the slot's current ciphertext and adds zero), so it must leave this vote counted.
-  { name: 'voter4', ballot: [0, 10], mask: true },
+  { name: 'voter4', ballot: FOR_SECOND, mask: true },
 ]
-const EXPECTED_TALLY = [20n, 20n]
+const EXPECTED_TALLY = [2n * CREDITS, 2n * CREDITS]
 
 type Tx = { layer: 'L1' | 'L2'; what: string; hash: string }
 
@@ -180,17 +193,12 @@ const runRound = async (): Promise<void> => {
   log('==== round on Aztec ====')
 
   try {
-    const aztecChainNow = async () => {
-      const probe = await connectAztec(AZTEC_NODE_URL)
-      try {
-        return await chainTime(probe.node)
-      } finally {
-        await probe.stop()
-      }
-    }
-
     // ---- 1. The request: one transaction by the creator ----
-    const rules = await roundRules()
+    const rules = LIST ? undefined : await roundRules()
+    // The slots: fresh keys to register in a ZKPassport round, the wallets on the list in a voter-list round.
+    const voters = PLAN.map((entry) => ({ ...entry, slotKey: generatePrivateKey() }))
+    const slotOf = (voter: { slotKey: Hex }) => privateKeyToAccount(voter.slotKey).address
+    const list = LIST ? censusFromList(voters.map(slotOf)) : undefined
     const creator = createWalletClient({ account: accounts.creator.account, chain: foundry, transport: http(L1_RPC_URL) })
     const deployer = createWalletClient({ account: accounts.deployer.account, chain: foundry, transport: http(L1_RPC_URL) })
     const votingSeconds = envInt('CRISP_E2E_VOTING_SECONDS', 3600)
@@ -207,7 +215,7 @@ const runRound = async (): Promise<void> => {
 
       return `0x${Buffer.concat([head, name, Buffer.from([0]), batch]).toString('hex')}` as Hex
     })()
-    const customParams = encodeCustomParams(rules)
+    const customParams = list ? encodeListParams({ numOptions: BigInt(NUM_OPTIONS), censusRoot: list.root }) : encodeCustomParams(rules!)
     const requestParams = {
       committeeSize: COMMITTEE_SIZE,
       inputWindow: [inputStart, inputEnd] as [bigint, bigint],
@@ -269,19 +277,27 @@ const runRound = async (): Promise<void> => {
     // ---- 3. The keeper opens the round and relays the key on L2 ----
     const watcher = await connectAztec(AZTEC_NODE_URL)
     sessions.push(watcher)
-    const crispWatcher = await CrispAztec.connect(watcher, d.aztecContract)
+    const connect = (session: AztecSession): Promise<CrispAztec | CrispAztecList> =>
+      LIST ? CrispAztecList.connect(session, d.aztecContract) : CrispAztec.connect(session, d.aztecContract)
+    const crispWatcher = await connect(watcher)
     const opened = await waitFor(
       'the round to be opened on Aztec by the keeper',
       async () => {
         debugging()
 
-        return crispWatcher.getRound(e3Id)
+        return crispWatcher instanceof CrispAztecList ? crispWatcher.getCensusRoot(e3Id) : crispWatcher.getRound(e3Id)
       },
       { timeoutMs: 900_000, intervalMs: 5000 },
     )
-    log(`${stamp()} round open on Aztec: window ${opened.inputStart}..${opened.inputEnd}, census limit ${opened.censusLimit}, scope ${opened.scopeHash}`)
-    if (opened.nationalityMode !== rules.nationalityMode || opened.nationalityCommitment !== rules.nationalityCommitment) {
-      throw new Error(`The round opened on Aztec with other rules than requested: ${JSON.stringify(opened, (_, v) => (typeof v === 'bigint' ? v.toString() : v))}`)
+    log(`${stamp()} round open on Aztec: ${JSON.stringify(opened, (_, v) => (typeof v === 'bigint' ? v.toString() : v))}`)
+    if (
+      typeof opened === 'bigint'
+        ? opened !== list?.root
+        : opened.nationalityMode !== rules?.nationalityMode || opened.nationalityCommitment !== rules.nationalityCommitment
+    ) {
+      throw new Error(
+        `The round opened on Aztec with other rules than requested: ${JSON.stringify(opened, (_, v) => (typeof v === 'bigint' ? v.toString() : v))}`,
+      )
     }
     const committeeKeyCommitment = await waitFor(
       'the committee key on Aztec (KeyPublished)',
@@ -301,13 +317,13 @@ const runRound = async (): Promise<void> => {
     })
 
     // ---- 4. Registration ----
-    const voters = PLAN.map((entry) => ({ ...entry, slotKey: generatePrivateKey() }))
-    const slotOf = (voter: (typeof voters)[number]) => privateKeyToAccount(voter.slotKey).address
-    const clients: CrispAztec[] = []
+    const clients: (CrispAztec | CrispAztecList)[] = []
     for (const [index, voter] of voters.entries()) {
       const session = await connectAztec(AZTEC_NODE_URL)
       sessions.push(session)
-      clients.push(await CrispAztec.connect(session, d.aztecContract))
+      const client = await connect(session)
+      clients.push(client)
+      if (client instanceof CrispAztecList || !rules) continue
       // A real mock-document proof (age and nationality) bound to this Aztec account and this round's scope.
       const started = Date.now()
       const proof = await generateMockRegistrationProof({
@@ -321,27 +337,29 @@ const runRound = async (): Promise<void> => {
         documentNumber: `E2E${e3Id}${index}`.padEnd(9, '0').slice(-9),
       })
       log(`${stamp()} ${voter.name}: ${proof.circuit} proof in ${((Date.now() - started) / 1000).toFixed(0)}s`)
-      const sent = await clients[index].register({ e3Id, slot: slotOf(voter), proof })
+      const sent = await client.register({ e3Id, slot: slotOf(voter), proof })
       txs.push({ layer: 'L2', what: `${voter.name} register (slot ${slotOf(voter)})`, hash: sent.txHash })
       log(`${stamp()} ${voter.name}: registered, tx ${sent.txHash} (block ${sent.blockNumber})`)
     }
-    const census = await waitFor(
-      'the census',
-      async () => {
-        debugging()
-        const current = await crispWatcher.getCensus(e3Id)
+    const census =
+      list ??
+      (await waitFor(
+        'the census',
+        async () => {
+          debugging()
+          const current = await crispWatcher.getCensus(e3Id)
 
-        return current.leaves.length === voters.length ? current : undefined
-      },
-      { timeoutMs: envInt('CRISP_E2E_MEMBERS_TIMEOUT_S', 1200) * 1000, intervalMs: 5000 },
-    )
+          return current.leaves.length === voters.length ? current : undefined
+        },
+        { timeoutMs: envInt('CRISP_E2E_MEMBERS_TIMEOUT_S', 1200) * 1000, intervalMs: 5000 },
+      ))
     log(`${stamp()} census: ${census.leaves.length} members`)
 
     // The input window opens after the worst-case key setup the program reserves; the key is in, so skip the wait.
-    const beforeVoting = await aztecChainNow()
-    if (BigInt(beforeVoting) < opened.inputStart) {
-      log(`${stamp()} warping the network clock ${Number(opened.inputStart) - beforeVoting}s to the start of the input window`)
-      await pump.warpTo(Number(opened.inputStart))
+    const beforeVoting = await chainTimeOf()
+    if (BigInt(beforeVoting) < inputStart) {
+      log(`${stamp()} warping the network clock ${Number(inputStart) - beforeVoting}s to the start of the input window`)
+      await pump.warpTo(Number(inputStart))
     }
 
     // ---- 5. Votes (and one mask) ----
@@ -350,7 +368,9 @@ const runRound = async (): Promise<void> => {
     const { staging_max_requests: stagingMaxRequests } = await getRemoteInputConfig(SERVER_URL)
     const stagingCounters = voters.map(() => 0)
     const stagingFor = (index: number) => ({
-      signer: (digest: Hex) => sign({ hash: digest, privateKey: voters[index].slotKey, to: 'hex' }),
+      signer: LIST
+        ? { signTypedData: signerOf(voters[index].slotKey) }
+        : (digest: Hex) => sign({ hash: digest, privateKey: voters[index].slotKey, to: 'hex' }),
       maxRequests: stagingMaxRequests,
       counter: stagingCounters[index]++,
     })
@@ -387,23 +407,36 @@ const runRound = async (): Promise<void> => {
     }
     // Controls on the proofs `cast` verifies itself: the tampered ballots are refused where the transaction is proven,
     // because the recursion is not executed in simulation.
-    const control = async (label: string, tamper: (args: CastArguments) => CastArguments) => {
-      const honest = await buildCast({
-        committeeKeyCommitment,
-        slotState: await resolveSlotHead({ client: clients[0], e3Id, slot: slotOf(voters[0]), cache: ciphertexts, serverUrl: SERVER_URL }),
-        serverUrl: SERVER_URL,
-        program: d.program,
-        l1ChainId: L1_CHAIN_ID,
-        e3Id,
-        slot: slotOf(voters[0]),
-        credits: CREDITS,
-        numOptions: NUM_OPTIONS,
-        census,
-        committeePublicKey,
-        availabilitySigner: d.serverSigner as Address,
-        staging: stagingFor(0),
-        ballot: { vote: voters[0].ballot!, sign: signerOf(voters[0].slotKey) },
-      })
+    const control = async (
+      label: string,
+      tamper: (args: CastArguments) => CastArguments,
+      who?: { slotKey: Hex; census: Census; serverUrl: string },
+    ) => {
+      const slotKey = who?.slotKey ?? voters[0].slotKey
+      const honest = await withRetries(`control "${label}": building the ballot proof`, async () =>
+        buildCast({
+          committeeKeyCommitment,
+          slotState: await resolveSlotHead({
+            client: clients[0],
+            e3Id,
+            slot: slotOf({ slotKey }),
+            cache: ciphertexts,
+            serverUrl: SERVER_URL,
+          }),
+          serverUrl: who?.serverUrl ?? SERVER_URL,
+          program: d.program,
+          l1ChainId: L1_CHAIN_ID,
+          e3Id,
+          slot: slotOf({ slotKey }),
+          credits: CREDITS,
+          numOptions: NUM_OPTIONS,
+          census: who?.census ?? census,
+          committeePublicKey,
+          availabilitySigner: d.serverSigner as Address,
+          staging: who ? { signer: { signTypedData: signerOf(slotKey) }, maxRequests: stagingMaxRequests, counter: 0 } : stagingFor(0),
+          ballot: { vote: FOR_FIRST, sign: signerOf(slotKey) },
+        }),
+      )
       try {
         await clients[0].cast(tamper(honest))
       } catch (error) {
@@ -413,22 +446,30 @@ const runRound = async (): Promise<void> => {
       }
       throw new Error(`The control "${label}" was accepted: cast does not verify what it must`)
     }
-    await control('the encryption ciphertext commitment altered', (args) => ({ ...args, encryptionPublicInputs: args.encryptionPublicInputs.map((v, i) => (i === 1 ? v + 1n : v)) }))
-    await control('the encryption and crisp proofs swapped', (args) => ({ ...args, encryptionProof: args.crispProof, crispProof: args.encryptionProof }))
+    await control('the encryption ciphertext commitment altered', (args) => ({
+      ...args,
+      encryptionPublicInputs: args.encryptionPublicInputs.map((v, i) => (i === 1 ? v + 1n : v)),
+    }))
+    await control('the encryption and crisp proofs swapped', (args) => ({
+      ...args,
+      encryptionProof: args.crispProof,
+      crispProof: args.encryptionProof,
+    }))
+    if (LIST) await listControls(d, e3Id, control)
     for (const [index, voter] of voters.entries()) await castOne(index, voter.ballot, `cast [${voter.ballot}]`)
     for (const [index, voter] of voters.entries()) {
       if (!voter.mask) continue
       await castOne(index, undefined, 'mask')
     }
-    const inputs = await crispWatcher.getInputCount(e3Id)
+    const inputs = (await crispWatcher.logs('InputCommitted', { e3Id })).length
     log(`${stamp()} ${inputs} inputs on Aztec`)
     if (inputs !== voters.length + voters.filter((v) => v.mask).length) throw new Error(`Expected ${voters.length + 1} inputs, the contract has ${inputs}`)
 
     // ---- 6. Close the window; the keeper closes the round and submits the root on L1 ----
-    const now = await aztecChainNow()
-    if (BigInt(now) < opened.inputEnd) {
-      log(`${stamp()} warping the network clock ${Number(opened.inputEnd) - now}s to the end of the input window`)
-      await pump.warpTo(Number(opened.inputEnd) + 1)
+    const now = await chainTimeOf()
+    if (BigInt(now) < inputEnd) {
+      log(`${stamp()} warping the network clock ${Number(inputEnd) - now}s to the end of the input window`)
+      await pump.warpTo(Number(inputEnd) + 1)
     }
     const submitted = await waitFor(
       'the keeper to close the round and submit the input root on L1',
@@ -438,11 +479,17 @@ const runRound = async (): Promise<void> => {
 
         return state1.rootSubmitted ? state1 : undefined
       },
-      { timeoutMs: envInt('CRISP_E2E_ROOT_TIMEOUT_S', 1500) * 1000, intervalMs: 5000 },
+      { timeoutMs: envInt('CRISP_E2E_ROOT_TIMEOUT_S', 1500) * 1000, intervalMs: 1000 },
     )
+    await forgetInputCount(d.program, e3Id, submitted.paramsHash)
     log(`${stamp()} input root on L1: ${submitted.inputRoot} (${submitted.numInputs} inputs)`)
-    const rootLogs = await l1.getContractEvents({ ...program, eventName: 'InputRootSubmitted', args: { e3Id }, fromBlock: BigInt(d.programBlock) })
-    for (const entry of rootLogs) txs.push({ layer: 'L1', what: 'CRISPAztecProgram.submitInputRoot (keeper)', hash: entry.transactionHash })
+    const rootLogs = await l1.getContractEvents({
+      ...program,
+      eventName: 'InputRootSubmitted',
+      args: { e3Id },
+      fromBlock: BigInt(d.programBlock),
+    })
+    for (const entry of rootLogs) txs.push({ layer: 'L1', what: 'submitInputRoot (keeper)', hash: entry.transactionHash })
 
     // ---- 7. Compute, decryption, tally ----
     lastStage = ''
@@ -468,7 +515,7 @@ const runRound = async (): Promise<void> => {
 
     const report = {
       e3Id: e3Id.toString(),
-      rules,
+      rules: rules ?? { list: voters.map(slotOf) },
       expectedTally: EXPECTED_TALLY.map(String),
       tally: tally.map(String),
       decodedWithSdk: decodeTally(await sdkPlaintext(l1, interfold, e3Id), NUM_OPTIONS).map(String),
@@ -489,14 +536,97 @@ const runRound = async (): Promise<void> => {
   }
 }
 
+/**
+ * An address that is not on the list, voting with a valid proof against a list of its own. The CRISP server refuses to stage it,
+ * and Aztec refuses the ballot even with a valid attestation: the stand-in server below signs one with the real server's key.
+ */
+const listControls = async (
+  d: Deployment,
+  e3Id: bigint,
+  control: (
+    label: string,
+    tamper: (args: CastArguments) => CastArguments,
+    who: { slotKey: Hex; census: Census; serverUrl: string },
+  ) => Promise<void>,
+): Promise<void> => {
+  const slotKey = generatePrivateKey()
+  const own = { slotKey, census: censusFromList([privateKeyToAccount(slotKey).address]) }
+  const refused = await control('an address not on the list, at the CRISP server', (args) => args, { ...own, serverUrl: SERVER_URL }).then(
+    () => undefined,
+    (error: unknown) => String((error as Error).message),
+  )
+  if (!refused?.includes('census root this round has not had'))
+    throw new Error(`The CRISP server staged a ballot from outside the list: ${refused}`)
+  log(`an address not on the list is refused by the CRISP server: ${refused.slice(0, 160)}`)
+
+  const attester = createServer((request, response) => {
+    const chunks: Buffer[] = []
+    request.on('data', (chunk: Buffer) => chunks.push(chunk))
+    request.on('end', async () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, never>
+      const encryptedVoteHash = keccak256(body.ciphertext as Hex)
+      const id = inputId({
+        program: d.program,
+        e3Id,
+        encryptedVoteHash,
+        commitment: body.ciphertext_commitment as Hex,
+        slot: body.slot as Address,
+        parentIndexPlusOne: Number(body.parent_index_plus_one),
+      })
+      const expiresAt = BigInt(await chainTimeOf()) + 3600n
+      const signature = await accounts.server.account.signTypedData({
+        domain: crispDomain(L1_CHAIN_ID, d.program),
+        types: {
+          InputAvailability: [
+            { name: 'e3Id', type: 'uint256' },
+            { name: 'inputId', type: 'bytes32' },
+            { name: 'expiresAt', type: 'uint64' },
+          ],
+        },
+        primaryType: 'InputAvailability',
+        message: { e3Id, inputId: id, expiresAt },
+      })
+      response.setHeader('content-type', 'application/json')
+      response.end(
+        JSON.stringify({
+          input_id: id,
+          encrypted_vote_hash: encryptedVoteHash,
+          expires_at: expiresAt.toString(),
+          signature: signature.slice(0, 130),
+          signer: accounts.server.address,
+        }),
+      )
+    })
+  })
+  await new Promise<void>((resolve) => attester.listen(0, '127.0.0.1', resolve))
+  try {
+    const serverUrl = `http://127.0.0.1:${(attester.address() as AddressInfo).port}`
+    await control('an address not on the list, with a valid attestation', (args) => args, { ...own, serverUrl })
+  } finally {
+    attester.close()
+  }
+}
+
+const chainTimeOf = async (): Promise<number> => {
+  const probe = await connectAztec(AZTEC_NODE_URL)
+  try {
+    return await chainTime(probe.node)
+  } finally {
+    await probe.stop()
+  }
+}
+
 /** The proving stack downloads the BN254 SRS (about 128 MiB) from the network for each proof; a reset connection is worth a retry. */
 const withRetries = async <T>(what: string, work: () => Promise<T>, attempts = 3): Promise<T> => {
   for (let attempt = 1; ; attempt++) {
     try {
       return await work()
     } catch (error) {
-      if (attempt >= attempts) throw error
-      log(`${what} failed (${String(error).split('\n')[0]}; cause: ${String((error as { cause?: unknown }).cause)}), attempt ${attempt}/${attempts}`)
+      // The server's refusal of a ballot is an answer, not a hiccup.
+      if (attempt >= attempts || String(error).includes('CRISP server')) throw error
+      log(
+        `${what} failed (${String(error).split('\n')[0]}; cause: ${String((error as { cause?: unknown }).cause)}), attempt ${attempt}/${attempts}`,
+      )
       await sleep(5000)
     }
   }
