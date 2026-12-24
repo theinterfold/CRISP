@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 
-//! Rounds whose inputs are accepted on a remote chain (`PROGRAM_KIND=aztec` or `aztec-votes`).
+//! Rounds whose inputs are accepted on a remote chain (`PROGRAM_KIND=aztec`, `aztec-votes` or `aztec-list`).
 //!
 //! The L1 round of such a program holds no inputs. The remote contract accepts them, and the server
 //! learns them from the remote chain's public logs, in the shape the L1 `InputCommitted` handler
@@ -8,6 +8,7 @@
 //! `InputRootSubmitted` event, not a deadline, starts the computation.
 
 use super::*;
+use crate::config::ProgramKind;
 use alloy_primitives::B256;
 use crisp_remote_input::{
     readiness, CensusRootPage, InputPage, Readiness, RemoteInput, RemoteInputSource,
@@ -131,6 +132,26 @@ fn votes_round_params(custom_params: &[u8]) -> eyre::Result<CustomParams> {
     })
 }
 
+/// The custom parameters of a voter-list round (`PROGRAM_KIND=aztec-list`): `abi.encode(numOptions,
+/// censusRoot)`. Every address on the list has one vote.
+type ListCustomParams = (sol_data::Uint<256>, sol_data::Uint<256>);
+
+fn list_round_params(custom_params: &[u8]) -> eyre::Result<CustomParams> {
+    let (num_options, _) = <ListCustomParams as SolType>::abi_decode_params(custom_params)
+        .context("Failed to decode custom params from E3 event")?;
+    Ok(CustomParams {
+        token_address: Address::ZERO.to_string(),
+        balance_threshold: "0".to_string(),
+        num_options: num_options.to_string(),
+        credit_mode: CreditMode::Constant,
+        credits: Some("1".to_string()),
+        // The requester publishes the list and the remote contract holds its root: the server
+        // neither lists nor proves the electorate.
+        census_mode: CensusMode::Onchain,
+        voting_power_divisor: "0".to_string(),
+    })
+}
+
 /// Record a round requested for the remote program.
 pub(super) async fn handle_e3_requested<S: DataStore>(
     event: E3Requested,
@@ -150,10 +171,10 @@ pub(super) async fn handle_e3_requested<S: DataStore>(
     .await
     .map_err(report)?;
 
-    let custom_params = if CONFIG.is_aztec_votes() {
-        votes_round_params(&event.e3.customParams)?
-    } else {
-        round_params(&event.e3.customParams)?
+    let custom_params = match CONFIG.program_kind {
+        ProgramKind::AztecVotes => votes_round_params(&event.e3.customParams)?,
+        ProgramKind::AztecList => list_round_params(&event.e3.customParams)?,
+        ProgramKind::Aztec | ProgramKind::Crisp => round_params(&event.e3.customParams)?,
     };
     let input_deadline = e3.inputWindow[1].saturating_to::<u64>();
     let request_time = event.e3.requestBlock.saturating_to::<u64>();
@@ -1126,6 +1147,19 @@ mod tests {
         assert!(allows_mock_documents(&with(true)).unwrap());
         assert!(!allows_mock_documents(&with(false)).unwrap());
         assert!(allows_mock_documents(&[0u8; 31]).is_err());
+    }
+
+    #[test]
+    fn custom_params_of_a_list_round_are_its_options_and_root() {
+        let encoded = (U256::from(3), U256::from(0x91)).abi_encode_params();
+
+        let params = list_round_params(&encoded).unwrap();
+
+        assert_eq!(params.num_options, "3");
+        assert_eq!(params.credits.as_deref(), Some("1"));
+        assert_eq!(params.credit_mode, CreditMode::Constant);
+        assert_eq!(params.census_mode, CensusMode::Onchain);
+        assert!(list_round_params(&encoded[..32]).is_err());
     }
 
     #[test]

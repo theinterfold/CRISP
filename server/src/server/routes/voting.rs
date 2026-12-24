@@ -8,6 +8,7 @@ use super::{
     chain::{admit, charge, identify},
     state::job_response,
 };
+use crate::config::ProgramKind;
 use crate::server::{
     app_data::AppData,
     data_availability::{
@@ -789,10 +790,10 @@ async fn remote_input_config(availability: web::Data<AvailabilityService>) -> im
         return HttpResponse::NotFound().finish();
     };
     HttpResponse::Ok().json(RemoteInputConfig {
-        kind: if CONFIG.is_aztec_votes() {
-            "aztec-votes"
-        } else {
-            "aztec"
+        kind: match CONFIG.program_kind {
+            ProgramKind::AztecVotes => "aztec-votes",
+            ProgramKind::AztecList => "aztec-list",
+            ProgramKind::Aztec | ProgramKind::Crisp => "aztec",
         }
         .to_string(),
         chain_id: CONFIG.chain_id,

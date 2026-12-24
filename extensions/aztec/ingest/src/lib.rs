@@ -7,14 +7,14 @@
 //! Reads the inputs of CRISP rounds from the `CrispAztec` contract through an Aztec node.
 //!
 //! The node exposes public logs only by tag (`node_getPublicLogsByTags`), and indexes a log by its
-//! first field. `CrispAztec` (and `CrispAztecVotes`, whose logs are identical) emits
+//! first field. `CrispAztec` (and `CrispAztecVotes` and `CrispAztecList`, whose input logs are identical) emits
 //! `INPUT_COMMITTED` with the field `1` first, so one tag query lists every input of the contract
 //! in the order the L2 accepted them.
 
 mod log;
 
 pub use log::{
-    e3_id_of, round_id_of, InputCommitted, MemberRegistered, INPUT_COMMITTED_TAG,
+    e3_id_of, round_id_of, InputCommitted, MemberRegistered, CENSUS_ROOT_TAG, INPUT_COMMITTED_TAG,
     MEMBER_REGISTERED_TAG, STAGING_KEY_BOUND_TAG,
 };
 
@@ -156,6 +156,13 @@ impl AztecInputSource {
     /// membership of a bound staging key, and the census is not in it.
     pub fn with_staging_roots(mut self) -> Self {
         self.root_tag = STAGING_KEY_BOUND_TAG;
+        self
+    }
+
+    /// Take the root from the `CENSUS_ROOT` log of `CrispAztecList`: a round's voter list is fixed when
+    /// it opens, and nobody registers.
+    pub fn with_list_root(mut self) -> Self {
+        self.root_tag = CENSUS_ROOT_TAG;
         self
     }
 

@@ -34,6 +34,10 @@ pub enum ProgramKind {
     /// `POST /voting/remote-input/enroll` bridges from L1.
     #[serde(rename = "aztec-votes")]
     AztecVotes,
+    /// A `CRISPAztecListProgram`: the Aztec ingest of `aztec`, with a fixed voter list whose root comes
+    /// with the round.
+    #[serde(rename = "aztec-list")]
+    AztecList,
 }
 
 // Do not derive `Debug`: this structure owns private keys and other secrets.
@@ -216,8 +220,8 @@ pub struct Config {
     pub relay_min_balance_eth: Option<String>,
 
     /// What `E3_PROGRAM_ADDRESS` is: `crisp` (the L1 `CRISPProgram`, the default), `aztec` (a
-    /// `CRISPAztecProgram`, whose inputs live on Aztec) or `aztec-votes` (a
-    /// `CRISPAztecVotesProgram`). One instance serves one program.
+    /// `CRISPAztecProgram`, whose inputs live on Aztec), `aztec-votes` (a
+    /// `CRISPAztecVotesProgram`) or `aztec-list` (a `CRISPAztecListProgram`). One instance serves one program.
     #[serde(default)]
     pub program_kind: ProgramKind,
     /// The Aztec node whose public logs list the inputs. Required for `PROGRAM_KIND=aztec`.
@@ -408,12 +412,9 @@ impl Config {
         is_local_chain_id(self.chain_id)
     }
 
-    /// Whether this instance serves rounds whose inputs live on Aztec (`aztec` or `aztec-votes`).
+    /// Whether this instance serves rounds whose inputs live on Aztec (any kind but `crisp`).
     pub fn is_aztec(&self) -> bool {
-        matches!(
-            self.program_kind,
-            ProgramKind::Aztec | ProgramKind::AztecVotes
-        )
+        self.program_kind != ProgramKind::Crisp
     }
 
     /// Whether this instance serves the token-weighted Aztec program, whose slots are enrolled

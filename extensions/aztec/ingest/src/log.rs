@@ -17,6 +17,12 @@ pub const MEMBER_REGISTERED_TAG: u64 = 2;
 
 const ROOT_LOG_FIELDS: usize = 6;
 
+/// The first field of a `CENSUS_ROOT` public log of `CrispAztecList`, `[TAG, round_id, census_root]`: a
+/// round's only census root, logged when the round opens.
+pub const CENSUS_ROOT_TAG: u64 = 7;
+
+const CENSUS_ROOT_LOG_FIELDS: usize = 3;
+
 /// The first field of a `STAGING_KEY_BOUND` public log of `CrispAztecVotes`, `[TAG, round_id,
 /// index, slot, commitment, staging_root]`.
 pub const STAGING_KEY_BOUND_TAG: u64 = 6;
@@ -99,7 +105,8 @@ impl InputCommitted {
 }
 
 /// A decoded `MEMBER_REGISTERED` log: the census root after one registration. A `STAGING_KEY_BOUND`
-/// log has the same layout, and `census_root` is then its staging root.
+/// log has the same layout, and `census_root` is then its staging root; a `CENSUS_ROOT` log carries
+/// nothing but the root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemberRegistered {
     /// The contract's id of the round (`round_id_of`).
@@ -108,13 +115,18 @@ pub struct MemberRegistered {
 }
 
 impl MemberRegistered {
-    /// Decode the `logData` of a public log under `tag` (`MEMBER_REGISTERED_TAG` or
-    /// `STAGING_KEY_BOUND_TAG`). Like `InputCommitted`, a log of another shape is a wrong
+    /// Decode the `logData` of a public log under `tag` (`MEMBER_REGISTERED_TAG`,
+    /// `STAGING_KEY_BOUND_TAG` or `CENSUS_ROOT_TAG`), whose last field is the root. Like `InputCommitted`, a log of another shape is a wrong
     /// deployment, never one to skip.
     pub fn decode(fields: &[U256], tag: u64) -> Result<Self> {
+        let expected = if tag == CENSUS_ROOT_TAG {
+            CENSUS_ROOT_LOG_FIELDS
+        } else {
+            ROOT_LOG_FIELDS
+        };
         ensure!(
-            fields.len() == ROOT_LOG_FIELDS,
-            "a root log has {} fields, expected {ROOT_LOG_FIELDS}",
+            fields.len() == expected,
+            "a root log has {} fields, expected {expected}",
             fields.len()
         );
         ensure!(
@@ -129,7 +141,7 @@ impl MemberRegistered {
 
         Ok(Self {
             round_id: fields[1],
-            census_root: fields[5],
+            census_root: fields[expected - 1],
         })
     }
 }
