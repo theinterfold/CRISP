@@ -7,6 +7,7 @@
 // exercised against a local network (see the README).
 
 mod base_fixture;
+mod list;
 mod vectors;
 mod votes;
 

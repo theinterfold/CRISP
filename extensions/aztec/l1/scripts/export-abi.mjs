@@ -11,6 +11,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 const artifacts = {
   CRISPAztecProgram: '../artifacts/contracts/CRISPAztecProgram.sol/CRISPAztecProgram.json',
   CRISPAztecVotesProgram: '../artifacts/contracts/CRISPAztecVotesProgram.sol/CRISPAztecVotesProgram.json',
+  CRISPAztecListProgram: '../artifacts/contracts/CRISPAztecListProgram.sol/CRISPAztecListProgram.json',
 }
 mkdirSync(new URL('../abi/', import.meta.url), { recursive: true })
 for (const [name, artifact] of Object.entries(artifacts)) {
