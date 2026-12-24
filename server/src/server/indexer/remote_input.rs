@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 
-//! Rounds whose inputs are accepted on a remote chain (`PROGRAM_KIND=aztec`, `aztec-votes` or `aztec-list`).
+//! Rounds whose inputs are accepted on a remote chain (`PROGRAM_KIND=aztec`, `aztec-votes`, `aztec-list` or `aztec-gated`).
 //!
 //! The L1 round of such a program holds no inputs. The remote contract accepts them, and the server
 //! learns them from the remote chain's public logs, in the shape the L1 `InputCommitted` handler
@@ -61,7 +61,12 @@ fn round_params(custom_params: &[u8]) -> eyre::Result<CustomParams> {
     let (num_options, credits, ..) =
         <RemoteCustomParams as SolType>::abi_decode_params(custom_params)
             .context("Failed to decode custom params from E3 event")?;
-    Ok(CustomParams {
+    Ok(onchain_round(num_options, credits))
+}
+
+/// A round whose voters prove their eligibility on the remote chain and have the same credits.
+fn onchain_round(num_options: U256, credits: U256) -> CustomParams {
+    CustomParams {
         // There is no token: the voter's credits are the same constant for everyone, and the
         // eligibility is proved on the remote chain.
         token_address: Address::ZERO.to_string(),
@@ -73,7 +78,7 @@ fn round_params(custom_params: &[u8]) -> eyre::Result<CustomParams> {
         // list or prove, and no census is discovered or published for a remote round.
         census_mode: CensusMode::Onchain,
         voting_power_divisor: "0".to_string(),
-    })
+    }
 }
 
 /// Whether a round of `PROGRAM_KIND=aztec` was requested with `allowMockDocuments`: it then takes
@@ -152,6 +157,50 @@ fn list_round_params(custom_params: &[u8]) -> eyre::Result<CustomParams> {
     })
 }
 
+/// The custom parameters of a round with gates (`PROGRAM_KIND=aztec-gated`): `abi.encode(numOptions,
+/// credits, gates)`, each gate being `(contractAddress, selector, config, data)`.
+type GatedCustomParams = (
+    sol_data::Uint<256>,
+    sol_data::Uint<256>,
+    sol_data::Array<(
+        sol_data::FixedBytes<32>,
+        sol_data::Uint<32>,
+        sol_data::FixedBytes<32>,
+        sol_data::Bytes,
+    )>,
+);
+
+/// The Aztec addresses of a round's gates.
+pub(in crate::server) fn round_gates(custom_params: &[u8]) -> eyre::Result<Vec<B256>> {
+    let (_, _, gates) = <GatedCustomParams as SolType>::abi_decode_params(custom_params)
+        .context("Failed to decode custom params from E3 event")?;
+    Ok(gates.into_iter().map(|(address, ..)| address).collect())
+}
+
+fn gated_round_params(custom_params: &[u8]) -> eyre::Result<CustomParams> {
+    let (num_options, credits, _) =
+        <GatedCustomParams as SolType>::abi_decode_params(custom_params)
+            .context("Failed to decode custom params from E3 event")?;
+    Ok(onchain_round(num_options, credits))
+}
+
+/// The custom parameters of a round with the given gates.
+#[cfg(test)]
+pub(in crate::server) fn gated_params(gates: &[B256]) -> Vec<u8> {
+    let gates: Vec<_> = gates
+        .iter()
+        .map(|gate| {
+            (
+                *gate,
+                7u32,
+                B256::repeat_byte(3),
+                alloy_primitives::Bytes::from(vec![1]),
+            )
+        })
+        .collect();
+    <GatedCustomParams as SolType>::abi_encode_params(&(U256::from(3), U256::from(1), gates))
+}
+
 /// Record a round requested for the remote program.
 pub(super) async fn handle_e3_requested<S: DataStore>(
     event: E3Requested,
@@ -174,6 +223,7 @@ pub(super) async fn handle_e3_requested<S: DataStore>(
     let custom_params = match CONFIG.program_kind {
         ProgramKind::AztecVotes => votes_round_params(&event.e3.customParams)?,
         ProgramKind::AztecList => list_round_params(&event.e3.customParams)?,
+        ProgramKind::AztecGated => gated_round_params(&event.e3.customParams)?,
         ProgramKind::Aztec | ProgramKind::Crisp => round_params(&event.e3.customParams)?,
     };
     let input_deadline = e3.inputWindow[1].saturating_to::<u64>();
@@ -1160,6 +1210,20 @@ mod tests {
         assert_eq!(params.credit_mode, CreditMode::Constant);
         assert_eq!(params.census_mode, CensusMode::Onchain);
         assert!(list_round_params(&encoded[..32]).is_err());
+    }
+
+    #[test]
+    fn custom_params_of_a_gated_round_name_its_gates() {
+        let (one, two) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        let encoded = gated_params(&[one, two]);
+
+        let params = gated_round_params(&encoded).unwrap();
+
+        assert_eq!(params.num_options, "3");
+        assert_eq!(params.credits.as_deref(), Some("1"));
+        assert_eq!(params.census_mode, CensusMode::Onchain);
+        assert_eq!(round_gates(&encoded).unwrap(), [one, two]);
+        assert!(round_gates(&encoded[..96]).is_err());
     }
 
     #[test]

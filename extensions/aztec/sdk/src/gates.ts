@@ -116,6 +116,16 @@ export type GatePass = {
 // The voter-list gate (`crisp_gate_list`)
 // ---------------------------------------------------------------------------------------------------------
 
+/** Deploy `crisp_gate_list`. It has no settings of its own, so one deployment serves every voting contract. */
+export const deployListGate = async (session: AztecSession): Promise<AztecAddress> => {
+  const { contract } = await CrispGateListContract.deploy(session.wallet).send({
+    from: session.address,
+    fee: (await session.nextFee?.()) ?? session.fee,
+  })
+
+  return contract.address
+}
+
 /**
  * A gate for the Ethereum addresses of `census` (`censusFromList`), deployed at `contractAddress`. `data` is for the app: say there
  * where the list is, for nobody can vote without it.

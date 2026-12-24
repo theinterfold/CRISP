@@ -8,8 +8,15 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { arch, homedir, platform } from 'node:os'
 import { join } from 'node:path'
 
-import { connectAztec, deployCrispAztecList, getBaseVerificationKeys, domainSeparator } from '@crisp-e3/aztec'
-import { deployCrispAztec } from '@crisp-e3/aztec/passport'
+import {
+  connectAztec,
+  deployCrispAztecGated,
+  deployCrispAztecList,
+  deployListGate,
+  getBaseVerificationKeys,
+  domainSeparator,
+} from '@crisp-e3/aztec'
+import { deployCrispAztec, deployIdGate } from '@crisp-e3/aztec/passport'
 import { destroyBBApi, setCircuits } from '@crisp-e3/sdk'
 import { loadCircuits } from '@crisp-e3/sdk/insecure-64'
 import { encodeAbiParameters, getAddress, keccak256, toHex, type Address, type Hex } from 'viem'
@@ -18,12 +25,16 @@ import {
   AZTEC_NODE_URL,
   COMMITTEE_SIZE,
   E3_PARAM_SET,
+  GATED,
+  KIND,
   L1_CHAIN_ID,
   L1_RPC_URL,
   L1_WS_URL,
   LIST,
   MNEMONIC,
+  PROGRAM_NAME,
   REPO,
+  SERVER_KIND,
   SERVER_URL,
   WORK,
   ZKPASSPORT_DOMAIN,
@@ -34,7 +45,21 @@ import {
   paths,
   ports,
 } from './config'
-import { type State, isRunning, loadState, log, portOpen, run, saveState, sleep, startDaemon, stopDaemon, tail, waitFor, workDir } from './proc'
+import {
+  type State,
+  isRunning,
+  loadState,
+  log,
+  portOpen,
+  run,
+  saveState,
+  sleep,
+  startDaemon,
+  stopDaemon,
+  tail,
+  waitFor,
+  workDir,
+} from './proc'
 import {
   CIRCUITS_VERSION,
   LOCAL_NETWORK_REGISTRY_ADDRESS,
@@ -65,6 +90,8 @@ export type Deployment = {
   program: Address
   programBlock: number
   aztecContract: string
+  /** The Aztec addresses of the ID gate and the voter-list gate, in a gated deployment. */
+  gates?: { id: Hex; list: Hex }
   /** Hashes of the verification keys of the two base circuits the contract pins. */
   baseVkHashes: { encryption: string; crisp: string }
   rollupVersion: number
@@ -133,8 +160,14 @@ const preflight = async (): Promise<void> => {
   if (!existsSync(paths.contractArtifact)) {
     throw new Error(`${paths.contractArtifact} is missing: run \`aztec compile\` in extensions/aztec/contracts`)
   }
-  for (const [name, port] of Object.entries({ server: ports.server, program: ports.program, nodes: ports.nodesSupervisor, dashboard: ports.dashboard })) {
-    if (await portOpen(port)) throw new Error(`Port ${port} (${name}) is in use: run \`pnpm test:e2e:aztec:down\` or stop the process holding it`)
+  for (const [name, port] of Object.entries({
+    server: ports.server,
+    program: ports.program,
+    nodes: ports.nodesSupervisor,
+    dashboard: ports.dashboard,
+  })) {
+    if (await portOpen(port))
+      throw new Error(`Port ${port} (${name}) is in use: run \`pnpm test:e2e:aztec:down\` or stop the process holding it`)
   }
 }
 
@@ -161,10 +194,7 @@ const restoreRepoFiles = (state: State): void => {
 // -------------------------------------------------------------------------------------------------------------
 
 const releaseAsset = (name: string): string =>
-  run('node', [paths.releaseScript, 'asset', name], { cwd: REPO, logName: 'release' })
-    .stdout.trim()
-    .split('\n')
-    .pop()!
+  run('node', [paths.releaseScript, 'asset', name], { cwd: REPO, logName: 'release' }).stdout.trim().split('\n').pop()!
 
 /** The interfold CLI of the release `interfold-release.json` pins, or `INTERFOLD_BIN`. */
 const ensureInterfoldCli = (): string => {
@@ -175,7 +205,9 @@ const ensureInterfoldCli = (): string => {
 
   const asset = `${platform()}-${arch()}` === 'darwin-arm64' ? 'interfold-macos-aarch64.tar.gz' : 'interfold-linux-x86_64.tar.gz'
   if (skipProofAggregation()) {
-    throw new Error('CRISP_E2E_SKIP_PROOF_AGGREGATION=true needs INTERFOLD_BIN: a binary built with the test-only-skip-proof-aggregation feature')
+    throw new Error(
+      'CRISP_E2E_SKIP_PROOF_AGGREGATION=true needs INTERFOLD_BIN: a binary built with the test-only-skip-proof-aggregation feature',
+    )
   }
   log(`downloading interfold ${version} (${asset})`)
   const archive = releaseAsset(asset)
@@ -224,7 +256,11 @@ const deployInterfoldAndCrisp = (): Record<string, DeployedRecord> => {
       }
   run('node', [paths.releaseScript, 'circuits'], { cwd: REPO, logName: 'release' })
   run('pnpm', ['clean:deployments', '--network', 'localhost'], { cwd: paths.contractsPkg, env: base, logName: 'deploy-interfold' })
-  run('pnpm', ['deploy:contracts', '--network', 'localhost'], { cwd: paths.contractsPkg, env: { ...base, ...zk }, logName: 'deploy-interfold' })
+  run('pnpm', ['deploy:contracts', '--network', 'localhost'], {
+    cwd: paths.contractsPkg,
+    env: { ...base, ...zk },
+    logName: 'deploy-interfold',
+  })
 
   return readRecords(paths.crispDeployments)
 }
@@ -236,21 +272,24 @@ const deployL1Program = (l2Address?: string): DeployedRecord => {
     env: {
       MNEMONIC,
       AZTEC_NODE_URL,
-      CRISP_AZTEC_KIND: LIST ? 'list' : 'zkpassport',
+      CRISP_AZTEC_KIND: KIND,
       REDEPLOY: l2Address ? 'false' : 'true',
       ...(l2Address ? { CRISP_AZTEC_L2_ADDRESS: l2Address } : {}),
     },
     logName: 'deploy-l1-program',
   })
 
-  return readRecords(paths.l1Deployments)[LIST ? 'CRISPAztecListProgram' : 'CRISPAztecProgram']
+  return readRecords(paths.l1Deployments)[PROGRAM_NAME]
 }
 
-/** Deploy `crisp_aztec_list`, or seed the ZKPassport registry (a no-op after the first run: the clock was warped 24 hours then) and deploy `crisp_aztec`. */
+/**
+ * Deploy the voting contract of the kind under test, and its gates. Whatever checks documents needs the ZKPassport registry seeded (a
+ * no-op after the first run: the clock was warped 24 hours then).
+ */
 const deployAztecSide = async (
   program: Address,
   interfold: Address,
-): Promise<{ contract: string; baseVkHashes: Deployment['baseVkHashes']; rollupVersion: number }> => {
+): Promise<{ contract: string; gates: Deployment['gates']; baseVkHashes: Deployment['baseVkHashes']; rollupVersion: number }> => {
   if (!LIST) {
     log('seeding the ZKPassport registry (idempotent; warps the local network clock 24h the first time)')
     const registryContext = await connectRegistryContext(AZTEC_NODE_URL)
@@ -276,18 +315,23 @@ const deployAztecSide = async (
       encryptionVkHash: BigInt(keys.encryption.vkHash),
       crispVkHash: BigInt(keys.crisp.vkHash),
     }
+    const documents = {
+      zkpassportDomainHash: domainHash(ZKPASSPORT_DOMAIN),
+      zkpassportCircuitVersion: circuitsVersionField(CIRCUITS_VERSION),
+      zkpassportValiditySeconds: ZKPASSPORT_VALIDITY_SECONDS,
+      zkpassportRegistry: LOCAL_NETWORK_REGISTRY_ADDRESS,
+      allowMockDocuments: true,
+    }
     const contract = LIST
       ? await deployCrispAztecList(session, shared)
-      : await deployCrispAztec(session, {
-          ...shared,
-          zkpassportDomainHash: domainHash(ZKPASSPORT_DOMAIN),
-          zkpassportCircuitVersion: circuitsVersionField(CIRCUITS_VERSION),
-          zkpassportValiditySeconds: ZKPASSPORT_VALIDITY_SECONDS,
-          zkpassportRegistry: LOCAL_NETWORK_REGISTRY_ADDRESS,
-          allowMockDocuments: true,
-        })
+      : GATED
+        ? await deployCrispAztecGated(session, shared)
+        : await deployCrispAztec(session, { ...shared, ...documents })
+    const gates = GATED
+      ? { id: (await deployIdGate(session, documents)).toString(), list: (await deployListGate(session)).toString() }
+      : undefined
     const baseVkHashes = { encryption: keys.encryption.vkHash, crisp: keys.crisp.vkHash }
-    return { contract: contract.address.toString(), baseVkHashes, rollupVersion: session.rollupVersion }
+    return { contract: contract.address.toString(), gates, baseVkHashes, rollupVersion: session.rollupVersion }
   } finally {
     await session.stop()
   }
@@ -298,7 +342,8 @@ const deployAztecSide = async (
 // -------------------------------------------------------------------------------------------------------------
 
 const interfoldConfig = (d: Deployment, records: Record<string, DeployedRecord>, programBlock: number): string => {
-  const contract = (name: string, address: string, block: number) => `      ${name}:\n        address: "${address}"\n        deploy_block: ${block}\n`
+  const contract = (name: string, address: string, block: number) =>
+    `      ${name}:\n        address: "${address}"\n        deploy_block: ${block}\n`
   const nodes = ciphernodes
     .map((node, index) =>
       [
@@ -308,7 +353,9 @@ const interfoldConfig = (d: Deployment, records: Record<string, DeployedRecord>,
         `    ctrl_port: ${node.ctrl}`,
         '    autonetkey: true',
         '    autopassword: true',
-        ...(index === 0 ? [`    dashboard_port: ${ports.dashboard}`] : ['    peers:', `      - /ip4/127.0.0.1/udp/${ciphernodes[0].quic}/quic-v1`]),
+        ...(index === 0
+          ? [`    dashboard_port: ${ports.dashboard}`]
+          : ['    peers:', `      - /ip4/127.0.0.1/udp/${ciphernodes[0].quic}/quic-v1`]),
       ].join('\n'),
     )
     .join('\n')
@@ -356,7 +403,9 @@ const serverEnv = (d: Deployment): Record<string, string> => ({
   E3_COMPUTE_PROVIDER_PARALLEL: 'false',
   E3_COMPUTE_PROVIDER_BATCH_SIZE: '4',
   RELAY_MIN_BALANCE_ETH: '0',
-  PROGRAM_KIND: LIST ? 'aztec-list' : 'aztec',
+  PROGRAM_KIND: SERVER_KIND,
+  // The list gate alone, as a server off a local chain would run: a voter passes every gate, so one that limits the voters is enough.
+  ...(d.gates ? { STAGING_ALLOW_MOCK_ROUNDS: 'false', STAGING_GATES: d.gates.list } : {}),
   AZTEC_NODE_URL,
   AZTEC_CONTRACT_ADDRESS: d.aztecContract,
   AZTEC_ATTESTATION_TTL_SECONDS: '3600',
@@ -383,7 +432,7 @@ export const up = async (): Promise<Deployment> => {
 
   const records = deployInterfoldAndCrisp()
   const l1Program = deployL1Program()
-  const { contract, baseVkHashes, rollupVersion } = await deployAztecSide(getAddress(l1Program.address), records.Interfold.address)
+  const { contract, gates, baseVkHashes, rollupVersion } = await deployAztecSide(getAddress(l1Program.address), records.Interfold.address)
   deployL1Program(contract)
   await dropAvailabilityCover(getAddress(l1Program.address))
 
@@ -402,6 +451,7 @@ export const up = async (): Promise<Deployment> => {
     program: getAddress(l1Program.address),
     programBlock: l1Program.blockNumber,
     aztecContract: contract,
+    gates,
     baseVkHashes,
     rollupVersion,
     inbox: getAddress(info.result.l1ContractAddresses.inboxAddress),
@@ -420,11 +470,25 @@ export const up = async (): Promise<Deployment> => {
   startDaemon(state, 'randomness', 'node', [paths.randomnessScript], { cwd: REPO, env: { ANVIL_RPC_URL: L1_RPC_URL } })
 
   log('installing the Noir prover (bb + circuits) for the ciphernodes')
-  const archive = releaseAsset(`circuits-${(JSON.parse(readFileSync(join(REPO, 'interfold-release.json'), 'utf8')) as { version: string }).version}.tar.gz`)
-  run(interfold, ['noir', 'setup', '--circuits-archive', archive, '-c', paths.interfoldConfig, ...(process.env.INTERFOLD_BIN ? ['--allow-unpinned-archive'] : [])], {
-    ...common,
-    logName: 'noir-setup',
-  })
+  const archive = releaseAsset(
+    `circuits-${(JSON.parse(readFileSync(join(REPO, 'interfold-release.json'), 'utf8')) as { version: string }).version}.tar.gz`,
+  )
+  run(
+    interfold,
+    [
+      'noir',
+      'setup',
+      '--circuits-archive',
+      archive,
+      '-c',
+      paths.interfoldConfig,
+      ...(process.env.INTERFOLD_BIN ? ['--allow-unpinned-archive'] : []),
+    ],
+    {
+      ...common,
+      logName: 'noir-setup',
+    },
+  )
 
   for (const node of ciphernodes) {
     run(interfold, ['wallet', 'set', '--name', node.name, '--private-key-stdin', '-c', paths.interfoldConfig], {
@@ -478,7 +542,7 @@ export const up = async (): Promise<Deployment> => {
       KEEPER_L1_PRIVATE_KEY: accounts.keeper.privateKey,
       CRISP_AZTEC_PROGRAM: deployment.program,
       CRISP_AZTEC_CONTRACT: deployment.aztecContract,
-      CRISP_AZTEC_KIND: LIST ? 'list' : 'zkpassport',
+      CRISP_AZTEC_KIND: KIND,
       KEEPER_START_BLOCK: String(deployment.programBlock),
       KEEPER_POLL_INTERVAL_MS: env('CRISP_E2E_KEEPER_POLL_MS', '5000'),
     },

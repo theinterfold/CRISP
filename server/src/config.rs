@@ -38,6 +38,10 @@ pub enum ProgramKind {
     /// with the round.
     #[serde(rename = "aztec-list")]
     AztecList,
+    /// A `CRISPAztecGatedProgram`: the Aztec ingest of `aztec`, with the contracts a round names deciding
+    /// who may register.
+    #[serde(rename = "aztec-gated")]
+    AztecGated,
 }
 
 // Do not derive `Debug`: this structure owns private keys and other secrets.
@@ -221,7 +225,8 @@ pub struct Config {
 
     /// What `E3_PROGRAM_ADDRESS` is: `crisp` (the L1 `CRISPProgram`, the default), `aztec` (a
     /// `CRISPAztecProgram`, whose inputs live on Aztec), `aztec-votes` (a
-    /// `CRISPAztecVotesProgram`) or `aztec-list` (a `CRISPAztecListProgram`). One instance serves one program.
+    /// `CRISPAztecVotesProgram`), `aztec-list` (a `CRISPAztecListProgram`) or `aztec-gated` (a
+    /// `CRISPAztecGatedProgram`). One instance serves one program.
     #[serde(default)]
     pub program_kind: ProgramKind,
     /// The Aztec node whose public logs list the inputs. Required for `PROGRAM_KIND=aztec`.
@@ -275,6 +280,11 @@ pub struct Config {
     /// local chain (`staging_allows_mock_rounds`).
     #[serde(default)]
     pub staging_allow_mock_rounds: Option<bool>,
+    /// The Aztec addresses, comma-separated, of gates that limit how many voters a round can have.
+    /// With `PROGRAM_KIND=aztec-gated`, a round that names none of them is treated like one that
+    /// accepts mock documents: a gate of the requester's own may let anyone in.
+    #[serde(default)]
+    pub staging_gates: Option<String>,
     /// The share of `DATA_AVAILABILITY_MAX_PENDING_BYTES`, in percent, that one round may fill
     /// with staged ciphertexts. The staged bytes of all rounds share that one allowance, so a
     /// round that could fill all of it would stop every other round from staging.
@@ -430,6 +440,20 @@ impl Config {
             .unwrap_or_else(|| self.is_local_chain())
     }
 
+    /// The gates of `STAGING_GATES`. `from_env` refuses a malformed one.
+    pub fn trusted_gates(&self) -> Result<Vec<alloy::primitives::B256>, ConfigError> {
+        self.staging_gates
+            .iter()
+            .flat_map(|list| list.split(','))
+            .map(str::trim)
+            .filter(|gate| !gate.is_empty())
+            .map(|gate| {
+                gate.parse()
+                    .map_err(|_| invalid("STAGING_GATES must be 32-byte hex addresses"))
+            })
+            .collect()
+    }
+
     /// The `CrispAztec` contract address of an Aztec instance. `from_env` refuses a missing or
     /// malformed one.
     pub fn aztec_contract(&self) -> Result<alloy::primitives::B256, ConfigError> {
@@ -453,6 +477,7 @@ impl Config {
             return Err(invalid("AZTEC_NODE_URL is required for PROGRAM_KIND=aztec"));
         }
         self.aztec_contract()?;
+        self.trusted_gates()?;
         if self
             .staging_pass_vk_path
             .as_deref()
@@ -1325,5 +1350,21 @@ mod tests {
         assert!(!on(11_155_111, None));
         assert!(on(11_155_111, Some(true)));
         assert!(!on(31_337, Some(false)));
+    }
+
+    #[test]
+    fn staging_gates_are_a_list_of_aztec_addresses() {
+        let gates = |list: serde_json::Value| {
+            config_with(serde_json::json!({ "staging_gates": list })).trusted_gates()
+        };
+        let (one, two) = (
+            alloy::primitives::B256::repeat_byte(1),
+            alloy::primitives::B256::repeat_byte(2),
+        );
+
+        assert!(gates(serde_json::Value::Null).unwrap().is_empty());
+        assert!(gates("".into()).unwrap().is_empty());
+        assert_eq!(gates(format!("{one}, {two}").into()).unwrap(), [one, two]);
+        assert!(gates("0x8837e47c4Bb520ADE83AAB761C3B60679443af1B".into()).is_err());
     }
 }

@@ -26,7 +26,7 @@ pub(super) struct RemoteInputs {
     /// The most staged bytes one round may hold, whatever its census (`STAGING_ROUND_SHARE_PERCENT`
     /// of the allowance).
     round_max_bytes: u64,
-    /// Whether to stage for rounds that accept mock documents (`STAGING_ALLOW_MOCK_ROUNDS`).
+    /// Whether to stage for rounds whose census is free to fill (`STAGING_ALLOW_MOCK_ROUNDS`).
     allow_mock_rounds: bool,
     /// Whether uncast staged bytes are released once their attestation expired
     /// (`STAGING_RELEASE_EXPIRED`).
@@ -109,7 +109,7 @@ impl RemoteInputs {
             // A votes round proves membership of a bound staging key, not of the census.
             ProgramKind::AztecVotes => source.with_staging_roots(),
             ProgramKind::AztecList => source.with_list_root(),
-            ProgramKind::Aztec | ProgramKind::Crisp => source,
+            ProgramKind::Aztec | ProgramKind::AztecGated | ProgramKind::Crisp => source,
         };
         // The proven clock is only read for the release of expired staged bytes.
         let source = if config.staging_release_expired {
@@ -144,7 +144,11 @@ impl RemoteInputs {
             attester: AvailabilityAttester::new(signer, config.chain_id, program),
             source: Arc::new(source),
             ttl_seconds: config.aztec_attestation_ttl_seconds,
-            passes: Arc::new(passes.for_kind(config.program_kind)),
+            passes: Arc::new(
+                passes
+                    .for_kind(config.program_kind)
+                    .with_trusted_gates(config.trusted_gates()?),
+            ),
             // At least one object, or a round could stage nothing.
             round_max_bytes: (u128::from(config.data_availability_max_pending_bytes)
                 * u128::from(config.staging_round_share_percent)
@@ -187,8 +191,8 @@ fn check_round_accepts(
     Ok(())
 }
 
-const MOCK_ROUND_REFUSED: &str =
-    "This server does not stage inputs for rounds that accept mock documents";
+const FREE_CENSUS_REFUSED: &str =
+    "This server does not stage inputs for rounds that anyone can register for free: they accept mock documents, or name no gate this server trusts";
 
 /// What the fee ticket issuer needs of a round that takes inputs.
 pub(in crate::server) struct TicketRoundFacts {
@@ -383,9 +387,9 @@ impl AvailabilityService {
         })
     }
 
-    /// Refuse a round of another program, whose input window has closed by the local clock, or that
-    /// accepts mock documents when this server does not stage for those, before any proof is
-    /// verified. The program, the deadline and the documents of a round never change, so one read
+    /// Refuse a round of another program, whose input window has closed by the local clock, or whose
+    /// census is free to fill when this server does not stage for those, before any proof is
+    /// verified. The program, the deadline and the parameters of a round never change, so one read
     /// of Interfold serves every request; the chain clock decides in `attest_staged`.
     async fn refuse_closed_window(&self, e3_id: U256) -> anyhow::Result<()> {
         let remote = self
@@ -404,9 +408,9 @@ impl AvailabilityService {
                 let window = RoundWindow {
                     program: e3.e3Program,
                     input_end: duration_u64(e3.inputWindow[1], "input deadline")?,
-                    mock_documents: remote
+                    free_census: remote
                         .passes
-                        .accepts_mock_documents(e3.e3Program, &e3.customParams)?,
+                        .census_is_free(e3.e3Program, &e3.customParams)?,
                 };
                 remote.passes.cache_window(e3_id, window);
                 window
@@ -418,8 +422,8 @@ impl AvailabilityService {
             window.input_end,
             wall_clock_seconds(),
         )?;
-        if window.mock_documents && !remote.allow_mock_rounds {
-            return Err(reject_input(MOCK_ROUND_REFUSED));
+        if window.free_census && !remote.allow_mock_rounds {
+            return Err(reject_input(FREE_CENSUS_REFUSED));
         }
         Ok(())
     }
@@ -870,11 +874,11 @@ mod tests {
         )
     }
 
-    fn window(program: Address, input_end: u64, mock_documents: bool) -> RoundWindow {
+    fn window(program: Address, input_end: u64, free_census: bool) -> RoundWindow {
         RoundWindow {
             program,
             input_end,
-            mock_documents,
+            free_census,
         }
     }
 
@@ -922,7 +926,7 @@ mod tests {
         strict.refuse_closed_window(real).await.unwrap();
         assert_eq!(
             input_rejection_message(&strict.refuse_closed_window(mock).await.unwrap_err()),
-            Some(MOCK_ROUND_REFUSED)
+            Some(FREE_CENSUS_REFUSED)
         );
 
         let permissive = serve(remote());

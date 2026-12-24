@@ -531,8 +531,8 @@ impl VerifyBudget {
 pub(super) struct RoundWindow {
     pub(super) program: Address,
     pub(super) input_end: u64,
-    /// The round was requested with `allowMockDocuments`.
-    pub(super) mock_documents: bool,
+    /// Anyone can fill the round's census for free (`StagingPasses::census_is_free`).
+    pub(super) free_census: bool,
 }
 
 /// What a staging pass is checked against.
@@ -546,6 +546,8 @@ pub(super) struct StagingPasses {
     proof_bytes: usize,
     /// The program whose rounds are served: what a pass signs, and what bounds a round, depend on it.
     kind: ProgramKind,
+    /// The gates that limit how many voters a round can have (`STAGING_GATES`).
+    trusted_gates: Vec<B256>,
     refresh_interval: Duration,
     limits: StagingLimits,
     budget: VerifyBudget,
@@ -569,6 +571,7 @@ impl StagingPasses {
             program,
             proof_bytes: PROOF_BYTES,
             kind: ProgramKind::Aztec,
+            trusted_gates: Vec::new(),
             refresh_interval: ROOT_REFRESH_INTERVAL,
             limits: StagingLimits::default(),
             budget: VerifyBudget::default(),
@@ -586,6 +589,11 @@ impl StagingPasses {
             PROOF_BYTES
         };
         self.kind = kind;
+        self
+    }
+
+    pub(super) fn with_trusted_gates(mut self, gates: Vec<B256>) -> Self {
+        self.trusted_gates = gates;
         self
     }
 
@@ -608,17 +616,25 @@ impl StagingPasses {
         lock(&self.windows).insert(e3_id, window);
     }
 
-    /// Whether a round of this program, requested with `custom_params`, accepts mock documents.
-    /// Only a round of this server's own program has the layout to read.
-    pub(super) fn accepts_mock_documents(
+    /// Whether anyone can fill the census of a round requested with `custom_params` for free: it accepts
+    /// mock documents, or it has gates and none is known to limit its voters. A voter must pass every
+    /// gate, so one that does is enough. Only a round of this server's own program has the layout to read.
+    pub(super) fn census_is_free(
         &self,
         program: Address,
         custom_params: &[u8],
     ) -> anyhow::Result<bool> {
-        if self.kind != ProgramKind::Aztec || program != self.program {
+        if program != self.program {
             return Ok(false);
         }
-        indexer::allows_mock_documents(custom_params).map_err(from_eyre)
+        match self.kind {
+            ProgramKind::Aztec => indexer::allows_mock_documents(custom_params).map_err(from_eyre),
+            ProgramKind::AztecGated => Ok(!indexer::round_gates(custom_params)
+                .map_err(from_eyre)?
+                .iter()
+                .any(|gate| self.trusted_gates.contains(gate))),
+            ProgramKind::AztecVotes | ProgramKind::AztecList | ProgramKind::Crisp => Ok(false),
+        }
     }
 
     pub(super) fn max_requests(&self) -> u32 {
@@ -2021,7 +2037,7 @@ mod tests {
             RoundWindow {
                 program: Address::ZERO,
                 input_end: wall_clock_seconds() + 3600,
-                mock_documents: false,
+                free_census: false,
             },
         );
 
@@ -2103,16 +2119,12 @@ mod tests {
             program(),
         );
 
-        assert!(passes
-            .accepts_mock_documents(program(), &params(true))
-            .unwrap());
-        assert!(!passes
-            .accepts_mock_documents(program(), &params(false))
-            .unwrap());
-        assert!(passes.accepts_mock_documents(program(), &[0u8; 5]).is_err());
+        assert!(passes.census_is_free(program(), &params(true)).unwrap());
+        assert!(!passes.census_is_free(program(), &params(false)).unwrap());
+        assert!(passes.census_is_free(program(), &[0u8; 5]).is_err());
         // The parameters of another program's round are not this layout and not our business.
         assert!(!passes
-            .accepts_mock_documents(Address::repeat_byte(0x22), &[0u8; 5])
+            .census_is_free(Address::repeat_byte(0x22), &[0u8; 5])
             .unwrap());
         // `CRISPAztecVotesProgram` has no documents to mock.
         let votes = StagingPasses::new(
@@ -2122,8 +2134,39 @@ mod tests {
             program(),
         )
         .for_kind(ProgramKind::AztecVotes);
-        assert!(!votes
-            .accepts_mock_documents(program(), &params(true))
+        assert!(!votes.census_is_free(program(), &params(true)).unwrap());
+    }
+
+    /// Anyone can request a round with a gate of their own that lets everyone in.
+    #[test]
+    fn a_round_without_a_trusted_gate_has_a_free_census() {
+        let (list, open) = (B256::repeat_byte(0x11), B256::repeat_byte(0x12));
+        let passes = |trusted: Vec<B256>| {
+            StagingPasses::new(
+                Arc::new(Verdict(true, AtomicUsize::new(0))),
+                16,
+                CHAIN_ID,
+                program(),
+            )
+            .for_kind(ProgramKind::AztecGated)
+            .with_trusted_gates(trusted)
+        };
+        let free = |trusted: Vec<B256>, gates: &[B256]| {
+            passes(trusted)
+                .census_is_free(program(), &indexer::gated_params(gates))
+                .unwrap()
+        };
+
+        assert!(!free(vec![list], &[list]));
+        // A voter has to pass both, so the trusted one still limits the census.
+        assert!(!free(vec![list], &[open, list]));
+        assert!(free(vec![list], &[open]));
+        assert!(free(vec![], &[list]));
+        assert!(passes(vec![list])
+            .census_is_free(program(), &[0u8; 5])
+            .is_err());
+        assert!(!passes(vec![list])
+            .census_is_free(Address::repeat_byte(0x22), &[0u8; 5])
             .unwrap());
     }
 

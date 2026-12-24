@@ -52,7 +52,9 @@ use tokio::{sync::Notify, time::sleep};
 
 mod remote_input;
 use crisp_remote_input::InputRootSubmitted;
-pub(in crate::server) use remote_input::{allows_mock_documents, round_rules};
+#[cfg(test)]
+pub(in crate::server) use remote_input::gated_params;
+pub(in crate::server) use remote_input::{allows_mock_documents, round_gates, round_rules};
 
 const REQUESTED: &str = "Requested";
 const ACTIVE: &str = "Active";

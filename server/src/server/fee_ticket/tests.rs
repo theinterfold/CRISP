@@ -964,6 +964,9 @@ fn the_issuer_refuses_to_start_half_configured() {
         "{votes}"
     );
     assert!(refused(serde_json::json!({ "program_kind": "aztec-list" })).contains("CrispAztecList"));
+    assert!(
+        refused(serde_json::json!({ "program_kind": "aztec-gated" })).contains("CrispAztecGated")
+    );
 }
 
 /// A budget below one ticket at the policy's ceiling could never issue the dearest ticket.
