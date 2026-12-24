@@ -118,7 +118,7 @@ with `CRISP_AZTEC_L2_ADDRESS`. Without it the script sets that address on `CRISP
 ```bash
 pnpm test               # unit tests: real Aztec Inbox and Outbox bytecode (v6.0.0) + test doubles for Interfold/OpenVM/DA
 pnpm check:network      # needs `aztec start --local-network`: sends ROUND and KEY through the live Inbox
-pnpm deploy:localhost   # CRISPAztecProgram (CRISP_AZTEC_KIND=votes: CRISPAztecVotesProgram, list: CRISPAztecListProgram) next to the Interfold + CRISP stack already on the local anvil
+pnpm deploy:localhost   # CRISPAztecProgram (CRISP_AZTEC_KIND=votes: CRISPAztecVotesProgram, list: CRISPAztecListProgram, gated: CRISPAztecGatedProgram) next to the Interfold + CRISP stack already on the local anvil
 pnpm deploy:sepolia     # Aztec testnet bridge, Interfold + CRISP from packages/crisp-contracts/deployed_contracts.json
 pnpm deploy:avail-verifier  # guest B's receipt verifier; dry run unless CRISP_SEND=true; see "Mainnet deployment" below
 pnpm deploy:mainnet     # dry run unless CRISP_SEND=true; see "Mainnet deployment" below
