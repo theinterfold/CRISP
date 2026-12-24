@@ -22,7 +22,7 @@ export type BuildCastInputs = {
   e3Id: bigint
   /** The voter's slot: an EVM address registered in the census. */
   slot: Address
-  /** Credits each census member holds in this round. */
+  /** Credits `slot` holds in this round. */
   credits: bigint
   numOptions: number
   census: Census
@@ -53,6 +53,8 @@ export type BuildCastInputs = {
   staging:
     | {
         signer: DigestSigner | WalletStagingSigner
+        /** Credits the signer's own slot holds, when `slot` holds others: a mask in a voter list whose addresses have different votes. */
+        credits?: bigint
         /** The server's `staging_max_requests`. */
         maxRequests: number
         /** The first pass counter to try; a pass the server already holds moves on to the next one (`stagingCounter`). */
@@ -209,7 +211,7 @@ export const buildCast = async (inputs: BuildCastInputs): Promise<CastArguments>
     prove: (counter) =>
       'secret' in staging
         ? buildVotesStagingPass({ ...staging, stagingTree: passCensus, counter, request })
-        : buildStagingPass({ ...staging, signer: signer!, census: passCensus, credits: inputs.credits, request, counter }),
+        : buildStagingPass({ ...staging, signer: signer!, census: passCensus, credits: staging.credits ?? inputs.credits, request, counter }),
     stage,
     refresh: refreshStagingCensus && (async () => void (passCensus = await refreshStagingCensus())),
     onWait: inputs.onStagingWait,

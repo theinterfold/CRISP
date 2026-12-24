@@ -137,7 +137,7 @@ Then `buildCast` as for any round, with `credits: LIST_CREDITS`, the wallet's ad
 address as `slot`; the wallet still signs its staging pass. The server can tell which address signed a pass (`../README.md`).
 
 A list can give its addresses different numbers of votes: publish them with the list, build the census with `censusFromList(addresses, votes)`,
-and pass the votes of `slot` as `credits`, for a vote and for a mask.
+and pass the votes of `slot` as `credits`, for a vote and for a mask, and those of the wallet that signs as `staging.credits`.
 
 ## Gated rounds (`CRISPAztecGatedProgram`)
 
