@@ -255,22 +255,32 @@ async fn discover_holders(
             )
         };
         info!("[e3_id={e3_id}] Census mode: ByRequester; asking {requester}");
-        let census = try_fetch_requester_census(requester, e3_id, &CONFIG.http_rpc_url)
-            .await
-            .ok_or_else(|| {
-                eyre!(
-                    "[e3_id={e3_id}] Round declared CensusMode::ByRequester but requester \
-                     {requester} returned no census. Refusing to fall back to token discovery, \
-                     which would enfranchise the wrong voters."
-                )
-            })?;
-        census
+        let census = try_fetch_requester_census(
+            requester,
+            e3_id,
+            &CONFIG.http_rpc_url,
+            &CONFIG.ipfs_gateway,
+        )
+        .await
+        .ok_or_else(|| {
+            eyre!(
+                "[e3_id={e3_id}] Round declared CensusMode::ByRequester but requester \
+                 {requester} returned no census. Refusing to fall back to token discovery, \
+                 which would enfranchise the wrong voters."
+            )
+        })?;
+        let holders: Vec<TokenHolder> = census
+            .addresses
             .into_iter()
             .map(|address| TokenHolder {
                 address: address.to_string(),
                 balance: credits.to_string(),
             })
-            .collect()
+            .collect();
+        if let Some(root) = census.committed_root {
+            ensure_committed_root(&holders, root).with_context(|| format!("[e3_id={e3_id}]"))?;
+        }
+        holders
     } else if CONFIG.is_local_chain() {
         info!(
             "[e3_id={e3_id}] Using mocked token holders for local network (chain_id: {})",
@@ -378,6 +388,20 @@ fn order_token_holders(holders: &mut [TokenHolder]) {
             .then_with(|| left.balance.cmp(&right.balance))
             .then_with(|| left.address.cmp(&right.address))
     });
+}
+
+/// Refuse a census that does not rebuild the root its requester committed to on chain.
+fn ensure_committed_root(holders: &[TokenHolder], committed: U256) -> eyre::Result<()> {
+    let mut holders = holders.to_vec();
+    order_token_holders(&mut holders);
+    let root = build_tree(compute_token_holder_hashes(&holders)?)?
+        .root()
+        .ok_or_else(|| eyre!("the census has no root"))?;
+    let root = U256::from_str_radix(&root, 16).context("the census root is not valid hex")?;
+    if root != committed {
+        bail!("the census document has root {root}, but the requester committed to {committed}");
+    }
+    Ok(())
 }
 
 /// Post the census root of a Merkle round to `CRISPProgram`, unless that root is already set.
@@ -1763,6 +1787,35 @@ mod census_order_tests {
             compute_token_holder_hashes(&first).unwrap(),
             compute_token_holder_hashes(&replay).unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod committed_root_tests {
+    use super::ensure_committed_root;
+    use crate::server::models::TokenHolder;
+    use alloy_primitives::U256;
+
+    /// The root is the one `@crisp-e3/sdk` builds for these addresses, one vote each: a creator
+    /// commits to it from the browser, so the server must arrive at the same one.
+    #[test]
+    fn a_committed_root_admits_only_the_addresses_it_was_built_from() {
+        let committed = U256::from_str_radix(
+            "10171667482734343676250457260355035862904278849176822140610980340878992347210",
+            10,
+        )
+        .unwrap();
+        let listed = [
+            "0xc7a81aa62520BeabA81D9eB46E4152A4B040120f",
+            "0x00000000000000000000000000000000000000bb",
+            "0x00000000000000000000000000000000000000AA",
+        ]
+        .map(|address| TokenHolder {
+            address: address.to_owned(),
+            balance: "1".to_owned(),
+        });
+        ensure_committed_root(&listed, committed).unwrap();
+        assert!(ensure_committed_root(&listed[..2], committed).is_err());
     }
 }
 

@@ -170,6 +170,9 @@ pub struct Config {
     /// Optional on localhost and on deployments that do not use Etherscan-backed holder lookup.
     #[serde(default)]
     pub etherscan_api_key: String,
+    /// Where to read the IPFS census a requester committed to; the CID is appended.
+    #[serde(default = "default_ipfs_gateway")]
+    pub ipfs_gateway: String,
     /// Block to start indexing from on a fresh database; absent starts at the chain head. A
     /// stored cursor wins on restart.
     #[serde(default)]
@@ -872,6 +875,10 @@ pub(crate) const fn default_staging_release_margin_seconds() -> u64 {
 
 const fn default_true() -> bool {
     true
+}
+
+fn default_ipfs_gateway() -> String {
+    "https://gateway.pinata.cloud/ipfs/".to_owned()
 }
 
 pub(crate) const fn default_program_server_timeout_seconds() -> u64 {
