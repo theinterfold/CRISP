@@ -24,7 +24,10 @@ mod staging;
 
 pub use attestation::{input_id, Attestation, AvailabilityAttester, InputStatement};
 pub use gating::{readiness, Readiness};
-pub use staging::{staging_request_digest, StagingPassStatement, STAGING_PASS_PUBLIC_INPUTS};
+pub use staging::{
+    staging_request_digest, wallet_staging_request_digest, StagingPassStatement,
+    STAGING_PASS_PUBLIC_INPUTS,
+};
 
 use alloy::{
     primitives::{Address, B256, U256},

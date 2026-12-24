@@ -70,3 +70,5 @@ pub global LOG_ROUND_OPENED: Field = 4;
 pub global LOG_KEY_PUBLISHED: Field = 5;
 /// `CrispAztecVotes` only: a staging key was bound (`[round_id, index, slot, commitment, root]`).
 pub global LOG_STAGING_KEY_BOUND: Field = 6;
+/// `CrispAztecList` only: the root of the round's voter list (`[round_id, census_root]`), once, when the round opens.
+pub global LOG_CENSUS_ROOT: Field = 7;

@@ -23,7 +23,7 @@ export type RoundState = {
   /** Unix seconds: the end of the round's input window, and the timestamp of the latest Aztec block. */
   inputEnd: bigint
   l2Now: bigint
-  /** `votes` only: L1 `Enrolled` messages whose slot is not enrolled on Aztec yet (always 0 for ZKPassport rounds). */
+  /** `votes` only: L1 `Enrolled` messages whose slot is not enrolled on Aztec yet (always 0 for the other kinds). */
   pendingEnrollments: number
 }
 

@@ -488,3 +488,45 @@ async fn staging_roots_are_read_under_the_staging_key_bound_tag() {
         json!([format!("{:#066x}", STAGING_KEY_BOUND_TAG)])
     );
 }
+
+/// `CrispAztecList` has no registrations: the one root of a round is in its `CENSUS_ROOT` log.
+#[tokio::test]
+async fn the_root_of_a_voter_list_is_read_under_its_own_tag() {
+    let opened = |round: u64, root: u64, position| {
+        let mut log = member_log(round, 0, root, position);
+        log["logData"] =
+            json!([CENSUS_ROOT_TAG, round, root].map(|value| field(U256::from(value))));
+        log
+    };
+    let (node, requests) = node(vec![answer(vec![
+        opened(7, 0x91, (12, 0, 0)),
+        opened(8, 0x92, (12, 1, 0)),
+    ])])
+    .await;
+
+    let page = source(node, None)
+        .with_list_root()
+        .census_roots(e3(7), None, false)
+        .await
+        .unwrap();
+
+    assert_eq!(page.roots, [U256::from(0x91)]);
+    assert_eq!(
+        requests.lock().unwrap()[0]["params"][0]["tags"],
+        json!([format!("{:#066x}", CENSUS_ROOT_TAG)])
+    );
+}
+
+/// A registration's log under the list's tag is another contract's, not a list root.
+#[tokio::test]
+async fn a_list_root_log_of_another_shape_stops_the_read() {
+    let mut log = member_log(7, 0, 0x91, (12, 0, 0));
+    log["logData"][0] = field(U256::from(CENSUS_ROOT_TAG));
+    let (node, _) = node(vec![answer(vec![log])]).await;
+
+    assert!(source(node, None)
+        .with_list_root()
+        .census_roots(e3(7), None, false)
+        .await
+        .is_err());
+}

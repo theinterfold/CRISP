@@ -26,7 +26,7 @@ const MESSAGE_TIMEOUT_SECONDS = 600
 
 const bytes32 = (hex: Hex): number[] => Array.from(hexToBytes(hex, { size: 32 }))
 
-/** The values both contracts are deployed with first; see `deployCrispAztec` and `deployCrispAztecVotes`. */
+/** The values every contract is deployed with first; see `deployCrispAztec`, `deployCrispAztecVotes` and `deployCrispAztecList`. */
 export type SharedDeployParams = {
   l1Program: Address
   /** The Interfold the program serves: its address is the top 20 bytes of every e3Id of the round ids this contract tracks. */
@@ -44,7 +44,7 @@ export type SharedDeployParams = {
   crispVkHash: bigint
 }
 
-/** The leading constructor arguments of both contracts. */
+/** The leading constructor arguments of every contract. */
 export const sharedDeployArguments = (params: SharedDeployParams) => {
   const given = hexToBytes(params.availabilitySignerPublicKey)
   const key = given.length === 65 && given[0] === 4 ? given.slice(1) : given
@@ -64,7 +64,7 @@ export const sharedDeployArguments = (params: SharedDeployParams) => {
   ] as const
 }
 
-/** The arguments of `cast` both contracts take, as the contract orders them, in the three groups around `CrispAztec`'s extra guard. */
+/** The arguments of `cast` every contract takes, as the contract orders them, in the groups around what only some of them take. */
 const castArgumentGroups = (roundId: bigint, args: CastArguments) =>
   ({
     before: [
@@ -79,14 +79,14 @@ const castArgumentGroups = (roundId: bigint, args: CastArguments) =>
       bytes32(args.encryptedVoteHash),
       args.parentIndexPlusOne,
     ],
-    after: [args.prevCommitment, args.censusRoot, args.expiresAt, Array.from(hexToBytes(args.signature, { size: 64 }))],
+    attestation: [args.expiresAt, Array.from(hexToBytes(args.signature, { size: 64 }))],
   }) as const
 
 /** The arguments of `CrispAztecVotes.cast`. */
 export const castCallArguments = (roundId: bigint, args: CastArguments) => {
-  const { before, after } = castArgumentGroups(roundId, args)
+  const { before, attestation } = castArgumentGroups(roundId, args)
 
-  return [...before, ...after] as const
+  return [...before, args.prevCommitment, args.censusRoot, ...attestation] as const
 }
 
 /**
@@ -94,15 +94,27 @@ export const castCallArguments = (roundId: bigint, args: CastArguments) => {
  * state (`buildCast`'s `slotState`) has none, and the contract would revert it.
  */
 export const castGuardedCallArguments = (roundId: bigint, args: CastArguments) => {
-  if (args.lastSeenPlusOne === undefined) {
-    throw new Error("CrispAztec.cast needs the slot's last seen input: build the cast with a slotState from resolveSlotHead")
-  }
-  const { before, after } = castArgumentGroups(roundId, args)
+  const { before, attestation } = castArgumentGroups(roundId, args)
 
-  return [...before, args.lastSeenPlusOne, ...after] as const
+  return [...before, lastSeen(args), args.prevCommitment, args.censusRoot, ...attestation] as const
 }
 
-/** What `CrispAztec` and `CrispAztecVotes` share: the session, the round-id mapping, log reads and sending a transaction. */
+/** The arguments of `CrispAztecList.cast`: guarded like `CrispAztec`'s, without the census root, which the contract holds itself. */
+export const castListCallArguments = (roundId: bigint, args: CastArguments) => {
+  const { before, attestation } = castArgumentGroups(roundId, args)
+
+  return [...before, lastSeen(args), args.prevCommitment, ...attestation] as const
+}
+
+const lastSeen = (args: CastArguments): number => {
+  if (args.lastSeenPlusOne === undefined) {
+    throw new Error("This cast needs the slot's last seen input: build it with a slotState from resolveSlotHead")
+  }
+
+  return args.lastSeenPlusOne
+}
+
+/** What `CrispAztec`, `CrispAztecVotes` and `CrispAztecList` share: the session, the round-id mapping, log reads and sending a transaction. */
 export abstract class RoundClient {
   constructor(
     readonly session: AztecSession,

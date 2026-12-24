@@ -15,6 +15,10 @@ export const E2E_DIR = resolve(here, '..')
 export const REPO = resolve(E2E_DIR, '..', '..', '..')
 /** Everything the harness writes: logs, state, the interfold config and the ciphernodes' data. Gitignored. */
 export const WORK = process.env.CRISP_E2E_WORK ? resolve(process.env.CRISP_E2E_WORK) : join(E2E_DIR, '.work')
+/** `CRISP_E2E_KIND`: the program under test, `zkpassport` (default, `CrispAztec`) or `list` (`CrispAztecList`, a fixed voter list). */
+const KIND = process.env.CRISP_E2E_KIND?.trim() || 'zkpassport'
+if (KIND !== 'zkpassport' && KIND !== 'list') throw new Error(`CRISP_E2E_KIND must be zkpassport or list, got ${KIND}`)
+export const LIST = KIND === 'list'
 export const LOGS = join(WORK, 'logs')
 export const STATE_FILE = join(WORK, 'state.json')
 
@@ -32,7 +36,14 @@ export const paths = {
   /** The staging pass circuit's verification key the server checks passes with (`extensions/core/circuits/staging_pass`). */
   stagingPassVk: join(REPO, 'extensions', 'core', 'circuits', 'staging_pass', 'compiled', 'staging_pass.vk'),
   keeperMain: join(REPO, 'extensions', 'aztec', 'keeper', 'dist', 'main.js'),
-  contractArtifact: join(REPO, 'extensions', 'aztec', 'contracts', 'target', 'crisp_aztec-CrispAztec.json'),
+  contractArtifact: join(
+    REPO,
+    'extensions',
+    'aztec',
+    'contracts',
+    'target',
+    LIST ? 'crisp_aztec_list-CrispAztecList.json' : 'crisp_aztec-CrispAztec.json',
+  ),
   interfoldBin: join(WORK, 'bin', 'interfold'),
   interfoldConfig: join(WORK, 'interfold.config.yaml'),
 }

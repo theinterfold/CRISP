@@ -26,8 +26,13 @@
 //! one may take are bounded.
 
 use super::*;
-use crate::{config, server::indexer};
-use crisp_remote_input::{staging_request_digest, RemoteInputSource, StagingPassStatement};
+use crate::{
+    config::{self, ProgramKind},
+    server::indexer,
+};
+use crisp_remote_input::{
+    staging_request_digest, wallet_staging_request_digest, RemoteInputSource, StagingPassStatement,
+};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -539,8 +544,8 @@ pub(super) struct StagingPasses {
     program: Address,
     /// The proof size of the circuit the verification key belongs to.
     proof_bytes: usize,
-    /// Whether the rounds are those of `CRISPAztecVotesProgram`, which has no mock documents.
-    votes: bool,
+    /// The program whose rounds are served: what a pass signs, and what bounds a round, depend on it.
+    kind: ProgramKind,
     refresh_interval: Duration,
     limits: StagingLimits,
     budget: VerifyBudget,
@@ -563,7 +568,7 @@ impl StagingPasses {
             chain_id,
             program,
             proof_bytes: PROOF_BYTES,
-            votes: false,
+            kind: ProgramKind::Aztec,
             refresh_interval: ROOT_REFRESH_INTERVAL,
             limits: StagingLimits::default(),
             budget: VerifyBudget::default(),
@@ -573,10 +578,14 @@ impl StagingPasses {
         }
     }
 
-    /// Check the passes of `staging_pass_votes`, the circuit of `PROGRAM_KIND=aztec-votes`.
-    pub(super) fn for_votes(mut self) -> Self {
-        self.proof_bytes = VOTES_PROOF_BYTES;
-        self.votes = true;
+    /// Check the passes of `kind`'s rounds: `aztec-votes` has a circuit of its own (`staging_pass_votes`).
+    pub(super) fn for_kind(mut self, kind: ProgramKind) -> Self {
+        self.proof_bytes = if kind == ProgramKind::AztecVotes {
+            VOTES_PROOF_BYTES
+        } else {
+            PROOF_BYTES
+        };
+        self.kind = kind;
         self
     }
 
@@ -606,7 +615,7 @@ impl StagingPasses {
         program: Address,
         custom_params: &[u8],
     ) -> anyhow::Result<bool> {
-        if self.votes || program != self.program {
+        if self.kind != ProgramKind::Aztec || program != self.program {
             return Ok(false);
         }
         indexer::allows_mock_documents(custom_params).map_err(from_eyre)
@@ -622,8 +631,12 @@ impl StagingPasses {
     }
 
     /// How many registrations the round is known to have had. `None` while the census is unread
-    /// or empty: either way the server knows nothing to bound the round by.
+    /// or empty: either way the server knows nothing to bound the round by. A voter list has one root
+    /// however many addresses it holds, so it has no such bound either.
     pub(super) fn census_size(&self, e3_id: U256) -> Option<u64> {
+        if self.kind == ProgramKind::AztecList {
+            return None;
+        }
         let round = lock(&self.roots).get(&e3_id).cloned()?;
         let roots = lock(&round.roots);
         roots.refreshed_at?;
@@ -654,7 +667,13 @@ impl StagingPasses {
             .filter(|proof| proof.len() == self.proof_bytes)
             .ok_or_else(|| reject_input(MALFORMED))?;
 
-        let digest = staging_request_digest(
+        // A voter list holds wallet addresses, and a wallet signs typed data, not a raw digest.
+        let request_digest = if self.kind == ProgramKind::AztecList {
+            wallet_staging_request_digest
+        } else {
+            staging_request_digest
+        };
+        let digest = request_digest(
             self.chain_id,
             self.program,
             e3_id,
@@ -955,6 +974,8 @@ mod tests {
     const FIXTURE: &str = include_str!("../../../tests/fixtures/staging_pass.json");
     /// The pass the same test made with `staging_pass_votes`, for the same request.
     const VOTES_FIXTURE: &str = include_str!("../../../tests/fixtures/staging_pass_votes.json");
+    /// The pass a voter-list member's wallet signed as typed data, for the same request.
+    const LIST_FIXTURE: &str = include_str!("../../../tests/fixtures/staging_pass_list.json");
     const CHAIN_ID: u64 = 11_155_111;
 
     fn fixture() -> serde_json::Value {
@@ -2100,7 +2121,7 @@ mod tests {
             CHAIN_ID,
             program(),
         )
-        .for_votes();
+        .for_kind(ProgramKind::AztecVotes);
         assert!(!votes
             .accepts_mock_documents(program(), &params(true))
             .unwrap());
@@ -2233,7 +2254,7 @@ mod tests {
         let mut service = test_service(1024);
         service.remote = Some(RemoteInputs::for_test(
             Chain::with(vec![root]),
-            StagingPasses::new(verifier, 16, CHAIN_ID, program()).for_votes(),
+            StagingPasses::new(verifier, 16, CHAIN_ID, program()).for_kind(ProgramKind::AztecVotes),
         ));
         service
     }
@@ -2271,6 +2292,80 @@ mod tests {
             ),
             MALFORMED
         );
+    }
+
+    /// The pass a member of a voter list makes for the same request, signed as typed data by its wallet.
+    fn list_request() -> RemoteInputRequest {
+        let fixture: serde_json::Value = serde_json::from_str(LIST_FIXTURE).unwrap();
+        RemoteInputRequest {
+            staging_pass: serde_json::from_value(fixture["staging_pass"].clone()).unwrap(),
+            ..request()
+        }
+    }
+
+    /// A server of `PROGRAM_KIND=aztec-list` whose chain has the list root of `list_request`.
+    fn list_service(verifier: Arc<dyn PassVerifier>) -> AvailabilityService {
+        let root = U256::from_str_radix(
+            list_request().staging_pass.public_inputs[0].trim_start_matches("0x"),
+            16,
+        )
+        .unwrap();
+        let mut service = test_service(1024);
+        service.remote = Some(RemoteInputs::for_test(
+            Chain::with(vec![root]),
+            StagingPasses::new(verifier, 16, CHAIN_ID, program()).for_kind(ProgramKind::AztecList),
+        ));
+        service
+    }
+
+    #[tokio::test]
+    async fn a_voter_list_takes_the_typed_data_pass_and_other_rounds_do_not() {
+        let list = list_service(Arc::new(Verdict(true, AtomicUsize::new(0))));
+        assert_eq!(
+            refused(
+                list.admit_staging_pass(e3_id(), &request(), keccak256(&request().ciphertext))
+                    .await
+            ),
+            NOT_FOR_REQUEST
+        );
+        list.admit_staging_pass(
+            e3_id(),
+            &list_request(),
+            keccak256(&list_request().ciphertext),
+        )
+        .await
+        .unwrap();
+        // One root says nothing about how many addresses the list holds, so it bounds nothing.
+        let passes = &list.remote.as_ref().unwrap().passes;
+        assert_eq!(passes.census_count(e3_id()), Some(1));
+        assert_eq!(passes.census_size(e3_id()), None);
+
+        let (_, passport) = accepting();
+        assert_eq!(
+            refused(
+                passport
+                    .admit_staging_pass(
+                        e3_id(),
+                        &list_request(),
+                        keccak256(&list_request().ciphertext)
+                    )
+                    .await
+            ),
+            NOT_FOR_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the bb 6.0.0 binary"]
+    async fn the_sdks_list_pass_is_admitted_with_the_real_verifier() {
+        list_service(Arc::new(real_verifier()))
+            .admit_staging_pass(
+                e3_id(),
+                &list_request(),
+                keccak256(&list_request().ciphertext),
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -27,7 +27,7 @@ const newestSource = (dir) =>
 // 1. The artifacts are compiled from the sources as they are now, and the build is made from those artifacts.
 const sources = newestSource(contracts)
 const entries = ['index', 'passport']
-for (const artifact of ['crisp_aztec-CrispAztec', 'crisp_aztec_votes-CrispAztecVotes']) {
+for (const artifact of ['crisp_aztec-CrispAztec', 'crisp_aztec_votes-CrispAztecVotes', 'crisp_aztec_list-CrispAztecList']) {
   const compiled = modified(join(contracts, 'target', `${artifact}.json`))
   if (compiled < sources) {
     throw new Error(`${artifact}.json is older than the contract sources. Run \`aztec compile\` in extensions/aztec/contracts.`)

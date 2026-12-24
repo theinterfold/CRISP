@@ -12,7 +12,8 @@
 
 use alloy::{
     primitives::{keccak256, Address, B256, U256},
-    sol_types::SolValue,
+    sol,
+    sol_types::{eip712_domain, SolStruct, SolValue},
 };
 use eyre::{ensure, Result};
 
@@ -55,6 +56,41 @@ pub fn staging_request_digest(
         )
             .abi_encode_params(),
     )
+}
+
+sol! {
+    /// What a wallet signs for a staging pass of a voter-list round.
+    struct StagingRequest {
+        uint256 e3Id;
+        bytes32 ciphertextCommitment;
+        address slot;
+        uint256 parentIndexPlusOne;
+    }
+}
+
+/// The digest of the same request for a slot that is a wallet: EIP-712 `StagingRequest` in the
+/// program's domain (`CRISP`, version 1, as its ballots), because a wallet refuses to sign a raw digest.
+pub fn wallet_staging_request_digest(
+    chain_id: u64,
+    program: Address,
+    e3_id: U256,
+    ciphertext_commitment: B256,
+    slot: Address,
+    parent_index_plus_one: u64,
+) -> B256 {
+    let domain = eip712_domain! {
+        name: "CRISP",
+        version: "1",
+        chain_id: chain_id,
+        verifying_contract: program,
+    };
+    StagingRequest {
+        e3Id: e3_id,
+        ciphertextCommitment: ciphertext_commitment,
+        slot,
+        parentIndexPlusOne: U256::from(parent_index_plus_one),
+    }
+    .eip712_signing_hash(&domain)
 }
 
 /// The public inputs of a pass.
@@ -147,6 +183,27 @@ mod tests {
         assert_eq!(
             digest,
             b256!("0xca0aaea375f27d277735c8c4aa967c4d37bb594235dc9af4c7f055700fc54acf")
+        );
+    }
+
+    /// The digest `server/tests/fixtures/staging_pass_list.json` was signed over with `signTypedData`.
+    #[test]
+    fn a_wallet_signs_the_typed_data_of_the_same_request() {
+        let digest = wallet_staging_request_digest(
+            11_155_111,
+            address!("0x25Df8D3C04D67efb6198E215963d19a8d119ADFF"),
+            U256::from_str_radix(
+                "dfa59d66c173a00643ebe80e172af5a8cf244b30000000000000000000000007",
+                16,
+            )
+            .unwrap(),
+            b256!("0x0000000000000000000000000000000000000000000000000000000000001234"),
+            address!("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"),
+            3,
+        );
+        assert_eq!(
+            digest,
+            b256!("0x0a42911ddbc65d7d81d9d30a0f35d912ecbfa7765649aacb87500453ed37f81a")
         );
     }
 

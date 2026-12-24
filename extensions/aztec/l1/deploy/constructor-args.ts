@@ -70,14 +70,14 @@ export interface ProgramSettings {
   rollupVersion: bigint
 }
 
-/** `CRISPAztecProgram` adds the mock-document switch and the pinned parameter hash. */
-export interface PassportSettings {
-  allowMockDocuments: boolean
+/** What `CRISPAztecListProgram` adds, the pinned parameter hash, and `CRISPAztecProgram`, which also takes the mock-document switch. */
+export interface PinnedSettings {
+  allowMockDocuments?: boolean
   expectedParamsHash: string
 }
 
-/** The positional constructor arguments of `CRISPAztecVotesProgram`, or of `CRISPAztecProgram` when `passport` is given. */
-export function programArgs(s: ProgramSettings, passport?: PassportSettings): unknown[] {
+/** The positional constructor arguments of `CRISPAztecVotesProgram`, or of a program that pins its parameter set when `pinned` is given. */
+export function programArgs(s: ProgramSettings, pinned?: PinnedSettings): unknown[] {
   return [
     s.initialOwner,
     s.openVmVerifier,
@@ -88,6 +88,7 @@ export function programArgs(s: ProgramSettings, passport?: PassportSettings): un
     s.outputPipelineBudget,
     [s.availReceiptVerifier, s.availImageId, s.availBridge, s.vectorx],
     [s.inbox, s.outbox, s.rollupVersion],
-    ...(passport ? [passport.allowMockDocuments, passport.expectedParamsHash] : []),
+    ...(pinned?.allowMockDocuments === undefined ? [] : [pinned.allowMockDocuments]),
+    ...(pinned ? [pinned.expectedParamsHash] : []),
   ]
 }

@@ -10,7 +10,7 @@ import { poseidon2 } from 'poseidon-lite'
 import { getAddress, numberToHex, type Address } from 'viem'
 import { describe, expect, it } from 'vitest'
 
-import { censusFromLogs } from '../src/census'
+import { censusFromList, censusFromLogs } from '../src/census'
 import type { MemberRegistered } from '../src/logs'
 
 const CREDITS = 100n
@@ -60,5 +60,21 @@ describe('census from logs', () => {
     const logs = logsFor(slots)
     expect(() => censusFromLogs([logs[0], logs[2]])).toThrow(/missing/)
     expect(() => censusFromLogs([logs[0], { ...logs[1], censusRoot: 1n }])).toThrow(/differs/)
+  })
+})
+
+describe('census from a voter list', () => {
+  it('gives every address one credit, in the order of the list', () => {
+    const census = censusFromList(slots)
+    expect(census.leaves).toEqual(slots.map((slot) => hashLeaf(slot, 1n)))
+    expect(census.root).toBe(generateMerkleTree(census.leaves).root)
+    expect(censusFromList([...slots].reverse()).root).not.toBe(census.root)
+    // How an address is written does not change the root.
+    expect(censusFromList(slots.map((slot) => slot.toLowerCase() as Address)).root).toBe(census.root)
+  })
+
+  it('refuses an empty list and an address that is on it twice', () => {
+    expect(() => censusFromList([])).toThrow(/at least one/)
+    expect(() => censusFromList([slots[0], slots[1], slots[0].toLowerCase() as Address])).toThrow(/twice/)
   })
 })

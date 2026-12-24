@@ -4,8 +4,9 @@
 // without even the implied warranty of MERCHANTABILITY
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
-import { generateMerkleTree } from '@crisp-e3/sdk'
+import { generateMerkleTree, hashLeaf } from '@crisp-e3/sdk'
 import type { LeanIMT } from '@zk-kit/lean-imt'
+import type { Address } from 'viem'
 
 import type { MemberRegistered, StagingKeyBound } from './logs'
 
@@ -30,6 +31,22 @@ export const censusFromLogs = (logs: readonly MemberRegistered[]): Census =>
     'Census',
     logs.map((log) => ({ index: log.censusIndex, leaf: log.censusLeaf, root: log.censusRoot })),
   )
+
+/** Credits of every address on a voter list (`CRISPAztecListProgram`): one vote each. */
+export const LIST_CREDITS = 1n
+
+/**
+ * The census of a voter list (`CRISPAztecListProgram`): its root is what the round is requested with. The tree depends on the
+ * order, so publish the list in the order it was built in. Before voting in a round, compare the root with the round's own.
+ */
+export const censusFromList = (voters: readonly Address[]): Census => {
+  if (voters.length === 0) throw new Error('A voter list needs at least one address')
+  if (new Set(voters.map((voter) => voter.toLowerCase())).size !== voters.length) throw new Error('A voter list names an address twice')
+  const leaves = voters.map((voter) => hashLeaf(voter, LIST_CREDITS))
+  const tree = generateMerkleTree(leaves)
+
+  return { leaves, root: tree.root, tree }
+}
 
 /**
  * Rebuild a round's staging tree (`crisp_aztec_votes`) from its STAGING_KEY_BOUND logs. The tree is the census tree's kind: the

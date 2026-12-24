@@ -8,11 +8,11 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { arch, homedir, platform } from 'node:os'
 import { join } from 'node:path'
 
-import { connectAztec, getBaseVerificationKeys, domainSeparator } from '@crisp-e3/aztec'
+import { connectAztec, deployCrispAztecList, getBaseVerificationKeys, domainSeparator } from '@crisp-e3/aztec'
 import { deployCrispAztec } from '@crisp-e3/aztec/passport'
 import { destroyBBApi, setCircuits } from '@crisp-e3/sdk'
 import { loadCircuits } from '@crisp-e3/sdk/insecure-64'
-import { getAddress, type Address } from 'viem'
+import { encodeAbiParameters, getAddress, keccak256, toHex, type Address, type Hex } from 'viem'
 
 import {
   AZTEC_NODE_URL,
@@ -21,6 +21,7 @@ import {
   L1_CHAIN_ID,
   L1_RPC_URL,
   L1_WS_URL,
+  LIST,
   MNEMONIC,
   REPO,
   SERVER_URL,
@@ -83,6 +84,33 @@ const rpc = async <T>(method: string, params: unknown[] = []): Promise<T> => {
   if (body.error) throw new Error(`${method}: ${body.error.message}`)
 
   return body.result as T
+}
+
+/** The image id `l1/deploy/deploy.ts` gives the stand-in availability verifier of a local network. */
+const LOCAL_AVAIL_IMAGE_ID = toHex('CRISP_AVAIL_COVER_LOCAL', { size: 32 }).slice(2)
+
+/**
+ * A program holds a round's output until a cover proves that every input is on Avail. There is no Avail here, so the harness takes the
+ * check out of the deployed program: without an image id the server does not look for a cover, and the program asks for none when a
+ * round has no inputs (`forgetInputCount`).
+ */
+const dropAvailabilityCover = async (program: Address): Promise<void> => {
+  const code = await rpc<string>('eth_getCode', [program, 'latest'])
+  if (!code.includes(LOCAL_AVAIL_IMAGE_ID)) throw new Error(`${program} does not carry the local availability image id`)
+  await rpc('anvil_setCode', [program, code.replaceAll(LOCAL_AVAIL_IMAGE_ID, '0'.repeat(64))])
+}
+
+/** Zeroes `numInputs` of a round whose root is in. The server took the count from the `InputRootSubmitted` event. */
+export const forgetInputCount = async (program: Address, e3Id: bigint, paramsHash: Hex): Promise<void> => {
+  // `Round` is six words, `paramsHash` the first and `numInputs` the last, in a mapping whose slot depends on the inherited contracts.
+  for (let mapping = 0n; mapping < 32n; mapping++) {
+    const slot = BigInt(keccak256(encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [e3Id, mapping])))
+    if ((await rpc<Hex>('eth_getStorageAt', [program, toHex(slot, { size: 32 }), 'latest'])) !== paramsHash) continue
+    await rpc('anvil_setStorageAt', [program, toHex(slot + 5n, { size: 32 }), toHex(0, { size: 32 })])
+
+    return
+  }
+  throw new Error(`Round ${e3Id} is not in the storage of ${program}`)
 }
 
 // -------------------------------------------------------------------------------------------------------------
@@ -208,24 +236,30 @@ const deployL1Program = (l2Address?: string): DeployedRecord => {
     env: {
       MNEMONIC,
       AZTEC_NODE_URL,
+      CRISP_AZTEC_KIND: LIST ? 'list' : 'zkpassport',
       REDEPLOY: l2Address ? 'false' : 'true',
       ...(l2Address ? { CRISP_AZTEC_L2_ADDRESS: l2Address } : {}),
     },
     logName: 'deploy-l1-program',
   })
 
-  return readRecords(paths.l1Deployments).CRISPAztecProgram
+  return readRecords(paths.l1Deployments)[LIST ? 'CRISPAztecListProgram' : 'CRISPAztecProgram']
 }
 
-/** Seed the ZKPassport registry (a no-op after the first run: the clock was warped 24 hours then) and deploy `crisp_aztec`. */
-const deployAztecSide = async (program: Address, interfold: Address): Promise<{ contract: string; baseVkHashes: Deployment['baseVkHashes']; rollupVersion: number }> => {
-  log('seeding the ZKPassport registry (idempotent; warps the local network clock 24h the first time)')
-  const registryContext = await connectRegistryContext(AZTEC_NODE_URL)
-  try {
-    const seeded = await seedLocalRegistry(registryContext)
-    log(`registry ${LOCAL_NETWORK_REGISTRY_ADDRESS}: ${seeded.transactions.length} seeding tx(s)`)
-  } finally {
-    await registryContext.stop()
+/** Deploy `crisp_aztec_list`, or seed the ZKPassport registry (a no-op after the first run: the clock was warped 24 hours then) and deploy `crisp_aztec`. */
+const deployAztecSide = async (
+  program: Address,
+  interfold: Address,
+): Promise<{ contract: string; baseVkHashes: Deployment['baseVkHashes']; rollupVersion: number }> => {
+  if (!LIST) {
+    log('seeding the ZKPassport registry (idempotent; warps the local network clock 24h the first time)')
+    const registryContext = await connectRegistryContext(AZTEC_NODE_URL)
+    try {
+      const seeded = await seedLocalRegistry(registryContext)
+      log(`registry ${LOCAL_NETWORK_REGISTRY_ADDRESS}: ${seeded.transactions.length} seeding tx(s)`)
+    } finally {
+      await registryContext.stop()
+    }
   }
 
   // The contract pins the verification keys of the two base circuits of the preset the round runs with.
@@ -234,19 +268,24 @@ const deployAztecSide = async (program: Address, interfold: Address): Promise<{ 
   destroyBBApi()
   const session = await connectAztec(AZTEC_NODE_URL)
   try {
-    const contract = await deployCrispAztec(session, {
+    const shared = {
       l1Program: program,
       interfold,
       domainSeparator: domainSeparator(L1_CHAIN_ID, program),
       availabilitySignerPublicKey: accounts.server.account.publicKey,
       encryptionVkHash: BigInt(keys.encryption.vkHash),
       crispVkHash: BigInt(keys.crisp.vkHash),
-      zkpassportDomainHash: domainHash(ZKPASSPORT_DOMAIN),
-      zkpassportCircuitVersion: circuitsVersionField(CIRCUITS_VERSION),
-      zkpassportValiditySeconds: ZKPASSPORT_VALIDITY_SECONDS,
-      zkpassportRegistry: LOCAL_NETWORK_REGISTRY_ADDRESS,
-      allowMockDocuments: true,
-    })
+    }
+    const contract = LIST
+      ? await deployCrispAztecList(session, shared)
+      : await deployCrispAztec(session, {
+          ...shared,
+          zkpassportDomainHash: domainHash(ZKPASSPORT_DOMAIN),
+          zkpassportCircuitVersion: circuitsVersionField(CIRCUITS_VERSION),
+          zkpassportValiditySeconds: ZKPASSPORT_VALIDITY_SECONDS,
+          zkpassportRegistry: LOCAL_NETWORK_REGISTRY_ADDRESS,
+          allowMockDocuments: true,
+        })
     const baseVkHashes = { encryption: keys.encryption.vkHash, crisp: keys.crisp.vkHash }
     return { contract: contract.address.toString(), baseVkHashes, rollupVersion: session.rollupVersion }
   } finally {
@@ -317,7 +356,7 @@ const serverEnv = (d: Deployment): Record<string, string> => ({
   E3_COMPUTE_PROVIDER_PARALLEL: 'false',
   E3_COMPUTE_PROVIDER_BATCH_SIZE: '4',
   RELAY_MIN_BALANCE_ETH: '0',
-  PROGRAM_KIND: 'aztec',
+  PROGRAM_KIND: LIST ? 'aztec-list' : 'aztec',
   AZTEC_NODE_URL,
   AZTEC_CONTRACT_ADDRESS: d.aztecContract,
   AZTEC_ATTESTATION_TTL_SECONDS: '3600',
@@ -346,6 +385,7 @@ export const up = async (): Promise<Deployment> => {
   const l1Program = deployL1Program()
   const { contract, baseVkHashes, rollupVersion } = await deployAztecSide(getAddress(l1Program.address), records.Interfold.address)
   deployL1Program(contract)
+  await dropAvailabilityCover(getAddress(l1Program.address))
 
   const info = await fetch(AZTEC_NODE_URL, {
     method: 'POST',
@@ -438,6 +478,7 @@ export const up = async (): Promise<Deployment> => {
       KEEPER_L1_PRIVATE_KEY: accounts.keeper.privateKey,
       CRISP_AZTEC_PROGRAM: deployment.program,
       CRISP_AZTEC_CONTRACT: deployment.aztecContract,
+      CRISP_AZTEC_KIND: LIST ? 'list' : 'zkpassport',
       KEEPER_START_BLOCK: String(deployment.programBlock),
       KEEPER_POLL_INTERVAL_MS: env('CRISP_E2E_KEEPER_POLL_MS', '5000'),
     },

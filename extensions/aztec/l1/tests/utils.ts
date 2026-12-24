@@ -128,7 +128,7 @@ export async function deployFixture(
     allowMockDocuments?: boolean
     setL2Program?: boolean
     bind?: boolean
-    contract?: 'CRISPAztecProgram' | 'CRISPAztecVotesProgram'
+    contract?: 'CRISPAztecProgram' | 'CRISPAztecVotesProgram' | 'CRISPAztecListProgram'
   } = {},
 ): Promise<Fixture> {
   const {
@@ -172,10 +172,15 @@ export async function deployFixture(
     outbox: await outbox.getAddress(),
     rollupVersion: ROLLUP_VERSION,
   }
-  // The ZKPassport program also pins the parameter set Interfold passes and gates mock documents.
+  // All but the votes program pin the parameter set Interfold passes; the ZKPassport program also gates mock documents.
   const program = await ethers.deployContract(
     contract,
-    programArgs(settings, contract === 'CRISPAztecProgram' ? { allowMockDocuments, expectedParamsHash: MOCK_PARAMS_HASH } : undefined),
+    programArgs(
+      settings,
+      contract === 'CRISPAztecVotesProgram'
+        ? undefined
+        : { allowMockDocuments: contract === 'CRISPAztecProgram' ? allowMockDocuments : undefined, expectedParamsHash: MOCK_PARAMS_HASH },
+    ),
   )
 
   await (await interfold.registerE3Program(await program.getAddress())).wait()

@@ -19,7 +19,7 @@ await crisp.cast(cast)
 
 The package has two entries:
 
-- `@crisp-e3/aztec` has the shared code and the client of token-weighted rounds (`CrispAztecVotes`). It does not load ZKPassport.
+- `@crisp-e3/aztec` has the shared code and the clients of token-weighted (`CrispAztecVotes`) and voter-list rounds (`CrispAztecList`). It does not load ZKPassport.
 - `@crisp-e3/aztec/passport` has the client of ZKPassport rounds: `CrispAztec`, `deployCrispAztec`, `nationalityCommitment` and the
   proof capsule helpers. It is the only entry that loads `@zkpassport/*`.
 
@@ -31,7 +31,7 @@ pnpm -C extensions/aztec/sdk build test
 ```
 
 `@crisp-e3/sdk` resolves through its `dist`, so build it first. `src/bindings/CrispAztec.ts` is generated from the compiled
-contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` (and `src/bindings/CrispAztecVotes.ts` with `pnpm codegen:votes`) whenever the contract's ABI changes.
+contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` (and `src/bindings/CrispAztecVotes.ts` with `pnpm codegen:votes`, `src/bindings/CrispAztecList.ts` with `pnpm codegen:list`) whenever the contract's ABI changes.
 `tests/messages.test.ts` and `tests/l1Abi.test.ts` compare against the L1 package's message vectors and ABI; run
 `pnpm -C extensions/aztec/l1 export:abi` after changing the program.
 
@@ -121,6 +121,20 @@ contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` 
 - **`buildCast` authenticates the committee key first.** `committeeKeyCommitment` (`CrispAztec.getCommitteeKey(e3Id)`, itself the
   commitment L1 announced) is compared with the commitment the ballot was proven under before the ciphertext is staged with the
   server; a server serving another key gets nothing.
+
+## Voter-list rounds (`CRISPAztecListProgram`)
+
+```ts
+import { CrispAztecList, buildCast, censusFromList, LIST_CREDITS } from '@crisp-e3/aztec'
+
+const list = await CrispAztecList.connect(session, contractAddress)
+const census = censusFromList(addresses) // the published list, in its order
+if (census.root !== (await list.getCensusRoot(e3Id))) throw new Error('not the list of this round')
+```
+
+Then `buildCast` as for any round, with `credits: LIST_CREDITS`, the wallet's address as `slot`, and the wallet's `signTypedData` twice: as
+`ballot.sign` and in `staging: { signer: { signTypedData }, maxRequests, counter }`. A mask leaves `ballot` out and names another listed
+address as `slot`; the wallet still signs its staging pass. The server can tell which address signed a pass (`../README.md`).
 
 ## Votes rounds (token-weighted, `CRISPAztecVotesProgram`)
 

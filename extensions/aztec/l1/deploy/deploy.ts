@@ -117,7 +117,7 @@ async function availabilityInputs(ethers: any, chain: string, mainnet: boolean, 
 }
 
 /**
- * Deploys `CRISPAztecProgram` (or, with `CRISP_AZTEC_KIND=votes`, `CRISPAztecVotesProgram`) next to an existing Interfold + CRISP stack and registers it with Interfold.
+ * Deploys `CRISPAztecProgram` (or the program `CRISP_AZTEC_KIND` names) next to an existing Interfold + CRISP stack and registers it with Interfold.
  *
  * Environment (all optional unless stated; `mainnet` is stricter, see below):
  * - `OPENVM_RECEIPT_VERIFIER`, `DATA_AVAILABILITY_VERIFIER`, `INTERFOLD_ADDRESS`: override the CRISP deploy record.
@@ -135,11 +135,12 @@ async function availabilityInputs(ethers: any, chain: string, mainnet: boolean, 
  *   localhost round with inputs needs a proof tail that its server does not produce yet.
  * - `CRISP_ALLOW_MOCK_DOCUMENTS` (`zkpassport` only): whether rounds may accept ZKPassport mock documents. Default: true on
  *   localhost and Sepolia. The contract refuses true on mainnet.
- * - `CRISP_E3_PARAM_SET` (`zkpassport` only): the Interfold param set the program serves (default 4, insecure-64; secure-8192
+ * - `CRISP_E3_PARAM_SET` (not `votes`): the Interfold param set the program serves (default 4, insecure-64; secure-8192
  *   is 3). The program pins `keccak256` of what Interfold's `paramSetRegistry` holds for it, and `validate` refuses any other
  *   set. `CRISP_E3_PARAMS_HASH` pins that hash directly instead.
- * - `CRISP_AZTEC_KIND`: `zkpassport` (default, `CRISPAztecProgram`) or `votes` (`CRISPAztecVotesProgram`, token-weighted).
- * - `CRISP_AZTEC_L2_ADDRESS`: Aztec address of the deployed `crisp_aztec` (or `crisp_aztec_votes`) contract; set once on the program.
+ * - `CRISP_AZTEC_KIND`: `zkpassport` (default, `CRISPAztecProgram`) `votes` (`CRISPAztecVotesProgram`, token-weighted) or
+ *   `list` (`CRISPAztecListProgram`, a fixed voter list).
+ * - `CRISP_AZTEC_L2_ADDRESS`: Aztec address of the deployed `crisp_aztec` (`crisp_aztec_votes`, `crisp_aztec_list`) contract; set once on the program.
  * - `CRISP_INITIAL_OWNER`: owner of the program (default: deployer). Required on Sepolia when governance owns Interfold.
  * - `CRISP_RENOUNCE_OWNERSHIP`: `true` renounces ownership once Interfold is bound and the L2 program is set, after which
  *   nobody can change either (default: false; on mainnet use `pnpm wire:renounce`).
@@ -150,7 +151,7 @@ async function availabilityInputs(ethers: any, chain: string, mainnet: boolean, 
  * equal `imageId()` of that verifier, which pins the compute guest), `DATA_AVAILABILITY_VERIFIER`, `AZTEC_INBOX`, `AZTEC_OUTBOX`,
  * `AZTEC_ROLLUP_VERSION`, `CRISP_E3_PARAM_SET`, `MIN_VOTING_DURATION`, `CRISP_REMOTE_FINALITY_WINDOW`,
  * `CRISP_OUTPUT_PIPELINE_BUDGET` (all three non-zero) and `CRISP_INITIAL_OWNER`. Mock documents are always off. It refuses
- * `CRISP_AZTEC_KIND=votes` (the token-weighted program is not deployed on mainnet) and checks the inputs against live state before
+ * every other `CRISP_AZTEC_KIND` (those programs are not deployed on mainnet) and checks the inputs against live state before
  * sending anything (`crossCheckMainnet`): the Interfold and its owner, the Inbox, Outbox and rollup version against the Aztec registry's
  * canonical rollup, the receipt verifier's inner Halo2 verifier against the live `CRISPProgram`'s, the data-availability verifier against
  * the reviewed pin, and that the live `CRISPProgram` is still bound and registered. The image id is checked against the receipt
@@ -242,8 +243,14 @@ export async function deploy(): Promise<void> {
   }
 
   const kind = process.env.CRISP_AZTEC_KIND ?? 'zkpassport'
-  if (kind !== 'zkpassport' && kind !== 'votes') throw new Error(`CRISP_AZTEC_KIND must be zkpassport or votes, got ${kind}`)
-  if (mainnet && kind === 'votes') throw new Error('CRISPAztecVotesProgram is not deployed on mainnet (CRISP_AZTEC_KIND=votes)')
+  const programs: Record<string, string> = {
+    zkpassport: 'CRISPAztecProgram',
+    votes: 'CRISPAztecVotesProgram',
+    list: 'CRISPAztecListProgram',
+  }
+  const contractName = programs[kind]
+  if (!contractName) throw new Error(`CRISP_AZTEC_KIND must be zkpassport, votes or list, got ${kind}`)
+  if (mainnet && kind !== 'zkpassport') throw new Error(`${contractName} is not deployed on mainnet (CRISP_AZTEC_KIND=${kind})`)
   if (mainnet) {
     const { passed, info } = await crossCheckMainnet(
       ethers.provider,
@@ -260,12 +267,11 @@ export async function deploy(): Promise<void> {
     )
     console.log(`Mainnet cross-checks passed:\n  ${passed.join('\n  ')}\nFor reference:\n  ${info.join('\n  ')}`)
   }
-  const contractName = kind === 'votes' ? 'CRISPAztecVotesProgram' : 'CRISPAztecProgram'
 
   const interfold = new ethers.Contract(interfoldAddress, interfoldAbi, deployer)
   const allowMockDocuments = mainnet ? false : process.env.CRISP_ALLOW_MOCK_DOCUMENTS !== 'false'
   let expectedParamsHash: string | undefined
-  if (kind === 'zkpassport') {
+  if (kind !== 'votes') {
     const paramSet = process.env.CRISP_E3_PARAM_SET ? Number(process.env.CRISP_E3_PARAM_SET) : mainnet ? undefined : INSECURE_64_PARAM_SET
     if (mainnet && paramSet !== SECURE_8192_PARAM_SET) {
       throw new Error(`CRISP_E3_PARAM_SET must be ${SECURE_8192_PARAM_SET} (secure-8192) on mainnet, got ${paramSet}`)
@@ -448,7 +454,7 @@ export async function deploy(): Promise<void> {
       Aztec Outbox: ${bridge.outbox}
       Rollup version: ${bridge.rollupVersion}
       Timing: min voting ${minVotingDuration}s, finality ${remoteFinalityWindow}s, output budget ${outputPipelineBudget}s
-      ${kind === 'zkpassport' ? `Mock documents: ${allowMockDocuments}; pinned params hash: ${expectedParamsHash}` : ''}
+      ${kind === 'zkpassport' ? `Mock documents: ${allowMockDocuments}; ` : ''}${expectedParamsHash ? `pinned params hash: ${expectedParamsHash}` : ''}
       L2 program: ${await program.l2Program()}
       CRISP_AZTEC_L1_PROGRAM=${programAddress}
   `)

@@ -9,6 +9,7 @@
 
 use super::staging_pass::{BbVerifier, RoundWindow, StagingLimits, StagingPasses};
 use super::*;
+use crate::config::ProgramKind;
 use crate::server::models::StagingPassSubmission;
 use crate::server::repo::CRISP_KEY_PREFIX;
 use crisp_aztec_ingest::{AztecInputSource, AztecNode};
@@ -104,11 +105,11 @@ impl RemoteInputs {
                 .map_err(|error| anyhow::anyhow!("the Interfold address is invalid: {error}"))?,
             config.aztec_start_block,
         );
-        // A votes round proves membership of a bound staging key, not of the census.
-        let source = if config.is_aztec_votes() {
-            source.with_staging_roots()
-        } else {
-            source
+        let source = match config.program_kind {
+            // A votes round proves membership of a bound staging key, not of the census.
+            ProgramKind::AztecVotes => source.with_staging_roots(),
+            ProgramKind::AztecList => source.with_list_root(),
+            ProgramKind::Aztec | ProgramKind::Crisp => source,
         };
         // The proven clock is only read for the release of expired staged bytes.
         let source = if config.staging_release_expired {
@@ -143,11 +144,7 @@ impl RemoteInputs {
             attester: AvailabilityAttester::new(signer, config.chain_id, program),
             source: Arc::new(source),
             ttl_seconds: config.aztec_attestation_ttl_seconds,
-            passes: Arc::new(if config.is_aztec_votes() {
-                passes.for_votes()
-            } else {
-                passes
-            }),
+            passes: Arc::new(passes.for_kind(config.program_kind)),
             // At least one object, or a round could stage nothing.
             round_max_bytes: (u128::from(config.data_availability_max_pending_bytes)
                 * u128::from(config.staging_round_share_percent)

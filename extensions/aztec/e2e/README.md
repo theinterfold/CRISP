@@ -16,6 +16,11 @@ pnpm test:e2e:aztec:round     # a round against a running stack (repeatable: eac
 pnpm test:e2e:aztec:down      # stop everything and restore the repo files the deploy scripts rewrite
 ```
 
+With `CRISP_E2E_KIND=list` the round is a voter-list one (`CRISPAztecListProgram`, `CrispAztecList`, `PROGRAM_KIND=aztec-list`): nobody
+registers, the four voters are the addresses on the list, the expected tally is `[2, 2]`, and two more ballots must be refused, both from an
+address that is not on the list: one by the CRISP server, and one by Aztec although it carries a valid attestation. Set it for every
+command of a run.
+
 Logs of every service and deploy step are in `extensions/aztec/e2e/.work/logs/`, the state (addresses, pids) in `.work/state.json`,
 and the result of the round (tally, every transaction hash) in `.work/report.json`. The ZKPassport mock-proof tooling is in
 [`zkpassport/`](zkpassport/README.md).
@@ -67,6 +72,10 @@ winner thank yellow` (override with `CRISP_E2E_MNEMONIC`), funded through `anvil
   voters' base proofs, the ZKPassport proofs, the Aztec contract and the outbox witness are real.
 - **An idle local network builds no blocks**, so L1→L2 messages are never included. While a round runs, the harness asks the node's
   debug API for an empty block every 8s (`warpL2TimeAtLeastBy(1)`, `CRISP_E2E_PUMP_MS`).
+- **No availability cover.** The programs refuse an output until a cover proves that every input is on Avail, and a local network has no
+  Avail. The harness clears the availability image id in the deployed program, so the server does not look for a cover, and zeroes the
+  round's input count once its root is in, so the program does not ask for one (`dropAvailabilityCover`, `forgetInputCount` in
+  `src/stack.ts`). The cover has its own check, `scripts/cover-real-crypto.sh`.
 - **The clock is warped**: 24h once by the ZKPassport registry seeding, then to `inputStart` and to `inputEnd`. Chain time runs
   ahead of wall-clock time.
 - **Repo files are snapshotted and restored.** The deploy scripts rewrite `interfold.config.yaml`,

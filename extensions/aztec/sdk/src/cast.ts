@@ -10,7 +10,7 @@ import { bytesToHex, hexToBytes, keccak256, recoverAddress, type Address, type H
 import { availabilityDigest, ballotDigest, ballotTypedData, inputId, type TypedDataSigner } from './ballot'
 import type { Census } from './census'
 import { stageInput, type InputAttestation } from './server'
-import { buildStagingPass, type DigestSigner, type StagingPass } from './staging-pass'
+import { buildStagingPass, type DigestSigner, type StagingPass, type WalletStagingSigner } from './staging-pass'
 import type { ParentCommitment, SlotState } from './head'
 import { buildVotesStagingPass, stageWithNextPass } from './votes-staging'
 
@@ -47,11 +47,12 @@ export type BuildCastInputs = {
   /**
    * The staging pass of this request, made by the voter's OWN slot for a vote and a mask alike, so the server cannot tell them
    * apart (for a mask `slot` is the masked slot and this is the masker's). ZKPassport rounds sign the request digest with the
-   * slot key (`staging-pass.ts`); votes rounds prove the slot's bound staging secret (`votes-staging.ts`).
+   * slot key (`staging-pass.ts`); votes rounds prove the slot's bound staging secret (`votes-staging.ts`). In a voter-list round
+   * the slot key is a wallet's: the server can tell them apart there (`WalletStagingSigner`).
    */
   staging:
     | {
-        signer: DigestSigner
+        signer: DigestSigner | WalletStagingSigner
         /** The server's `staging_max_requests`. */
         maxRequests: number
         /** The first pass counter to try; a pass the server already holds moves on to the next one (`stagingCounter`). */
@@ -200,13 +201,15 @@ export const buildCast = async (inputs: BuildCastInputs): Promise<CastArguments>
   const { staging, refreshStagingCensus } = inputs
   // What the staging pass proves membership of: the round's census, or its staging tree. A refusal for a superseded root replaces it.
   let passCensus = 'secret' in staging ? staging.stagingTree : census
+  // A pass refused for its counter is proved again for the same request: ask a wallet for that signature once.
+  const signer = 'secret' in staging ? undefined : typeof staging.signer === 'function' ? staging.signer : signedOnce(staging.signer)
   const { attestation, counter: stagingCounter } = await stageWithNextPass({
     counter: staging.counter,
     maxRequests: staging.maxRequests,
     prove: (counter) =>
       'secret' in staging
         ? buildVotesStagingPass({ ...staging, stagingTree: passCensus, counter, request })
-        : buildStagingPass({ ...staging, census: passCensus, credits: inputs.credits, request, counter }),
+        : buildStagingPass({ ...staging, signer: signer!, census: passCensus, credits: inputs.credits, request, counter }),
     stage,
     refresh: refreshStagingCensus && (async () => void (passCensus = await refreshStagingCensus())),
     onWait: inputs.onStagingWait,
@@ -248,6 +251,13 @@ export const buildCast = async (inputs: BuildCastInputs): Promise<CastArguments>
     attestation,
     stagingCounter,
   }
+}
+
+/** `signer`, for the one request it signs: later calls return the first signature. */
+const signedOnce = (signer: WalletStagingSigner): WalletStagingSigner => {
+  let signature: Promise<Hex> | undefined
+
+  return { signTypedData: (typedData) => (signature ??= signer.signTypedData(typedData)) }
 }
 
 const toBigints = (fields: string[]): bigint[] => fields.map((field) => BigInt(field))
