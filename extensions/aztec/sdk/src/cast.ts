@@ -211,7 +211,14 @@ export const buildCast = async (inputs: BuildCastInputs): Promise<CastArguments>
     prove: (counter) =>
       'secret' in staging
         ? buildVotesStagingPass({ ...staging, stagingTree: passCensus, counter, request })
-        : buildStagingPass({ ...staging, signer: signer!, census: passCensus, credits: staging.credits ?? inputs.credits, request, counter }),
+        : buildStagingPass({
+            ...staging,
+            signer: signer!,
+            census: passCensus,
+            credits: staging.credits ?? inputs.credits,
+            request,
+            counter,
+          }),
     stage,
     refresh: refreshStagingCensus && (async () => void (passCensus = await refreshStagingCensus())),
     onWait: inputs.onStagingWait,

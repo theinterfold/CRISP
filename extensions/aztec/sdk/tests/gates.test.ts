@@ -7,11 +7,23 @@
 import { hashTypedData, pad } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { AztecAddress } from '@aztec-labs/aztec.js/addresses'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { censusFromList } from '../src/census'
-import { decodeGatedParams, encodeGatedParams, gateCapsuleSlot, listGate, listGatePass, listGateTypedData, type Gate } from '../src/gates'
+import { decodeGatedParams, encodeGatedParams, type Gate } from '../src/gatedParams'
+import { gateCapsuleSlot, listGate, listGatePass, listGateTypedData } from '../src/gates'
 import { idGate, idGateRules, idRulesHash } from '../src/idGate'
+
+// The bindings read the compiled contracts, which a checkout does not have. The gates take only the names of their functions from them.
+const { artifactOf } = vi.hoisted(() => ({
+  artifactOf: (name: string, functions: string[]) => ({
+    artifact: { name, functions: functions.map((fn) => ({ name: fn, parameters: [] })) },
+  }),
+}))
+vi.mock('../src/bindings/CrispGateList', () => ({ CrispGateListContract: artifactOf('CrispGateList', ['check']) }))
+vi.mock('../src/bindings/CrispGateId', () => ({
+  CrispGateIdContract: artifactOf('CrispGateId', ['check', 'check_age', 'check_nationality', 'check_age_and_nationality']),
+}))
 
 const wallet = (key: number) => privateKeyToAccount(pad(`0x${key}`, { size: 32 }))
 const ADDRESS = pad('0xa1', { size: 32 })

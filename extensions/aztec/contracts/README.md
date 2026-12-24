@@ -373,8 +373,8 @@ It returns if `account` may register the voting key `slot` and fails otherwise. 
 5. **Decide what is public.** A nullifier over something guessable, such as an address, tells
    everyone who took part.
 
-A gate cannot see how anyone votes. The worst a bad one can do is let in people it should not, or
-nobody.
+A gate cannot see how anyone votes. A bad one can let in people it should not, or nobody, and it can
+publish what it is given: the voter's account and voting key, and what they brought to pass.
 
 To use it:
 

@@ -6,7 +6,7 @@
 
 import { parseAbi, type Address, type Hex, type PublicClient, type WalletClient } from 'viem'
 
-import { decodeGatedParams } from './gates'
+import { decodeGatedParams } from './gatedParams'
 import { type GatedRoundConfig, type ListRoundConfig, type RoundConfig, type VotesRoundConfig, roundContent, roundIdOf } from './messages'
 import { decodeCustomParams, type RoundRules } from './rules'
 

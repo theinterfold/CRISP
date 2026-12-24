@@ -7,7 +7,7 @@
 import { encodeAbiParameters, sha256, stringToBytes, type Address, type Hex } from 'viem'
 
 import { MESSAGE_KIND } from './constants'
-import type { Gate } from './gates'
+import type { Gate } from './gatedParams'
 
 const ROUND_ID_BITS = 96n
 
