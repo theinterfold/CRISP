@@ -328,6 +328,66 @@ The staging tree lets a voter prove membership (`staging_pass_votes`) without na
 so a tag derived from it would link a staging request to its sender. Only `hash_2([secret, round_id])` leaves the voter.
 Storage is merged into `Counts` and `SlotState` structs because the contract's storage type would otherwise exceed Noir's type-complexity limit.
 
+## CrispAztecGated: rounds with pluggable gates
+
+`CrispAztecGated` (`CRISPAztecGatedProgram` on L1) is `CrispAztec` without a built-in rule for who
+may vote: a round names 1 to 4 **gates**, contracts that decide it. A voter passes all of them in
+one private transaction (`register`), which registers a voting key made for the round; casting,
+masking and closing are as in `CrispAztec`. The gates are fixed by the L1 request and arrive in the
+round message, so nobody can swap one later. This repository has three:
+
+| Gate                 | Who passes                                                                                     | `config`               | What it shows in public                               |
+| -------------------- | ---------------------------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------- |
+| `crisp_gate_id`      | One person per identity document (ZKPassport) that meets the round's age and nationality rules | Hash of the rules      | Nothing about the person                              |
+| `crisp_gate_list`    | One wallet per address of a published list, by its signature                                   | Root of the voter tree | Which addresses registered, and with which voting key |
+| `crisp_gate_example` | One Aztec account                                                                              | The account            | Which account registered. To copy, not to use         |
+
+### Writing a gate
+
+A gate is any Aztec contract with a private function of this signature. Nothing in CRISP has to
+change or to know of it.
+
+```noir
+#[external("private")]
+fn check(round_id: Field, scope_hash: Field, account: AztecAddress, slot: Field, config: Field)
+```
+
+It returns if `account` may register the voting key `slot` and fails otherwise. Start from
+`crisp_gate_example`; the interface is documented in `crisp_aztec_lib/src/gate.nr`.
+
+1. **Use each credential once.** A voting key is free to make, so a gate that forgets this lets one
+   person vote many times. Push a nullifier over the credential, `round_id` and `msg_sender` (the
+   voting contract: two of them may use the same round id). Include `config` if a round may name the
+   gate twice with different settings. Nullify what is scarce (the document, the address), not
+   `account` or `slot`.
+2. **Bind the credential to this registration.** A proof or signature that does not cover `account`
+   can be copied by whoever sees it and used for another key. `account` is the sender of the
+   transaction; `scope_hash` belongs to this round alone.
+3. **Put the round's settings in `config`.** It is one field: hash them if there are more, and have
+   the voter hand the preimage in.
+4. **Take what the voter brings from capsules**, scoped to `account`. Treat it as untrusted:
+   constrain everything. `capsule_slot(config)` keeps two uses of one gate apart. (`aztec compile`
+   prints "bug: … separate subgraph" for the `capsules::load` of the two gates here. That heuristic
+   flags any oracle value whose link to the constraints it cannot follow; the values are
+   constrained, by the signature and Merkle checks and by the hash of the rules and the proof.)
+5. **Decide what is public.** A nullifier over something guessable, such as an address, tells
+   everyone who took part.
+
+A gate cannot see how anyone votes. The worst a bad one can do is let in people it should not, or
+nobody.
+
+To use it:
+
+- **In a round:** `gateSelector(artifact)` gives the selector; the round request takes
+  `{ contractAddress, selector, config, data }`. `data` is not checked by any contract: use it to
+  tell apps what `config` stands for, and have them compare.
+- **In a client:** implement `GatePass` of `@crisp-e3/aztec` (`../sdk/src/gates.ts`), the gate's
+  artifact and the capsules it reads, and give one to `CrispAztecGated.register` per gate, in the
+  round's order.
+- **With the CRISP server:** it stages ciphertexts only for rounds with at least one gate of
+  `STAGING_GATES` (`../README.md`), because a gate that lets anyone in makes its storage free to
+  fill. Add yours there if it limits the number of voters.
+
 ## Gas and gates
 
 A transaction may declare at most what the node reports in `txsLimits` (`node_getNodeInfo`): 6,540,000 L2 gas on the Aztec mainnet node (6.2.0, read 2026-12-17), and the `CrispFpc` policy caps a sponsored one at 6,500,000. Each circom Poseidon `hash_2` costs about 270,000 L2 gas, so an

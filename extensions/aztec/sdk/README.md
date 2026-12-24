@@ -19,7 +19,7 @@ await crisp.cast(cast)
 
 The package has two entries:
 
-- `@crisp-e3/aztec` has the shared code and the clients of token-weighted (`CrispAztecVotes`) and voter-list rounds (`CrispAztecList`). It does not load ZKPassport.
+- `@crisp-e3/aztec` has the shared code and the clients of token-weighted (`CrispAztecVotes`), voter-list (`CrispAztecList`) and gated rounds (`CrispAztecGated`). It does not load ZKPassport.
 - `@crisp-e3/aztec/passport` has the client of ZKPassport rounds: `CrispAztec`, `deployCrispAztec`, `nationalityCommitment` and the
   proof capsule helpers. It is the only entry that loads `@zkpassport/*`.
 
@@ -31,7 +31,7 @@ pnpm -C extensions/aztec/sdk build test
 ```
 
 `@crisp-e3/sdk` resolves through its `dist`, so build it first. `src/bindings/CrispAztec.ts` is generated from the compiled
-contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` (and `src/bindings/CrispAztecVotes.ts` with `pnpm codegen:votes`, `src/bindings/CrispAztecList.ts` with `pnpm codegen:list`) whenever the contract's ABI changes.
+contract (`aztec compile` in `../contracts`): regenerate it with `pnpm codegen` (`pnpm codegen:votes`, `codegen:list` and `codegen:gated` for the other voting contracts and the gates) whenever the contract's ABI changes.
 `tests/messages.test.ts` and `tests/l1Abi.test.ts` compare against the L1 package's message vectors and ABI; run
 `pnpm -C extensions/aztec/l1 export:abi` after changing the program.
 
@@ -135,6 +135,29 @@ if (census.root !== (await list.getCensusRoot(e3Id))) throw new Error('not the l
 Then `buildCast` as for any round, with `credits: LIST_CREDITS`, the wallet's address as `slot`, and the wallet's `signTypedData` twice: as
 `ballot.sign` and in `staging: { signer: { signTypedData }, maxRequests, counter }`. A mask leaves `ballot` out and names another listed
 address as `slot`; the wallet still signs its staging pass. The server can tell which address signed a pass (`../README.md`).
+
+## Gated rounds (`CRISPAztecGatedProgram`)
+
+```ts
+import { CrispAztecGated, decodeGatedParams, listGatePass } from '@crisp-e3/aztec'
+import { idGatePass, idGateRules, idGateSettings } from '@crisp-e3/aztec/passport'
+
+const { gates } = decodeGatedParams(e3.customParams) // the round's gates, in the order the passes are given in
+const gated = await CrispAztecGated.connect(session, contractAddress)
+await gated.register({
+  e3Id,
+  slot,
+  gates,
+  passes: [idGatePass(proof), listGatePass({ census, voter, signer })],
+})
+```
+
+A voter registers once, passing every gate, and then casts with the voting key `slot` as in a
+ZKPassport round. The proof for the ID gate is a `compressed` ZKPassport result for the round's
+scope (`scopeOf` of the L1 program), bound to `session.address`, and made for the circuits version
+and validity period of `idGateSettings`. `idGate` and `listGate` make the gates of a round request;
+`idGateRules` refuses announced rules that the round does not check. For a gate of your own,
+implement `GatePass`: see "Writing a gate" in `../contracts/README.md`.
 
 ## Votes rounds (token-weighted, `CRISPAztecVotesProgram`)
 
