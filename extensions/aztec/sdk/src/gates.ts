@@ -130,7 +130,7 @@ export const deployListGate = async (session: AztecSession): Promise<AztecAddres
  * A gate for the Ethereum addresses of `census` (`censusFromList`), deployed at `contractAddress`. `data` is for the app: say there
  * where the list is, for nobody can vote without it.
  */
-export const listGate = async (contractAddress: Hex, census: Census, data: Hex = '0x'): Promise<Gate> => ({
+export const listGate = async (contractAddress: Hex, census: Pick<Census, 'root'>, data: Hex = '0x'): Promise<Gate> => ({
   contractAddress,
   selector: await gateSelector(CrispGateListContract.artifact),
   config: census.root,

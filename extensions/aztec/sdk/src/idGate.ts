@@ -4,6 +4,7 @@
 // without even the implied warranty of MERCHANTABILITY
 // or FITNESS FOR A PARTICULAR PURPOSE.
 
+import type { ContractArtifact } from '@aztec-labs/aztec.js/abi'
 import { AztecAddress } from '@aztec-labs/aztec.js/addresses'
 import { poseidon2Hash } from '@aztec-labs/foundation/crypto/poseidon'
 import { Fr } from '@aztec-labs/foundation/curves/bn254'
@@ -41,6 +42,30 @@ export const deployIdGate = async (session: AztecSession, params: IdGateDeployPa
   ).send({ from: session.address, fee: (await session.nextFee?.()) ?? session.fee })
 
   return contract.address
+}
+
+/** The settings an ID gate was deployed with. A voter's proof has to be made for its circuits version and validity period. */
+export const idGateSettings = async (session: AztecSession, contractAddress: Hex): Promise<IdGateDeployParams> => {
+  const address = AztecAddress.fromStringUnsafe(contractAddress)
+  const instance = await session.node.getContract(address)
+  if (!instance) throw new Error(`No gate is deployed at ${contractAddress} on this network`)
+  await session.wallet.registerContract(instance, CrispGateIdContract.artifact)
+  const { result } = await CrispGateIdContract.at(address, session.wallet).methods.get_service().simulate({ from: session.address })
+  const service = result as {
+    domain: bigint
+    version: bigint
+    validity_period: bigint
+    registry: AztecAddress
+    allow_mock_documents: boolean
+  }
+
+  return {
+    zkpassportDomainHash: BigInt(service.domain),
+    zkpassportCircuitVersion: BigInt(service.version),
+    zkpassportValiditySeconds: BigInt(service.validity_period),
+    zkpassportRegistry: service.registry,
+    allowMockDocuments: service.allow_mock_documents,
+  }
 }
 
 const commitmentOf = async (rules: IdRules): Promise<bigint> =>
@@ -90,16 +115,18 @@ export const idGateRules = async (gate: Gate): Promise<IdRules> => {
 }
 
 /**
- * Pass an ID gate with the `compressed` result of the ZKPassport SDK, requested for the round's scope (`gatedScopeOf`) and bound to the session's account and network. The voter's document stays private.
+ * Pass an ID gate with the `compressed` result of the ZKPassport SDK, requested for the round's scope (`gatedScopeOf`) and bound to
+ * the session's account and network. The voter's document stays private. `registryArtifact`: of ZKPassport's registry, for a network
+ * where it was upgraded past the one `@zkpassport/aztec` ships.
  */
-export const idGatePass = (proof: CompressedProofResult): GatePass => ({
+export const idGatePass = (proof: CompressedProofResult, registryArtifact?: ContractArtifact): GatePass => ({
   artifact: CrispGateIdContract.artifact,
   async capsules({ gate, account, session }) {
     const address = AztecAddress.fromStringUnsafe(gate.contractAddress)
     const rules = await idGateRules(gate)
     // The gate asks ZKPassport's registry privately, so this wallet has to know its artifact.
-    const { result } = await CrispGateIdContract.at(address, session.wallet).methods.get_service().simulate({ from: account })
-    await registerZKPassportRegistry(session.wallet, session.node, (result as { registry: AztecAddress }).registry)
+    const { zkpassportRegistry } = await idGateSettings(session, gate.contractAddress)
+    await registerZKPassportRegistry(session.wallet, session.node, zkpassportRegistry, registryArtifact)
 
     return [
       await registrationCapsule(address, account, proof, registrationSubproofs(rules)),
